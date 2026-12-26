@@ -1,16 +1,16 @@
-import { useEffect, useState, type ReactElement } from "react";
+import { useEffect, useRef, useState, type ReactElement } from "react";
 import type { CartridgeBundle } from "../shared/cartridge-schema.js";
 import { formatLocalTime } from "../shared/format-time.js";
 import {
   isNullableString,
   parseArray,
   parseBoolean,
-  parseCartridgeBundle,
   parseFiniteNumber,
   parseLiteral,
   parseRecord,
   parseString,
 } from "../shared/runtime-guards.js";
+import { fetchStarterBundles, formatStarterLoadError } from "./starters.js";
 import { BlueprintLanding, type RecentPathSummary } from "./components/BlueprintLanding.js";
 import { AdminConsole } from "./components/AdminConsole.js";
 import { CircuitMiniGame } from "./components/CircuitMiniGame.js";
@@ -133,12 +133,6 @@ function parseHealthPayload(value: unknown): { readonly status: "ok" } | null {
   return { status: "ok" };
 }
 
-const STARTER_PATHS: readonly string[] = [
-  "/starters/outage-root-cause-lab.json",
-  "/starters/system-design-tradeoffs.json",
-  "/starters/auth-edge-security.json",
-];
-
 function initialRoute(): RouteTab {
   const path = window.location.pathname;
   if (path === "/privacy") return "privacy";
@@ -165,6 +159,9 @@ export function App(): ReactElement {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [starters, setStarters] = useState<readonly CartridgeBundle[]>([]);
   const [activeBundle, setActiveBundle] = useState<CartridgeBundle | null>(null);
+  const [startersLoading, setStartersLoading] = useState<boolean>(true);
+  const [starterError, setStarterError] = useState<string | null>(null);
+  const starterLoadSeqRef = useRef<number>(0);
   const [recentPaths, setRecentPaths] = useState<readonly RecentPathSummary[]>([]);
   const [pendingTopic, setPendingTopic] = useState<string | null>(null);
   const [launchThreadId, setLaunchThreadId] = useState<string | null>(null);
@@ -181,35 +178,36 @@ export function App(): ReactElement {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
 
-  useEffect(() => {
-    let active = true;
-    async function loadStarters(): Promise<void> {
-      try {
-        const responses = await Promise.all(
-          STARTER_PATHS.map(async (url) => {
-            const res = await fetch(url);
-            if (!res.ok) {
-              throw new Error(`Failed to fetch ${url}`);
-            }
-            const raw: unknown = await res.json();
-            const parsed = parseCartridgeBundle(raw);
-            if (parsed === null) {
-              throw new Error(`Invalid starter bundle at ${url}`);
-            }
-            return parsed;
-          }),
-        );
-        if (active) {
-          setStarters(responses);
-          setActiveBundle((prev) => prev ?? responses[0] ?? null);
-        }
-      } catch {
-        // Leave starters empty if offline.
+  async function loadStarters(): Promise<void> {
+    const seq = ++starterLoadSeqRef.current;
+    setStartersLoading(true);
+    setStarterError(null);
+    try {
+      const responses = await fetchStarterBundles();
+      if (seq !== starterLoadSeqRef.current) {
+        return;
       }
+      if (responses.length === 0) {
+        setStarterError("No starter bundles available.");
+        setStartersLoading(false);
+        return;
+      }
+      setStarters(responses);
+      setActiveBundle((prev) => prev ?? responses[0] ?? null);
+      setStartersLoading(false);
+    } catch (err: unknown) {
+      if (seq !== starterLoadSeqRef.current) {
+        return;
+      }
+      setStarterError(formatStarterLoadError(err));
+      setStartersLoading(false);
     }
+  }
+
+  useEffect(() => {
     void loadStarters();
     return () => {
-      active = false;
+      starterLoadSeqRef.current += 1;
     };
   }, []);
 
@@ -497,7 +495,23 @@ export function App(): ReactElement {
             }}
           />
         )}
-        {route === "workspace" && activeBundle === null && (
+        {route === "workspace" && activeBundle === null && starterError !== null && (
+          <section className="starter-error-card" role="alert" aria-live="assertive">
+            <h2>Unable to load starter bundles</h2>
+            <p className="starter-error-detail">{starterError}</p>
+            <div>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => void loadStarters()}
+                disabled={startersLoading}
+              >
+                {startersLoading ? "Retrying..." : "Retry"}
+              </button>
+            </div>
+          </section>
+        )}
+        {route === "workspace" && activeBundle === null && starterError === null && (
           <p className="starter-meta">Loading starter bundles...</p>
         )}
         {route === "diff" && <SplitDiffDemo />}
