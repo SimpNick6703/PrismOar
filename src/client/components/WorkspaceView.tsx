@@ -53,6 +53,7 @@ interface LocalMessage {
 function nodeStroke(kind: LearningNode["kind"], status: LearningNode["status"]): string {
   if (kind === "goal") return "var(--sage)";
   if (kind === "detour") return "var(--amber)";
+  if (kind === "branch") return "var(--teal)";
   if (status === "active") return "var(--amber)";
   if (kind === "start" || status === "covered") return "var(--accent)";
   return "var(--border-strong)";
@@ -168,44 +169,44 @@ export function WorkspaceView({
     [activeTopicTitle, messages],
   );
 
-  // Compute clean LR or TD coordinates so Start is left/top and Goal is right/bottom
+  // Compute clean LR or TD coordinates from (depth, lane) so parallel branches spread cleanly
   const { nodeCoords, canvasW, canvasH } = useMemo(() => {
-    const mainNodes = learningMap.nodes.filter((n) => n.kind !== "detour");
-    const detourNodes = learningMap.nodes.filter((n) => n.kind === "detour");
     const coords = new Map<string, { readonly x: number; readonly y: number }>();
+    let maxDepth = 0;
+    let minLane = 0;
+    let maxLane = 0;
+    for (const node of learningMap.nodes) {
+      if (node.depth > maxDepth) maxDepth = node.depth;
+      if (node.lane < minLane) minLane = node.lane;
+      if (node.lane > maxLane) maxLane = node.lane;
+    }
 
-    const step = orientation === "LR" ? 185 : 108;
-    mainNodes.forEach((node, idx) => {
-      if (orientation === "LR") {
-        coords.set(node.id, { x: 100 + idx * step, y: 110 });
-      } else {
-        coords.set(node.id, { x: 150, y: 66 + idx * step });
-      }
-    });
+    const depthStep = orientation === "LR" ? 190 : 108;
+    const laneStep = orientation === "LR" ? 86 : 168;
+    const laneSpan = Math.max(1, maxLane - minLane);
 
-    detourNodes.forEach((node, idx) => {
-      const parentEdge = learningMap.edges.find((e) => e.dst === node.id);
-      const parentPos = parentEdge ? coords.get(parentEdge.src) : undefined;
+    for (const node of learningMap.nodes) {
       if (orientation === "LR") {
         coords.set(node.id, {
-          x: (parentPos?.x ?? 260) + idx * 30,
-          y: 215,
+          x: 110 + node.depth * depthStep,
+          y: 80 + (node.lane - minLane) * laneStep,
         });
       } else {
         coords.set(node.id, {
-          x: 340,
-          y: (parentPos?.y ?? 160) + idx * 24,
+          x: 115 + (node.lane - minLane) * laneStep,
+          y: 62 + node.depth * depthStep,
         });
       }
-    });
+    }
 
-    const w = orientation === "LR" ? Math.max(640, mainNodes.length * step + 60) : 460;
+    const w =
+      orientation === "LR"
+        ? Math.max(680, (maxDepth + 1) * depthStep + 60)
+        : Math.max(460, laneSpan * laneStep + 230);
     const h =
       orientation === "LR"
-        ? detourNodes.length > 0
-          ? 275
-          : 210
-        : Math.max(360, mainNodes.length * step + 70);
+        ? Math.max(260, laneSpan * laneStep + 160)
+        : Math.max(380, (maxDepth + 1) * depthStep + 70);
 
     return { nodeCoords: coords, canvasW: w, canvasH: h };
   }, [learningMap, orientation]);
@@ -628,9 +629,9 @@ export function WorkspaceView({
                   const x2 = orientation === "LR" ? to.x - 68 : to.x;
                   const y2 = orientation === "LR" ? to.y : to.y - 24;
                   const d =
-                    isDotted
-                      ? `M ${from.x} ${from.y + 24} Q ${(from.x + to.x) / 2} ${(from.y + to.y) / 2} ${to.x} ${to.y - 24}`
-                      : `M ${x1} ${y1} L ${x2} ${y2}`;
+                    orientation === "LR"
+                      ? `M ${x1} ${y1} C ${(x1 + x2) / 2} ${y1}, ${(x1 + x2) / 2} ${y2}, ${x2} ${y2}`
+                      : `M ${x1} ${y1} C ${x1} ${(y1 + y2) / 2}, ${x2} ${(y1 + y2) / 2}, ${x2} ${y2}`;
 
                   return (
                     <g key={edge.id}>
