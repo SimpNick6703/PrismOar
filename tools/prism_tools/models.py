@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 LearningModeId = Literal["diagnose", "guided_chat", "quest"]
 
@@ -48,9 +48,9 @@ class CartridgeBundle(TypedDict):
     files: list[BundleFile]
 
 
-class ValidationResult(TypedDict, total=False):
+class ValidationResult(TypedDict):
     """Outcome of validating a path, file entry, graph, or full bundle."""
 
     valid: bool
-    code: str
-    message: str
+    code: NotRequired[str]
+    message: NotRequired[str]

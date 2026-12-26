@@ -85,7 +85,7 @@ export function SplitDiffDemo(): ReactElement {
         <div className="panel-body">
           <div className="diff-editors">
             <label>
-              <div className="starter-meta" style={{ marginBottom: "6px" }}>
+              <div className="starter-meta diff-editor-label">
                 Version 1 (base)
               </div>
               <textarea
@@ -95,7 +95,7 @@ export function SplitDiffDemo(): ReactElement {
               />
             </label>
             <label>
-              <div className="starter-meta" style={{ marginBottom: "6px" }}>
+              <div className="starter-meta diff-editor-label">
                 Version 2 (draft)
               </div>
               <textarea
@@ -106,7 +106,7 @@ export function SplitDiffDemo(): ReactElement {
             </label>
           </div>
 
-          <div style={{ overflowX: "auto" }}>
+          <div className="diff-table-wrap">
             <table className="diff-table">
               <tbody>
                 {diff.rows.map((row, idx) => {

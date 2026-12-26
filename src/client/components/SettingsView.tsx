@@ -33,21 +33,20 @@ export function buildCreditMeterProps(credits: CreditsData | null): CreditMeterA
 export function CreditMeter({ credits }: { readonly credits: CreditsData | null }): ReactElement {
   const { valueNow, valueText } = buildCreditMeterProps(credits);
   return (
-    <div
-      className="meter-track"
+    <meter
+      className="credit-meter"
       role="meter"
+      min={0}
+      max={100}
+      value={valueNow}
       aria-label="Hosted credits used"
       aria-valuemin={0}
       aria-valuemax={100}
       aria-valuenow={valueNow}
       aria-valuetext={valueText}
     >
-      <div
-        className="meter-fill"
-        aria-hidden="true"
-        style={{ width: `${valueNow}%` }}
-      />
-    </div>
+      {valueText}
+    </meter>
   );
 }
 
@@ -329,7 +328,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
       </div>
 
       {userAuditLogEnabled && (
-        <div className="panel" style={{ marginTop: "16px" }}>
+        <div className="panel settings-audit-panel">
           <div className="panel-head">
             <strong>Your Activity Log</strong>
             <span className="starter-meta">system local time</span>

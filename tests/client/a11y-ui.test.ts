@@ -57,17 +57,22 @@ describe("SettingsView credit meter and responsive layout ARIA", () => {
     });
   });
 
-  it("renders role=meter with bounded ARIA value attributes and aria-hidden meter fill", () => {
+  it("renders native CSP-safe role=meter with bounded ARIA value attributes", () => {
     const normalHtml = renderToStaticMarkup(
       createElement(CreditMeter, { credits: makeCredits({ percentUsed: 64 }) }),
     );
+    expect(normalHtml).toContain("<meter");
+    expect(normalHtml).toContain('class="credit-meter"');
     expect(normalHtml).toContain('role="meter"');
+    expect(normalHtml).toContain('min="0"');
+    expect(normalHtml).toContain('max="100"');
+    expect(normalHtml).toContain('value="64"');
     expect(normalHtml).toContain('aria-label="Hosted credits used"');
     expect(normalHtml).toContain('aria-valuemin="0"');
     expect(normalHtml).toContain('aria-valuemax="100"');
     expect(normalHtml).toContain('aria-valuenow="64"');
     expect(normalHtml).toContain('aria-valuetext="64% used"');
-    expect(normalHtml).toContain('class="meter-fill" aria-hidden="true" style="width:64%"');
+    expect(normalHtml).not.toContain("style=");
 
     const overHtml = renderToStaticMarkup(
       createElement(CreditMeter, { credits: makeCredits({ percentUsed: 140 }) }),
