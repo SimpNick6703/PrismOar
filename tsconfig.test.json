@@ -17,5 +17,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["tests", "vite.config.ts", "vitest.config.ts", "worker-configuration.d.ts"]
+  "include": ["tests", "src/client/vite-env.d.ts", "vite.config.ts", "vitest.config.ts", "worker-configuration.d.ts"]
 }
