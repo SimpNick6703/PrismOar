@@ -192,9 +192,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
         <div className="panel">
           <div className="panel-head">
             <strong>Hosted Credits</strong>
-            <span className="tile-tag">
-              {credits?.byokSaved ? "BYOK active" : `${credits?.percentUsed ?? 0}% used`}
-            </span>
+            <span className="tile-tag">{buildCreditMeterProps(credits).valueText}</span>
           </div>
           <div className="panel-body">
             <div className="starter-meta">
