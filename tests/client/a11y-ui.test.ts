@@ -55,6 +55,12 @@ describe("SettingsView credit meter and responsive layout ARIA", () => {
       valueNow: 75,
       valueText: "BYOK active",
     });
+    expect(buildCreditMeterProps(makeCredits({ percentUsed: 20, byokSaved: false }), true)).toEqual(
+      {
+        valueNow: 20,
+        valueText: "BYOK active",
+      },
+    );
   });
 
   it("renders native CSP-safe role=meter with bounded ARIA value attributes", () => {
@@ -85,6 +91,15 @@ describe("SettingsView credit meter and responsive layout ARIA", () => {
     );
     expect(byokHtml).toContain('aria-valuenow="20"');
     expect(byokHtml).toContain('aria-valuetext="BYOK active"');
+
+    const sessionByokHtml = renderToStaticMarkup(
+      createElement(CreditMeter, {
+        credits: makeCredits({ percentUsed: 20, byokSaved: false }),
+        sessionByokActive: true,
+      }),
+    );
+    expect(sessionByokHtml).toContain('aria-valuenow="20"');
+    expect(sessionByokHtml).toContain('aria-valuetext="BYOK active"');
   });
 
   it("renders SettingsView with responsive settings-grid and labeled BYOK input", () => {

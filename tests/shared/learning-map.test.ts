@@ -43,4 +43,66 @@ describe("dynamic learning-map builder", () => {
     expect(edgesFromKey.length).toBeGreaterThanOrEqual(2);
     expect(map.nodes.some((n) => n.label.includes("Cost deep dive"))).toBe(true);
   });
+
+  it("falls back cleanly when topic titles end with colons or contain only colons", () => {
+    const trailing = buildLearningMap("Distributed Systems:", []);
+    expect(trailing.nodes[trailing.nodes.length - 1]?.label).toBe("Distributed Systems");
+
+    const onlyColons = buildLearningMap(" : : ", []);
+    expect(onlyColons.nodes[onlyColons.nodes.length - 1]?.label).toBe("Learning Goal");
+  });
+
+  it("truncates astral Unicode code points without producing lone surrogates", () => {
+    const astral = String.fromCodePoint(0x1f680);
+    const longTopic = `${"A".repeat(24)}${astral}${"B".repeat(10)}`;
+    const map = buildLearningMap(longTopic, []);
+    const goalLabel = map.nodes[map.nodes.length - 1]?.label ?? "";
+
+    expect(goalLabel.endsWith("...")).toBe(true);
+    // Verify no lone high or low UTF-16 surrogate exists in the truncated label.
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(goalLabel)).toBe(
+      false,
+    );
+  });
+
+  it("transitions merged branch nodes from upcoming to covered when a follow-up checkpoint merges them", () => {
+    const map = buildLearningMap("Tokens Explained", [
+      {
+        role: "assistant",
+        text: "## Key concepts\n1. **Cost**: per token\n2. **Latency**: output speed",
+      },
+      {
+        role: "assistant",
+        text: "## Cost deep dive\nPricing details.",
+      },
+    ]);
+
+    const branches = map.nodes.filter((n) => n.kind === "branch");
+    expect(branches).toHaveLength(2);
+    for (const branch of branches) {
+      expect(branch.status).toBe("covered");
+    }
+    const latestCheckpoint = map.nodes.find((n) => n.label.includes("Cost deep dive"));
+    expect(latestCheckpoint?.status).toBe("active");
+  });
+
+  it("ignores markdown headings inside closed and unclosed fenced code blocks", () => {
+    const map = buildLearningMap("Shell Scripting", [
+      {
+        role: "assistant",
+        text: [
+          "## Real Checkpoint",
+          "```bash",
+          "## Comment inside fence",
+          "### Another fenced heading",
+          "```",
+          "```python",
+          "## Unclosed fence heading",
+        ].join("\n"),
+      },
+    ]);
+
+    const checkpoints = map.nodes.filter((n) => n.kind === "checkpoint");
+    expect(checkpoints.map((n) => n.label)).toEqual(["Real Checkpoint"]);
+  });
 });

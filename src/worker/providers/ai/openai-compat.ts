@@ -153,11 +153,12 @@ function normalizeChatMessages(
   }));
 }
 
-const NON_CHAT_MODEL_RE = /(?:prism|embed|embedding|rerank|tts|stt|bulbul|saaras|moderation|whisper|clef)/i;
+const NON_CHAT_MODEL_RE =
+  /(?:^|[-_/.:])(?:prism|embed|embedding|embeddings|rerank|tts|stt|bulbul|saaras|moderation|whisper|clef|dall-e|dalle|imagen|flux|stable-diffusion|midjourney|image)(?=$|[-_/.:\d])/i;
 
 /**
  * Filters a parsed /models list down to chat/completion-capable models only.
- * Excludes decision routers (e.g. sarvam-prism, clef), embeddings, audio, and moderation models.
+ * Excludes decision routers (e.g. sarvam-prism, clef), embeddings, image, audio, and moderation models.
  *
  * Example:
  * ```ts
@@ -178,10 +179,13 @@ export function filterChatModels(
     if (model.endpoints.length > 0 && !model.endpoints.some((ep) => ep.toLowerCase().includes("chat/completions"))) {
       return false;
     }
-    if (!includeProvisioned) {
-      if (model.access?.toLowerCase() === "provisioned" || model.whitelisted === false) {
+    const isProvisioned = model.access?.toLowerCase() === "provisioned";
+    if (isProvisioned) {
+      if (!includeProvisioned) {
         return false;
       }
+    } else if (model.whitelisted === false) {
+      return false;
     }
     return true;
   });

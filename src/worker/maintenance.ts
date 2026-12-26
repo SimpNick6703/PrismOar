@@ -99,9 +99,11 @@ export async function syncWalBatch(
   return { syncedCount: rows.length };
 }
 
+const EXPIRED_RESERVATION_BATCH_LIMIT = 50;
+
 /**
  * Cleans expired short-lived auth states, sessions, 15d BYOK keys, idempotency keys,
- * and stale credit reservations.
+ * and stale credit reservations while reclaiming reserved_inr on credit_balances atomically.
  */
 export async function expireTransientRecords(db: D1Database, nowMs = Date.now()): Promise<void> {
   await db.batch([
@@ -109,10 +111,57 @@ export async function expireTransientRecords(db: D1Database, nowMs = Date.now())
     db.prepare(`DELETE FROM sessions WHERE expires_at <= ?1`).bind(nowMs),
     db.prepare(`DELETE FROM byok_credentials WHERE expires_at <= ?1`).bind(nowMs),
     db.prepare(`DELETE FROM idempotency_keys WHERE expires_at <= ?1`).bind(nowMs),
-    db
-      .prepare(`UPDATE credit_reservations SET status = 'released' WHERE status = 'reserved' AND expires_at <= ?1`)
-      .bind(nowMs),
   ]);
+
+  const expiredRes = await db
+    .prepare(
+      `SELECT id, user_id, usage_date, estimated_inr
+       FROM credit_reservations
+       WHERE status = 'reserved' AND expires_at <= ?1
+       ORDER BY expires_at ASC
+       LIMIT ?2`,
+    )
+    .bind(nowMs, EXPIRED_RESERVATION_BATCH_LIMIT)
+    .all<{
+      id: string;
+      user_id: string;
+      usage_date: string;
+      estimated_inr: number;
+    }>();
+
+  const rows = expiredRes.results ?? [];
+  if (rows.length === 0) {
+    return;
+  }
+
+  const releaseBatch: D1PreparedStatement[] = [];
+  for (const row of rows) {
+    const est = Number.isFinite(row.estimated_inr) && row.estimated_inr > 0 ? row.estimated_inr : 0;
+    if (est > 0) {
+      releaseBatch.push(
+        db
+          .prepare(
+            `UPDATE credit_balances
+             SET reserved_inr = ROUND(MAX(0, reserved_inr - ?1), 4),
+                 updated_at = ?2
+             WHERE user_id = ?3
+               AND usage_date = ?4
+               AND EXISTS (
+                 SELECT 1 FROM credit_reservations
+                 WHERE id = ?5 AND status = 'reserved'
+               )`,
+          )
+          .bind(est, nowMs, row.user_id, row.usage_date, row.id),
+      );
+    }
+    releaseBatch.push(
+      db
+        .prepare(`UPDATE credit_reservations SET status = 'released' WHERE id = ?1 AND status = 'reserved'`)
+        .bind(row.id),
+    );
+  }
+
+  await db.batch(releaseBatch);
 }
 
 /**

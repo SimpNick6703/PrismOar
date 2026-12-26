@@ -19,19 +19,29 @@ export interface CreditMeterAriaProps {
  * Computes clamped 0..100 numeric value and spoken value text for the hosted
  * credit meter.
  */
-export function buildCreditMeterProps(credits: CreditsData | null): CreditMeterAriaProps {
+export function buildCreditMeterProps(
+  credits: CreditsData | null,
+  sessionByokActive = false,
+): CreditMeterAriaProps {
   const raw = credits?.percentUsed ?? 0;
   const safe = Number.isFinite(raw) ? raw : 0;
   const valueNow = Math.max(0, Math.min(100, Math.round(safe)));
-  const valueText = credits?.byokSaved ? "BYOK active" : `${valueNow}% used`;
+  const valueText =
+    credits?.byokSaved || sessionByokActive ? "BYOK active" : `${valueNow}% used`;
   return { valueNow, valueText };
 }
 
 /**
  * Accessible hosted credit usage meter exposing WCAG 4.1.2 meter semantics.
  */
-export function CreditMeter({ credits }: { readonly credits: CreditsData | null }): ReactElement {
-  const { valueNow, valueText } = buildCreditMeterProps(credits);
+export function CreditMeter({
+  credits,
+  sessionByokActive = false,
+}: {
+  readonly credits: CreditsData | null;
+  readonly sessionByokActive?: boolean;
+}): ReactElement {
+  const { valueNow, valueText } = buildCreditMeterProps(credits, sessionByokActive);
   return (
     <meter
       className="credit-meter"
@@ -87,6 +97,9 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
   const [identities, setIdentities] = useState<readonly IdentityItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<readonly AuditEntry[]>([]);
   const [byokInput, setByokInput] = useState<string>(() => getSessionByokKey());
+  const [sessionByokActive, setSessionByokActive] = useState<boolean>(
+    () => getSessionByokKey().length > 0,
+  );
   const [saveToD1, setSaveToD1] = useState(false);
   const [showProvisioned, setShowProvisioned] = useState<boolean>(() => {
     try {
@@ -135,6 +148,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
     const trimmed = byokInput.trim();
     if (!saveToD1) {
       setSessionByokKey(trimmed);
+      setSessionByokActive(trimmed.length > 0);
       setStatusMsg(
         trimmed.length > 0
           ? "Key stored in this tab's session only (clears when tab closes)."
@@ -152,6 +166,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
     });
     if (res.ok && res.envelope?.data) {
       setSessionByokKey("");
+      setSessionByokActive(false);
       setByokInput("");
       setStatusMsg(`Encrypted key saved (ending ${res.envelope.data.last4}, 15d TTL).`);
       void refreshAll();
@@ -191,7 +206,9 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
         <div className="panel">
           <div className="panel-head">
             <strong>Hosted Credits</strong>
-            <span className="tile-tag">{buildCreditMeterProps(credits).valueText}</span>
+            <span className="tile-tag">
+              {buildCreditMeterProps(credits, sessionByokActive).valueText}
+            </span>
           </div>
           <div className="panel-body">
             <div className="starter-meta">
@@ -202,7 +219,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
                 Expires: {formatLocalDateTime(credits.expiresAt)}
               </div>
             )}
-            <CreditMeter credits={credits} />
+            <CreditMeter credits={credits} sessionByokActive={sessionByokActive} />
             {credits?.byokSaved && (
               <button
                 type="button"
