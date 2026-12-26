@@ -16,7 +16,7 @@ interface BlueprintLandingProps {
   readonly onStartCustomPath: (topic: string, mode: CartridgeBundle["mode"]) => void;
   readonly onOpenRecentPath: (threadId: string) => void;
   readonly onOpenStarter: (bundle: CartridgeBundle) => void;
-  readonly onOpenDiff: () => void;
+  readonly onSignInClick: () => void;
 }
 
 interface LeanSuggestion {
@@ -25,6 +25,13 @@ interface LeanSuggestion {
   readonly prompt: string;
   readonly mode: CartridgeBundle["mode"];
   readonly badge: string;
+  readonly starterBundle?: CartridgeBundle;
+}
+
+function modeBadge(mode: CartridgeBundle["mode"]): string {
+  if (mode === "diagnose") return "Diagnose";
+  if (mode === "quest") return "Quest";
+  return "Guided";
 }
 
 const DEFAULT_STARTER_SUGGESTIONS: readonly LeanSuggestion[] = [
@@ -53,10 +60,24 @@ const DEFAULT_STARTER_SUGGESTIONS: readonly LeanSuggestion[] = [
 
 /**
  * Generates up to 3 zero-cost follow-up suggestions deterministically from the
- * user's recent thread titles so no extra LLM calls are spent on home loads.
+ * user's recent thread titles or loaded starter bundles so no extra LLM calls
+ * are spent on home loads.
  */
-function buildSuggestions(recentPaths: readonly RecentPathSummary[]): readonly LeanSuggestion[] {
+function buildSuggestions(
+  recentPaths: readonly RecentPathSummary[],
+  starters: readonly CartridgeBundle[],
+): readonly LeanSuggestion[] {
   if (recentPaths.length === 0) {
+    if (starters.length > 0) {
+      return starters.slice(0, 3).map((bundle) => ({
+        key: `starter-bundle-${bundle.id}`,
+        label: bundle.title,
+        prompt: bundle.title,
+        mode: bundle.mode,
+        badge: modeBadge(bundle.mode),
+        starterBundle: bundle,
+      }));
+    }
     return DEFAULT_STARTER_SUGGESTIONS;
   }
   const latest = recentPaths[0]!;
@@ -104,19 +125,22 @@ function buildSuggestions(recentPaths: readonly RecentPathSummary[]): readonly L
 
 /**
  * Lean, centered home screen inspired by focused AI chat launchers:
- * headline, single prompt box, compact mode pills, and 3 clickable suggestions.
- * Uses zero LLM calls to derive personalized follow-up prompts from thread titles.
+ * headline, value subtitle, single prompt box, compact mode pills, guest
+ * sign-in cue, and 3 clickable starter or personalized suggestions.
  */
 export function BlueprintLanding({
+  starters,
   signedIn,
   recentPaths,
   onStartCustomPath,
   onOpenRecentPath,
+  onOpenStarter,
+  onSignInClick,
 }: BlueprintLandingProps): ReactElement {
   const [customTopic, setCustomTopic] = useState("");
   const [customMode, setCustomMode] = useState<CartridgeBundle["mode"]>("guided_chat");
 
-  const suggestions = buildSuggestions(recentPaths);
+  const suggestions = buildSuggestions(recentPaths, starters);
 
   function handleSubmit(e: FormEvent): void {
     e.preventDefault();
@@ -130,6 +154,9 @@ export function BlueprintLanding({
   return (
     <section className="home-center">
       <h1 className="home-heading">Where should we start?</h1>
+      <p className="home-subtitle">
+        Turn guided conversations into interactive learning maps and branchable checkpoints.
+      </p>
 
       <form className="home-prompt-shell" onSubmit={handleSubmit}>
         <input
@@ -168,13 +195,32 @@ export function BlueprintLanding({
         ))}
       </div>
 
+      {!signedIn && (
+        <div className="home-guest-cue" role="status">
+          <span>Preview starter maps locally, or sign in for live AI replies.</span>
+          <button
+            type="button"
+            className="btn btn-sm btn-primary home-guest-signin-btn"
+            onClick={onSignInClick}
+          >
+            Sign in
+          </button>
+        </div>
+      )}
+
       <div className="suggestion-list" aria-label="Suggested starting prompts">
         {suggestions.map((item) => (
           <button
             key={item.key}
             type="button"
             className="suggestion-row"
-            onClick={() => onStartCustomPath(item.prompt, item.mode)}
+            onClick={() => {
+              if (item.starterBundle !== undefined) {
+                onOpenStarter(item.starterBundle);
+              } else {
+                onStartCustomPath(item.prompt, item.mode);
+              }
+            }}
           >
             <span className="suggestion-badge">{item.badge}</span>
             <span className="suggestion-label">{item.label}</span>

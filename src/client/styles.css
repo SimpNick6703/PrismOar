@@ -855,12 +855,20 @@ a {
 }
 
 .home-heading {
-  margin: 0 0 26px;
+  margin: 0 0 8px;
   font-family: var(--font-display);
   font-size: clamp(1.9rem, 4vw, 2.5rem);
   font-weight: 500;
   letter-spacing: -0.025em;
   color: var(--text);
+}
+
+.home-subtitle {
+  margin: 0 0 22px;
+  max-width: 560px;
+  color: var(--text-muted);
+  font-size: 0.96rem;
+  line-height: 1.45;
 }
 
 .home-prompt-shell {
@@ -928,13 +936,34 @@ a {
   border-color: var(--border-strong);
 }
 
+.home-guest-cue {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 14px;
+  padding: 8px 10px 8px 16px;
+  max-width: 100%;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  font-size: 0.84rem;
+  flex-wrap: wrap;
+}
+
+.home-guest-signin-btn {
+  border-radius: 999px;
+  padding: 5px 14px;
+}
+
 .suggestion-list {
   width: 100%;
   max-width: 600px;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  margin-top: 24px;
+  margin-top: 18px;
 }
 
 .suggestion-row {
@@ -1202,6 +1231,91 @@ a {
   font-family: var(--font-mono);
   font-size: 0.7rem;
   color: var(--text-dim);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ws-notes-toggle {
+  font-family: var(--font-sans);
+  flex-shrink: 0;
+}
+
+.ws-starter-notes {
+  border-top: 1px solid var(--border);
+  background: var(--bg-elev);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ws-file-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ws-file-tab {
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.ws-file-tab:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.ws-file-tab.active {
+  color: var(--text);
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.ws-file-tab.node-linked {
+  box-shadow: inset 0 0 0 1px var(--amber);
+}
+
+.ws-file-viewer {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  padding: 10px 12px;
+  font-size: 0.85rem;
+  overflow-x: auto;
+}
+
+.ws-file-code {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ws-guest-banner {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 12px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-inset);
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  flex-wrap: wrap;
 }
 
 .ws-chat-body {
@@ -1299,6 +1413,11 @@ a {
     position: static;
     padding: 10px 14px;
     gap: 8px;
+  }
+
+  .home-guest-cue {
+    border-radius: 16px;
+    padding: 10px 14px;
   }
 
   .footer {

@@ -159,6 +159,16 @@ export function SafeMarkdown({ text }: SafeMarkdownProps): ReactElement {
       i += 1;
       continue;
     }
+    if (line.startsWith("# ")) {
+      flushLists(`h2-${i}`);
+      blocks.push(
+        <h3 key={`h2-${i}`} className="md-heading">
+          {renderInline(line.slice(2), `h2-${i}`)}
+        </h3>,
+      );
+      i += 1;
+      continue;
+    }
     if (line.startsWith("- ") || line.startsWith("* ")) {
       orderedItems = [];
       listItems.push(line.slice(2));
