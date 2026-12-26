@@ -1,6 +1,6 @@
-import { assertSafeHttpsUrl, redactObject } from "../security.js";
+import { isReservedOutboundHeader, safeFetch } from "../outbound-fetch.js";
+import { redactObject } from "../security.js";
 
-const DEFAULT_USER_AGENT = "PrismOar/1.0";
 const EXPORT_TIMEOUT_MS = 3_000;
 const ABSOLUTE_MAX_DESTINATIONS = 5;
 
@@ -138,35 +138,46 @@ export async function exportToDestinations(
   const settled = await Promise.allSettled(
     selected.map(async (dest): Promise<OtlpExportResult> => {
       try {
-        const safeUrl = assertSafeHttpsUrl(dest.endpointUrl).toString();
-        const headers: Record<string, string> = {
-          ...(dest.headers ?? {}),
-          "Content-Type": "application/json",
-          "User-Agent": DEFAULT_USER_AGENT,
-        };
+        const headers = new Headers();
+        if (dest.headers !== undefined) {
+          for (const [key, value] of Object.entries(dest.headers)) {
+            if (!isReservedOutboundHeader(key)) {
+              headers.set(key, value);
+            }
+          }
+        }
+        headers.set("Content-Type", "application/json");
         if (dest.authHeaderValue !== undefined && dest.authHeaderValue.length > 0) {
-          headers[dest.authHeaderName || "Authorization"] = dest.authHeaderValue;
+          const authName = (dest.authHeaderName || "Authorization").trim();
+          if (authName.length > 0 && !isReservedOutboundHeader(authName)) {
+            headers.set(authName, dest.authHeaderValue);
+          }
         }
-        const response = await fetchImpl(safeUrl, {
-          method: "POST",
-          headers,
-          body,
-          redirect: "manual",
-          signal: AbortSignal.timeout(EXPORT_TIMEOUT_MS),
-        });
-        if (!response.ok) {
-          return {
-            destinationId: dest.id,
-            ok: false,
-            statusCode: response.status,
-            error: `HTTP ${response.status}`,
-          };
-        }
-        return {
-          destinationId: dest.id,
-          ok: true,
-          statusCode: response.status,
-        };
+        return await safeFetch(
+          dest.endpointUrl,
+          {
+            method: "POST",
+            headers,
+            body,
+            timeoutMs: EXPORT_TIMEOUT_MS,
+            fetchImpl,
+          },
+          (response): OtlpExportResult => {
+            if (!response.ok) {
+              return {
+                destinationId: dest.id,
+                ok: false,
+                statusCode: response.status,
+                error: `HTTP ${response.status}`,
+              };
+            }
+            return {
+              destinationId: dest.id,
+              ok: true,
+              statusCode: response.status,
+            };
+          },
+        );
       } catch (err: unknown) {
         return {
           destinationId: dest.id,

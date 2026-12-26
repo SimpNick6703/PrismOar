@@ -1,5 +1,3 @@
-import { utcDateKey } from "../shared/format-time.js";
-
 export interface CreditPolicy {
   readonly dailyLimitInr: number;
   readonly expiresAtIso: string;
@@ -22,8 +20,9 @@ export type ReserveResult =
   | { readonly ok: true; readonly exempt: boolean; readonly reservationId: string }
   | {
       readonly ok: false;
-      readonly statusCode: 402 | 429;
+      readonly statusCode: 400 | 402 | 429;
       readonly responseCode:
+        | "INVALID_CREDIT_AMOUNT"
         | "HOSTED_CREDITS_DISABLED"
         | "HOSTED_CREDITS_EXPIRED"
         | "DAILY_CREDIT_LIMIT_REACHED";
@@ -41,6 +40,10 @@ interface BalanceRecord {
   reservedInr: number;
 }
 
+function utcDateKey(nowMs: number): string {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+
 /**
  * Fails closed when hosted credit limit or expiry is missing, invalid, or expired.
  *
@@ -51,6 +54,12 @@ interface BalanceRecord {
  */
 export function evaluateCreditPolicy(policy: CreditPolicy): CreditPolicyCheck {
   if (!Number.isFinite(policy.dailyLimitInr) || policy.dailyLimitInr <= 0) {
+    return { allowed: false, responseCode: "HOSTED_CREDITS_DISABLED" };
+  }
+  if (!Number.isFinite(policy.nowMs)) {
+    return { allowed: false, responseCode: "HOSTED_CREDITS_DISABLED" };
+  }
+  if (policy.expiresAtIso.trim().length === 0) {
     return { allowed: false, responseCode: "HOSTED_CREDITS_DISABLED" };
   }
   const expiresMs = Date.parse(policy.expiresAtIso);
@@ -92,12 +101,23 @@ export class InMemoryCreditLedger {
         responseCode: policyCheck.responseCode ?? "HOSTED_CREDITS_DISABLED",
       };
     }
-    const estimated = Math.max(0, input.estimatedInr);
+    if (!Number.isFinite(input.estimatedInr) || input.estimatedInr < 0) {
+      return {
+        ok: false,
+        statusCode: 400,
+        responseCode: "INVALID_CREDIT_AMOUNT",
+      };
+    }
+    const estimated = input.estimatedInr;
     const usageDate = utcDateKey(input.policy.nowMs);
     const bKey = this.balanceKey(input.userId, usageDate);
     const bal = this.balances.get(bKey) ?? { spentInr: 0, reservedInr: 0 };
 
-    if (bal.spentInr + bal.reservedInr + estimated > input.policy.dailyLimitInr) {
+    if (
+      !Number.isFinite(bal.spentInr) ||
+      !Number.isFinite(bal.reservedInr) ||
+      bal.spentInr + bal.reservedInr + estimated > input.policy.dailyLimitInr
+    ) {
       return {
         ok: false,
         statusCode: 429,
@@ -118,6 +138,9 @@ export class InMemoryCreditLedger {
   }
 
   settle(reservationId: string, actualInr: number): boolean {
+    if (!Number.isFinite(actualInr) || actualInr < 0) {
+      return false;
+    }
     const res = this.reservations.get(reservationId);
     if (res === undefined || res.status !== "reserved") {
       return false;
@@ -126,7 +149,7 @@ export class InMemoryCreditLedger {
     const bal = this.balances.get(this.balanceKey(res.userId, res.usageDate));
     if (bal !== undefined) {
       bal.reservedInr = Math.max(0, bal.reservedInr - res.estimatedInr);
-      bal.spentInr += Math.max(0, actualInr);
+      bal.spentInr += actualInr;
     }
     return true;
   }
@@ -145,7 +168,7 @@ export class InMemoryCreditLedger {
   }
 
   getPercentUsed(userId: string, policy: CreditPolicy): { readonly percentUsed: number } {
-    if (!Number.isFinite(policy.dailyLimitInr) || policy.dailyLimitInr <= 0) {
+    if (!Number.isFinite(policy.dailyLimitInr) || policy.dailyLimitInr <= 0 || !Number.isFinite(policy.nowMs)) {
       return { percentUsed: 100 };
     }
     const bal = this.balances.get(this.balanceKey(userId, utcDateKey(policy.nowMs)));
@@ -153,6 +176,12 @@ export class InMemoryCreditLedger {
       return { percentUsed: 0 };
     }
     const total = bal.spentInr + bal.reservedInr;
+    if (!Number.isFinite(total)) {
+      return { percentUsed: 100 };
+    }
+    if (total <= 0) {
+      return { percentUsed: 0 };
+    }
     return { percentUsed: Math.min(100, (total / policy.dailyLimitInr) * 100) };
   }
 }

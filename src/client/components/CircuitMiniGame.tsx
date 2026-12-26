@@ -1,10 +1,74 @@
-import { useState, type ReactElement } from "react";
-import { createInitialDuel, getAdjacentCells, playDuelCell } from "../minigame.js";
+import {
+  Component,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ErrorInfo,
+  type ReactElement,
+  type ReactNode,
+} from "react";
+
+const LazyCircuitMiniGamePanel = lazy(() =>
+  import("./CircuitMiniGamePanel.js").then((mod) => ({ default: mod.CircuitMiniGamePanel })),
+);
+
+interface MiniGameErrorBoundaryProps {
+  readonly onReset: () => void;
+  readonly children: ReactNode;
+}
+
+interface MiniGameErrorBoundaryState {
+  readonly hasError: boolean;
+}
+
+class MiniGameErrorBoundary extends Component<
+  MiniGameErrorBoundaryProps,
+  MiniGameErrorBoundaryState
+> {
+  public override state: MiniGameErrorBoundaryState = { hasError: false };
+
+  public static getDerivedStateFromError(): MiniGameErrorBoundaryState {
+    return { hasError: true };
+  }
+
+  public override componentDidCatch(_error: Error, _info: ErrorInfo): void {
+    // Handled gracefully by fallback UI.
+  }
+
+  public override render(): ReactNode {
+    if (this.state.hasError) {
+      return (
+        <aside id="board-duel-panel" className="minigame-dock" aria-label="Board Duel unavailable">
+          <div className="minigame-card">
+            <div className="tile-head">
+              <span className="tile-tag">vs ai</span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  this.setState({ hasError: false });
+                  this.props.onReset();
+                }}
+              >
+                Close
+              </button>
+            </div>
+            <p className="starter-meta">Could not load Board Duel. Please retry.</p>
+          </div>
+        </aside>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 /**
  * Optional 100% client-side AI-only 3x3 adjacent alignment duel.
- * Each side starts with 3 markers; only orthogonal and center-diagonal moves
- * are permitted, and only straight lines passing through the center win.
+ * Renders only the lightweight collapsed dock button initially and lazily
+ * loads the expanded board and minigame logic on first click.
  *
  * Example:
  * ```tsx
@@ -13,97 +77,69 @@ import { createInitialDuel, getAdjacentCells, playDuelCell } from "../minigame.j
  */
 export function CircuitMiniGame(): ReactElement {
   const [open, setOpen] = useState(false);
-  const [state, setState] = useState(() => createInitialDuel());
+  const [hasOpened, setHasOpened] = useState(false);
+  const launcherRef = useRef<HTMLButtonElement | null>(null);
+  const hasInteractedRef = useRef(false);
+  const returnFocusRef = useRef(false);
 
-  const validTargets = new Set<number>(
-    state.selectedIndex !== null
-      ? getAdjacentCells(state.selectedIndex).filter((idx) => state.cells[idx] === null)
-      : [],
-  );
+  useEffect(() => {
+    if (!hasInteractedRef.current) {
+      return;
+    }
+    if (!open && returnFocusRef.current) {
+      returnFocusRef.current = false;
+      launcherRef.current?.focus();
+    }
+  }, [open]);
 
-  const hint =
-    state.status === "player_won"
-      ? "You aligned a center line."
-      : state.status === "bot_won"
-        ? "AI aligned a center line."
-        : state.selectedIndex === null
-          ? "Pick X, then move to a + cell. Align 3 through the center to win."
-          : validTargets.size > 0
-            ? "Move to a + cell (row/col/center diagonal)."
-            : "No adjacent empty cells for that marker.";
-
-  if (!open) {
-    return (
-      <div className="minigame-dock">
-        <button
-          type="button"
-          className="btn btn-sm"
-          onClick={() => setOpen(true)}
-        >
-          Board Duel
-        </button>
-      </div>
-    );
-  }
+  const handleHide = useCallback((returnFocus: boolean): void => {
+    returnFocusRef.current = returnFocus;
+    setOpen(false);
+  }, []);
 
   return (
-    <aside className="minigame-dock" aria-label="Adjacent Alignment Duel vs AI">
-      <div className="minigame-card">
-        <div className="tile-head">
-          <span className="tile-tag">vs ai</span>
+    <>
+      {!open && (
+        <div className="minigame-dock">
           <button
+            ref={launcherRef}
             type="button"
             className="btn btn-sm"
-            onClick={() => setOpen(false)}
+            aria-expanded={false}
+            aria-controls="board-duel-panel"
+            onClick={() => {
+              hasInteractedRef.current = true;
+              setHasOpened(true);
+              setOpen(true);
+            }}
           >
-            Hide
+            Board Duel
           </button>
         </div>
-        <p className="starter-meta">{hint}</p>
-        <div className="starter-meta">
-          You (X): {state.score.player} · AI (O): {state.score.bot} · Moves: {state.moves}
-        </div>
-        <div className="minigame-grid">
-          {state.cells.map((owner, idx) => {
-            const isSelected = state.selectedIndex === idx;
-            const isValidTarget = validTargets.has(idx);
-            const isWin = state.winningLine?.includes(idx) ?? false;
-            const classes = [
-              "minigame-cell",
-              owner === "player" ? "on" : "",
-              owner === "bot" ? "bot" : "",
-              isSelected ? "selected" : "",
-              isValidTarget ? "valid" : "",
-              isWin ? "win" : "",
-            ]
-              .filter(Boolean)
-              .join(" ");
-            return (
-              <button
-                key={idx}
-                type="button"
-                className={classes}
-                aria-label={`Cell ${idx + 1} ${owner ?? (isValidTarget ? "valid move" : "empty")}`}
-                onClick={() => setState((prev) => playDuelCell(prev, idx))}
-              >
-                {owner === "player" ? "X" : owner === "bot" ? "O" : isValidTarget ? "+" : ""}
-              </button>
-            );
-          })}
-        </div>
-        <div className="tile-head">
-          <span className="starter-meta">
-            {state.status === "playing" ? "Adjacent only · local" : "Round over"}
-          </span>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setState((prev) => createInitialDuel(prev.score))}
+      )}
+      {hasOpened && (
+        <MiniGameErrorBoundary onReset={() => handleHide(true)}>
+          <Suspense
+            fallback={
+              open ? (
+                <aside
+                  id="board-duel-panel"
+                  className="minigame-dock"
+                  aria-label="Loading Board Duel"
+                >
+                  <div className="minigame-card">
+                    <p className="starter-meta" role="status" aria-live="polite">
+                      Loading Board Duel...
+                    </p>
+                  </div>
+                </aside>
+              ) : null
+            }
           >
-            New Game
-          </button>
-        </div>
-      </div>
-    </aside>
+            <LazyCircuitMiniGamePanel open={open} onHide={handleHide} />
+          </Suspense>
+        </MiniGameErrorBoundary>
+      )}
+    </>
   );
 }

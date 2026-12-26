@@ -1,10 +1,19 @@
 import { describe, expect, it, vi } from "vitest";
-import { renderPromptTemplate } from "../../src/worker/prompts.js";
-import { buildFallbackTitle, generateThreadTitle, sanitizeTitle } from "../../src/worker/titles.js";
+import { fetchActivePrompts, renderPromptTemplate } from "../../src/worker/prompts.js";
 import {
+  DEFAULT_TITLE_PROMPT_MD,
+  buildFallbackTitle,
+  generateThreadTitle,
+  sanitizeManualTitle,
+  sanitizeTitle,
+} from "../../src/worker/titles.js";
+import {
+  buildThreadScopedFtsQuery,
   computeCompactionThreshold,
   estimateTokens,
+  runCompactionIfNeeded,
   sanitizeFtsQuery,
+  searchTranscriptFts,
   shouldCompactOnPromptSend,
 } from "../../src/worker/compaction.js";
 
@@ -35,25 +44,78 @@ describe("thread titles", () => {
     expect(buildFallbackTitle("   ")).toBe("New learning thread");
   });
 
+  it("strips regional flags, skin-tone modifiers, keycap sequences, and subdivision tags while preserving plain ASCII", () => {
+    expect(sanitizeTitle("Deploy \u{1F1FA}\u{1F1F8} edge worker")).toBe("Deploy edge worker");
+    expect(sanitizeTitle("Wave \u{1F44B}\u{1F3FD} team")).toBe("Wave team");
+    expect(sanitizeTitle("Step 1\u{FE0F}\u{20E3} and #\u{20E3} done")).toBe("Step and done");
+    expect(
+      sanitizeTitle("Region \u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F} check"),
+    ).toBe("Region check");
+    expect(sanitizeTitle("\u{1F1FA}\u{1F1F8}\u{1F3FD}1\u{FE0F}\u{20E3}")).toBe("");
+    expect(buildFallbackTitle("\u{1F1FA}\u{1F1F8}1\u{FE0F}\u{20E3}")).toBe("New learning thread");
+    expect(sanitizeTitle("Issue #42 * 100")).toBe("Issue #42 * 100");
+  });
+
+  it("sanitizes manual titles up to 80 chars and exports DEFAULT_TITLE_PROMPT_MD with no-emoji rule", () => {
+    const longTitle = "Cloudflare Workers D1 SQLite state machine verification across multiple learning threads \u{1F1FA}\u{1F1F8} 1\u{FE0F}\u{20E3}";
+    const cleaned = sanitizeManualTitle(longTitle, 80);
+    expect(cleaned.length).toBeLessThanOrEqual(80);
+    expect(cleaned).not.toContain("\u{1F1FA}");
+    expect(cleaned).not.toContain("\u{20E3}");
+    expect(sanitizeManualTitle("\u{1F680}\u{1F1FA}\u{1F1F8}")).toBe("");
+
+    expect(DEFAULT_TITLE_PROMPT_MD).toContain("no emojis");
+    expect(DEFAULT_TITLE_PROMPT_MD).toContain("{{first_message}}");
+  });
+
   it("uses low reasoning effort and falls back cleanly on upstream failure", async () => {
     const failFetch = vi.fn<typeof fetch>().mockRejectedValue(new Error("timeout"));
     const result = await generateThreadTitle(
       { baseUrl: "https://api.sarvam.ai/v2", apiKey: "test-key", model: "sarvam-105b" },
       "Compare Hyperdrive versus HTTP Postgres sync",
-      "Return short title:\n{{first_message}}",
+      DEFAULT_TITLE_PROMPT_MD,
       failFetch,
     );
     expect(result.source).toBe("fallback");
     expect(result.title).toBe("Compare Hyperdrive versus HTTP Postgres");
+    expect(result.usage).toBeUndefined();
+  });
+
+  it("returns token usage on successful title generation", async () => {
+    const okFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          model: "sarvam-105b",
+          choices: [{ message: { content: "Hyperdrive vs HTTP sync" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 40, completion_tokens: 8, total_tokens: 48 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const result = await generateThreadTitle(
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "test-key", model: "sarvam-105b" },
+      "Compare Hyperdrive versus HTTP Postgres sync",
+      "Return short title:\n{{first_message}}",
+      okFetch,
+    );
+    expect(result.source).toBe("auto");
+    expect(result.title).toBe("Hyperdrive vs HTTP sync");
+    expect(result.usage).toEqual({ promptTokens: 40, completionTokens: 8, totalTokens: 48 });
   });
 });
 
 describe("compaction helpers", () => {
-  it("computes min(90% context, 600K) and triggers only when threshold reached", () => {
+  it("computes min(90% context, 600K) and enforces minimum context floor", () => {
     expect(computeCompactionThreshold(128_000)).toBe(115_200);
     expect(computeCompactionThreshold(1_000_000)).toBe(600_000);
+    expect(computeCompactionThreshold(1)).toBe(7_372);
+    expect(computeCompactionThreshold(0.001)).toBe(7_372);
+    expect(computeCompactionThreshold(0)).toBe(115_200);
+    expect(computeCompactionThreshold(-100)).toBe(115_200);
+    expect(computeCompactionThreshold(Number.NaN)).toBe(115_200);
     expect(shouldCompactOnPromptSend(115_199, 128_000)).toBe(false);
     expect(shouldCompactOnPromptSend(115_200, 128_000)).toBe(true);
+    expect(shouldCompactOnPromptSend(50, 1)).toBe(false);
     expect(estimateTokens("12345678")).toBe(2);
   });
 
@@ -62,5 +124,274 @@ describe("compaction helpers", () => {
       '"cloudflare" "worker" "AND" "1102" "OR" "cpu"',
     );
     expect(sanitizeFtsQuery("!!!")).toBe("");
+  });
+
+  it("gates runCompactionIfNeeded with one aggregate query and skips content_text below threshold", async () => {
+    const queries: Array<{ sql: string; params: readonly unknown[] }> = [];
+    const batchCalls: D1PreparedStatement[][] = [];
+
+    const mockDb = {
+      prepare(sql: string) {
+        let bound: readonly unknown[] = [];
+        const stmt = {
+          bind(...args: unknown[]) {
+            bound = args;
+            return stmt;
+          },
+          async first<T>() {
+            queries.push({ sql, params: bound });
+            return { cnt: 12, total_tokens: 40_000 } as T;
+          },
+          async all<T>() {
+            queries.push({ sql, params: bound });
+            return { results: [] as T[] };
+          },
+          async run() {
+            queries.push({ sql, params: bound });
+            return { meta: { changes: 0 } };
+          },
+        };
+        return stmt;
+      },
+      async batch(stmts: D1PreparedStatement[]) {
+        batchCalls.push(stmts);
+        return [];
+      },
+    } as unknown as D1Database;
+
+    const mockFetch = vi.fn<typeof fetch>();
+    const result = await runCompactionIfNeeded(
+      mockDb,
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "test-key" },
+      "sarvam-105b",
+      128_000,
+      "thr_noop",
+      "Summarize:\n{{transcript_chunk}}",
+      1_700_000_000_000,
+      mockFetch,
+    );
+
+    expect(result).toEqual({
+      compacted: false,
+      coveredMessageCount: 0,
+      sourceTokenEstimate: 40_000,
+    });
+    expect(queries).toHaveLength(1);
+    expect(queries[0]?.sql).toContain("COUNT(*)");
+    expect(queries[0]?.sql).not.toContain("SELECT id, role");
+    expect(batchCalls).toHaveLength(0);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("bounds compacted rows to 50, respects 120K char cap, and emits 3 statements with deterministic (created_at, id) range update", async () => {
+    interface CapturedStmt {
+      readonly sql: string;
+      readonly params: readonly unknown[];
+    }
+    const selectQueries: CapturedStmt[] = [];
+    const capturedBatch: CapturedStmt[] = [];
+
+    const fetchedRows = Array.from({ length: 50 }, (_, idx) => ({
+      id: `msg_${String(idx + 1).padStart(3, "0")}`,
+      role: idx % 2 === 0 ? "user" : "assistant",
+      content_text: `Message body ${idx + 1} ${"x".repeat(4000)}`,
+      token_estimate: 1000,
+      // Shared timestamp for rows 25..35 to verify deterministic tie-breaking on id.
+      created_at: idx >= 24 && idx <= 34 ? 1_700_000_050_000 : 1_700_000_000_000 + idx * 1000,
+    }));
+
+    const mockDb = {
+      prepare(sql: string) {
+        let bound: readonly unknown[] = [];
+        const stmt = {
+          sql,
+          get params() {
+            return bound;
+          },
+          bind(...args: unknown[]) {
+            bound = args;
+            return stmt;
+          },
+          async first<T>() {
+            selectQueries.push({ sql, params: bound });
+            return { cnt: 100, total_tokens: 120_000 } as T;
+          },
+          async all<T>() {
+            selectQueries.push({ sql, params: bound });
+            return { results: fetchedRows as unknown as T[] };
+          },
+          async run() {
+            return { meta: { changes: 1 } };
+          },
+        };
+        return stmt;
+      },
+      async batch(stmts: D1PreparedStatement[]) {
+        for (const s of stmts) {
+          const captured = s as unknown as CapturedStmt;
+          capturedBatch.push({ sql: captured.sql, params: captured.params });
+        }
+        return stmts.map(() => ({ success: true, results: [], meta: {} }));
+      },
+    } as unknown as D1Database;
+
+    const mockFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          model: "sarvam-105b",
+          choices: [{ message: { content: "Compacted summary" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const result = await runCompactionIfNeeded(
+      mockDb,
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "test-key" },
+      "sarvam-105b",
+      128_000,
+      "thr_long",
+      "Summarize:\n{{transcript_chunk}}",
+      1_700_000_999_000,
+      mockFetch,
+    );
+
+    expect(result.compacted).toBe(true);
+    expect(result.summaryMarkdown).toBe("Compacted summary");
+    // 100 * 0.7 = 70, capped to MAX_COMPACTION_ROWS = 50 in SQL LIMIT.
+    expect(selectQueries).toHaveLength(2);
+    expect(selectQueries[1]?.sql).toContain("ORDER BY created_at ASC, id ASC");
+    expect(selectQueries[1]?.sql).toContain("LIMIT ?2");
+    expect(selectQueries[1]?.params).toEqual(["thr_long", 50]);
+
+    // Each formatted message is ~4024 chars, so 120_000 char cap stops at 29 messages (< 50).
+    expect(result.coveredMessageCount).toBeGreaterThan(0);
+    expect(result.coveredMessageCount).toBeLessThan(50);
+
+    // Exactly 3 statements in db.batch regardless of compacted message count.
+    expect(capturedBatch).toHaveLength(3);
+    expect(capturedBatch[0]?.sql).toContain("INSERT INTO compactions");
+    expect(capturedBatch[1]?.sql).toContain("UPDATE threads SET active_compaction_id");
+    expect(capturedBatch[2]?.sql).toContain("UPDATE messages");
+    expect(capturedBatch[2]?.sql).toContain("created_at < ?3 OR (created_at = ?3 AND id <= ?4)");
+
+    const lastCompacted = fetchedRows[result.coveredMessageCount - 1];
+    expect(capturedBatch[2]?.params[2]).toBe(lastCompacted?.created_at);
+    expect(capturedBatch[2]?.params[3]).toBe(lastCompacted?.id);
+  });
+
+  it("loads multiple active prompts in a single parameterized IN query via fetchActivePrompts", async () => {
+    const executed: Array<{ sql: string; params: readonly unknown[] }> = [];
+    const mockDb = {
+      prepare(sql: string) {
+        let bound: readonly unknown[] = [];
+        const stmt = {
+          bind(...args: unknown[]) {
+            bound = args;
+            return stmt;
+          },
+          async all<T>() {
+            executed.push({ sql, params: bound });
+            return {
+              results: [
+                {
+                  slug: "mode.guided_chat",
+                  allowed_vars_json: '["active_node_context","compaction_summary"]',
+                  version_id: "pv_1",
+                  content_md: "Guided mode prompt",
+                },
+                {
+                  slug: "title.generate",
+                  allowed_vars_json: '["first_message"]',
+                  version_id: "pv_2",
+                  content_md: "Title prompt",
+                },
+              ] as unknown as T[],
+            };
+          },
+        };
+        return stmt;
+      },
+    } as unknown as D1Database;
+
+    const empty = await fetchActivePrompts(mockDb, []);
+    expect(empty.size).toBe(0);
+    expect(executed).toHaveLength(0);
+
+    const prompts = await fetchActivePrompts(mockDb, [
+      "mode.guided_chat",
+      "title.generate",
+      "mode.guided_chat",
+    ]);
+    expect(executed).toHaveLength(1);
+    expect(executed[0]?.sql).toContain("WHERE p.slug IN (?1, ?2)");
+    expect(executed[0]?.sql).toContain("LIMIT ?3");
+    expect(executed[0]?.params).toEqual(["mode.guided_chat", "title.generate", 2]);
+    expect(prompts.get("mode.guided_chat")?.contentMd).toBe("Guided mode prompt");
+    expect(prompts.get("title.generate")?.contentMd).toBe("Title prompt");
+  });
+
+  it("builds thread-scoped FTS5 MATCH queries and strips quotes from threadId", () => {
+    expect(buildThreadScopedFtsQuery("thr_abc-123", "worker timeout")).toBe(
+      'thread_id:"thr_abc-123" AND content_text:("worker" "timeout")',
+    );
+    expect(buildThreadScopedFtsQuery('thr_"quoted"', "timeout")).toBe(
+      'thread_id:"thr_quoted" AND content_text:("timeout")',
+    );
+    expect(buildThreadScopedFtsQuery("thr_1", "!!!")).toBe("");
+    expect(buildThreadScopedFtsQuery('  """  ', "timeout")).toBe("");
+  });
+
+  it("queries external-content messages_fts via rowid join and content-only bm25 weights", async () => {
+    const recorded: Array<{ sql: string; params: readonly unknown[] }> = [];
+    const mockDb = {
+      prepare(sql: string) {
+        return {
+          bind(...params: unknown[]) {
+            recorded.push({ sql, params });
+            return {
+              async all<T>() {
+                return {
+                  results: [
+                    {
+                      message_id: "msg_1",
+                      role: "user",
+                      snippet: "Investigating [timeout] errors",
+                      created_at: 1700000000000,
+                      rank: -1.25,
+                    },
+                  ] as unknown as T[],
+                };
+              },
+            };
+          },
+        };
+      },
+    } as unknown as D1Database;
+
+    const hits = await searchTranscriptFts(mockDb, "thr_abc-123", "timeout", 15);
+    expect(hits).toEqual([
+      {
+        messageId: "msg_1",
+        role: "user",
+        snippet: "Investigating [timeout] errors",
+        createdAt: 1700000000000,
+        rank: -1.25,
+      },
+    ]);
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0]?.sql).toContain("JOIN messages m ON m.rowid = messages_fts.rowid");
+    expect(recorded[0]?.sql).toContain("WHERE messages_fts MATCH ?1 AND m.thread_id = ?2");
+    expect(recorded[0]?.sql).toContain("bm25(messages_fts, 1.0, 0.0)");
+    expect(recorded[0]?.params).toEqual([
+      'thread_id:"thr_abc-123" AND content_text:("timeout")',
+      "thr_abc-123",
+      15,
+    ]);
+
+    const emptyHits = await searchTranscriptFts(mockDb, "thr_abc-123", "   ", 10);
+    expect(emptyHits).toEqual([]);
+    expect(recorded).toHaveLength(1);
   });
 });

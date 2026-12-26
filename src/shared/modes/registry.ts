@@ -33,30 +33,3 @@ export function listModes(): readonly ModePlugin[] {
 export function getModePlugin(id: LearningModeId): ModePlugin | undefined {
   return MODE_REGISTRY.get(id);
 }
-
-/**
- * Returns true when the given string matches a registered learning mode ID.
- *
- * Example:
- * ```ts
- * if (isValidLearningMode(rawMode)) { ... }
- * ```
- */
-export function isValidLearningMode(value: string): value is LearningModeId {
-  return MODE_REGISTRY.has(value as LearningModeId);
-}
-
-/**
- * Returns a valid registered learning mode ID, falling back when unrecognized.
- *
- * Example:
- * ```ts
- * const mode = normalizeLearningMode(rawMode); // defaults to "guided_chat"
- * ```
- */
-export function normalizeLearningMode(
-  value: string,
-  fallback: LearningModeId = "guided_chat",
-): LearningModeId {
-  return isValidLearningMode(value) ? value : fallback;
-}

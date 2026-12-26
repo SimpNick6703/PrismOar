@@ -1,0 +1,223 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import type { CartridgeBundle } from "../../src/shared/cartridge-schema.js";
+import { App, getDocumentTitle, ROUTE_META, type RouteTab } from "../../src/client/App.js";
+import { AdminConsole } from "../../src/client/components/AdminConsole.js";
+import { BlueprintLanding } from "../../src/client/components/BlueprintLanding.js";
+import { CircuitMiniGame } from "../../src/client/components/CircuitMiniGame.js";
+import { FormField } from "../../src/client/components/FormField.js";
+import { SettingsView } from "../../src/client/components/SettingsView.js";
+import { SplitDiffDemo } from "../../src/client/components/SplitDiffDemo.js";
+import { WorkspaceView } from "../../src/client/components/WorkspaceView.js";
+
+const SAMPLE_BUNDLE: CartridgeBundle = {
+  id: "starter-test",
+  title: "Outage Root Cause Investigation Lab",
+  mode: "diagnose",
+  graph: {
+    nodes: [
+      { id: "n1", label: "Observe 502 spike", kind: "start" },
+      { id: "n2", label: "Verify rollback", kind: "goal" },
+    ],
+    edges: [{ src: "n1", dst: "n2", label: "inspect", probability: 0.7 }],
+  },
+  files: [],
+};
+
+describe("FormField accessibility", () => {
+  it("associates visible label htmlFor with control id via useId()", () => {
+    const html = renderToStaticMarkup(
+      createElement(FormField, {
+        label: "Provider API key",
+        hint: "Stored in session only.",
+        children: ({ id, describedById }) =>
+          createElement("input", {
+            id,
+            type: "password",
+            "aria-describedby": describedById,
+          }),
+      }),
+    );
+
+    const forMatch = html.match(/<label for="([^"]+)" class="field-label">Provider API key<\/label>/);
+    expect(forMatch).not.toBeNull();
+    const controlId = forMatch?.[1] ?? "";
+    expect(controlId.length).toBeGreaterThan(0);
+    expect(html).toContain(`id="${controlId}"`);
+    expect(html).toContain(`aria-describedby="${controlId}-hint"`);
+    expect(html).toContain(`id="${controlId}-hint"`);
+  });
+
+  it("renders sr-only label when visuallyHidden is true", () => {
+    const html = renderToStaticMarkup(
+      createElement(FormField, {
+        label: "Conversation message",
+        visuallyHidden: true,
+        children: ({ id }) => createElement("input", { id, type: "text" }),
+      }),
+    );
+
+    expect(html).toContain('class="sr-only">Conversation message</label>');
+    const forMatch = html.match(/for="([^"]+)"/);
+    expect(forMatch).not.toBeNull();
+    expect(html).toContain(`id="${forMatch?.[1] ?? ""}"`);
+  });
+});
+
+describe("Route metadata, landmarks, and single h1 per view", () => {
+  it("resolves unique route titles ending in PrismOar for all routes and auth fallbacks", () => {
+    const routes: readonly RouteTab[] = [
+      "overview",
+      "workspace",
+      "diff",
+      "settings",
+      "admin",
+      "privacy",
+      "terms",
+    ];
+    const titles = routes.map((r) => getDocumentTitle(r, { effectiveRole: "admin" }));
+    expect(new Set(titles).size).toBe(routes.length);
+    for (const title of titles) {
+      expect(title.endsWith("PrismOar")).toBe(true);
+    }
+    expect(Object.keys(ROUTE_META)).toHaveLength(7);
+    expect(getDocumentTitle("settings", null)).toBe("Sign In Required - PrismOar");
+    expect(getDocumentTitle("admin", { effectiveRole: "user" })).toBe(
+      "Admin Access Required - PrismOar",
+    );
+  });
+
+  it("renders skip link before header, main target, aria-current, and ARIA topbar states in App", () => {
+    const html = renderToStaticMarkup(createElement(App));
+    const skipIdx = html.indexOf('class="skip-link" href="#main-content"');
+    const headerIdx = html.indexOf('<header class="topbar"');
+    expect(skipIdx).toBeGreaterThan(-1);
+    expect(headerIdx).toBeGreaterThan(skipIdx);
+    expect(html).toContain('<main id="main-content" tabindex="-1"');
+    expect(html).toContain('aria-current="page"');
+    expect(html).toContain('aria-pressed="false"');
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).toContain('aria-controls="auth-popover-panel"');
+    expect(html).not.toContain('role="menu"');
+    expect(html).toContain('role="status" aria-live="polite"');
+    expect(html.match(/<h1[\s>]/g)).toHaveLength(1);
+  });
+
+  it("renders aria-pressed on BlueprintLanding mode pills", () => {
+    const html = renderToStaticMarkup(
+      createElement(BlueprintLanding, {
+        signedIn: false,
+        recentPaths: [],
+        onStartCustomPath: () => undefined,
+        onOpenRecentPath: () => undefined,
+        onOpenStarter: () => undefined,
+        onSignInClick: () => undefined,
+      }),
+    );
+    expect(html).toContain('aria-pressed="true">Guided Chat</button>');
+    expect(html).toContain('aria-pressed="false">Diagnose</button>');
+    expect(html).toContain('aria-pressed="false">Quest</button>');
+    expect(html.match(/<h1[\s>]/g)).toHaveLength(1);
+  });
+});
+
+describe("WorkspaceView Learning Map and composer accessibility", () => {
+  it("uses role=group on SVG, aria-pressed and aria-labelledby on nodes, pan buttons, and labeled composer", () => {
+    const html = renderToStaticMarkup(
+      createElement(WorkspaceView, {
+        starters: [SAMPLE_BUNDLE],
+        activeBundle: SAMPLE_BUNDLE,
+        onSelectBundle: () => undefined,
+      }),
+    );
+
+    expect(html.match(/<h1[\s>]/g)).toHaveLength(1);
+    expect(html).toContain('<h1 class="sr-only">Workspace: Outage Root Cause Investigation Lab</h1>');
+    expect(html).toContain('class="ws-pan-svg"');
+    expect(html).toContain('role="group" aria-label="Interactive state-machine learning map"');
+    expect(html).not.toContain('role="img"');
+    expect(html).toContain('role="region" aria-label="Learning map viewport"');
+    expect(html).toContain('tabindex="0"');
+    expect(html).toContain('aria-label="Pan left"');
+    expect(html).toContain('aria-label="Pan up"');
+    expect(html).toContain('aria-label="Pan down"');
+    expect(html).toContain('aria-label="Pan right"');
+    expect(html).toContain('aria-pressed="true"');
+    expect(html).toContain('aria-labelledby="');
+    expect(html).toContain('aria-expanded="true"');
+    expect(html).toContain('role="status" aria-live="polite"');
+
+    const composerLabel = html.match(
+      /<label for="([^"]+)" class="sr-only">Conversation message<\/label>/,
+    );
+    expect(composerLabel).not.toBeNull();
+    expect(html).toContain(`id="${composerLabel?.[1] ?? ""}"`);
+  });
+});
+
+describe("SettingsView and AdminConsole accessibility", () => {
+  it("renders single h1, live status region, and FormField label in SettingsView", () => {
+    const html = renderToStaticMarkup(
+      createElement(SettingsView, { userAuditLogEnabled: false }),
+    );
+
+    expect(html.match(/<h1[\s>]/g)).toHaveLength(1);
+    expect(html).toContain("<h1>Settings &amp; Credentials</h1>");
+    expect(html).toContain('role="status" aria-live="polite"');
+    const byokLabel = html.match(
+      /<label for="([^"]+)" class="field-label">Provider API key<\/label>/,
+    );
+    expect(byokLabel).not.toBeNull();
+    expect(html).toContain(`id="${byokLabel?.[1] ?? ""}"`);
+  });
+
+  it("renders single h1, live status region, aria-pressed tabs, and FormField labels in AdminConsole", () => {
+    const html = renderToStaticMarkup(createElement(AdminConsole));
+
+    expect(html.match(/<h1[\s>]/g)).toHaveLength(1);
+    expect(html).toContain("<h1>Admin Console</h1>");
+    expect(html).toContain('role="status" aria-live="polite"');
+    expect(html).toContain('aria-pressed="true">Prompts</button>');
+    expect(html).toContain('aria-pressed="false">Secrets</button>');
+    expect(html).toContain('aria-pressed="false">OTLP</button>');
+    expect(html).toContain('aria-pressed="false">Debug</button>');
+    expect(html).toContain('aria-pressed="false">Admins</button>');
+
+    const promptLabel = html.match(
+      /<label for="([^"]+)" class="field-label">Prompt template markdown<\/label>/,
+    );
+    expect(promptLabel).not.toBeNull();
+    expect(html).toContain(`id="${promptLabel?.[1] ?? ""}"`);
+
+    const summaryLabel = html.match(
+      /<label for="([^"]+)" class="field-label">Change summary<\/label>/,
+    );
+    expect(summaryLabel).not.toBeNull();
+    expect(html).toContain(`id="${summaryLabel?.[1] ?? ""}"`);
+  });
+});
+
+describe("CircuitMiniGame and SplitDiffDemo accessibility", () => {
+  it("renders disclosure ARIA attributes on Board Duel launcher", () => {
+    const html = renderToStaticMarkup(createElement(CircuitMiniGame));
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).toContain('aria-controls="board-duel-panel"');
+    expect(html).toContain(">Board Duel</button>");
+  });
+
+  it("renders h1, aria-pressed toggle, caption, thead th scope=col, and non-color markers in SplitDiffDemo", () => {
+    const html = renderToStaticMarkup(createElement(SplitDiffDemo));
+
+    expect(html.match(/<h1[\s>]/g)).toHaveLength(1);
+    expect(html).toContain("<h1>Prompt Split Diff Viewer</h1>");
+    expect(html).toContain('aria-pressed="true"');
+    expect(html).toContain('<caption class="sr-only">Side-by-side prompt revision comparison</caption>');
+    expect(html).toContain("<thead>");
+    expect(html.match(/<th scope="col"/g)).toHaveLength(4);
+    expect(html).toContain('class="diff-marker diff-marker-add" aria-hidden="true">+</span>');
+    expect(html).toContain('<span class="sr-only">Added: </span>');
+    expect(html).toContain('class="diff-marker diff-marker-change" aria-hidden="true">~</span>');
+    expect(html).toContain('<span class="sr-only">Changed: </span>');
+  });
+});

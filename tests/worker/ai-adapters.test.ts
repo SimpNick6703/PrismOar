@@ -128,6 +128,23 @@ describe("openai-compat adapter", () => {
       "deepseekv4-pro",
     ]);
   });
+
+  it("preserves prismoar-chat-v1, excludes dall-e-3 with empty endpoints, and always blocks unwhitelisted serverless models", () => {
+    const parsed = parseModelsResponse({
+      data: [
+        { id: "prismoar-chat-v1", type: "chat", access: "standard", whitelisted: true, endpoints: ["/chat/completions"] },
+        { id: "dall-e-3", endpoints: [] },
+        { id: "restricted-serverless", type: "chat", access: "standard", whitelisted: false, endpoints: ["/chat/completions"] },
+        { id: "provisioned-chat", type: "chat", access: "provisioned", whitelisted: false, endpoints: ["/chat/completions"] },
+      ],
+    });
+
+    const standardOnly = filterChatModels(parsed, false);
+    expect(standardOnly.map((m) => m.id)).toEqual(["prismoar-chat-v1"]);
+
+    const withProvisioned = filterChatModels(parsed, true);
+    expect(withProvisioned.map((m) => m.id)).toEqual(["prismoar-chat-v1", "provisioned-chat"]);
+  });
 });
 
 describe("sarvam-prism adapter", () => {

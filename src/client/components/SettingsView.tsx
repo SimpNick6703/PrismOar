@@ -1,13 +1,74 @@
 import { useEffect, useState, type FormEvent, type ReactElement } from "react";
 import { formatLocalDateTime } from "../../shared/format-time.js";
+import {
+  isNullableNumber,
+  isNullableString,
+  parseArray,
+  parseBoolean,
+  parseFiniteNumber,
+  parseLiteral,
+  parseRecord,
+  parseString,
+} from "../../shared/runtime-guards.js";
 import { apiFetch, getSessionByokKey, setSessionByokKey } from "../api.js";
+import { FormField } from "./FormField.js";
 
-interface CreditsData {
+export interface CreditsData {
   readonly percentUsed: number;
   readonly dailyLimitInr: number;
   readonly expiresAt: string;
   readonly byokSaved: boolean;
   readonly byokExpiresAt: number | null;
+}
+
+export interface CreditMeterAriaProps {
+  readonly valueNow: number;
+  readonly valueText: string;
+}
+
+/**
+ * Computes clamped 0..100 numeric value and spoken value text for the hosted
+ * credit meter.
+ */
+export function buildCreditMeterProps(
+  credits: CreditsData | null,
+  sessionByokActive = false,
+): CreditMeterAriaProps {
+  const raw = credits?.percentUsed ?? 0;
+  const safe = Number.isFinite(raw) ? raw : 0;
+  const valueNow = Math.max(0, Math.min(100, Math.round(safe)));
+  const valueText =
+    credits?.byokSaved || sessionByokActive ? "BYOK active" : `${valueNow}% used`;
+  return { valueNow, valueText };
+}
+
+/**
+ * Accessible hosted credit usage meter exposing WCAG 4.1.2 meter semantics.
+ */
+export function CreditMeter({
+  credits,
+  sessionByokActive = false,
+}: {
+  readonly credits: CreditsData | null;
+  readonly sessionByokActive?: boolean;
+}): ReactElement {
+  const { valueNow, valueText } = buildCreditMeterProps(credits, sessionByokActive);
+  return (
+    <meter
+      className="credit-meter"
+      role="meter"
+      min={0}
+      max={100}
+      value={valueNow}
+      aria-label="Hosted credits used"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={valueNow}
+      aria-valuetext={valueText}
+    >
+      {valueText}
+    </meter>
+  );
 }
 
 interface PreferencesData {
@@ -33,6 +94,100 @@ interface SettingsViewProps {
   readonly userAuditLogEnabled: boolean;
 }
 
+const parseDocIntelProvider = parseLiteral<"sarvam" | "azure">("sarvam", "azure");
+
+function parseCreditsData(value: unknown): CreditsData | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const percentUsed = parseFiniteNumber(rec["percentUsed"]);
+  const dailyLimitInr = parseFiniteNumber(rec["dailyLimitInr"]);
+  const expiresAt = parseString(rec["expiresAt"]);
+  const byokSaved = parseBoolean(rec["byokSaved"]);
+  const byokExpiresAt = rec["byokExpiresAt"];
+  if (
+    percentUsed === null ||
+    dailyLimitInr === null ||
+    expiresAt === null ||
+    byokSaved === null ||
+    !isNullableNumber(byokExpiresAt)
+  ) {
+    return null;
+  }
+  return { percentUsed, dailyLimitInr, expiresAt, byokSaved, byokExpiresAt };
+}
+
+function parsePreferencesData(value: unknown): PreferencesData | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const moderationOptOut = parseBoolean(rec["moderationOptOut"]);
+  const docIntelProvider = parseDocIntelProvider(rec["docIntelProvider"]);
+  if (moderationOptOut === null || docIntelProvider === null) {
+    return null;
+  }
+  return { moderationOptOut, docIntelProvider };
+}
+
+function parseIdentityItem(value: unknown): IdentityItem | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const provider = parseString(rec["provider"]);
+  const providerUserId = parseString(rec["providerUserId"]);
+  const createdAt = parseFiniteNumber(rec["createdAt"]);
+  if (provider === null || providerUserId === null || createdAt === null) {
+    return null;
+  }
+  return { provider, providerUserId, createdAt };
+}
+
+const parseIdentityItems = parseArray(parseIdentityItem);
+
+function parseAuditEntry(value: unknown): AuditEntry | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const action = parseString(rec["action"]);
+  const summary = parseString(rec["summary"]);
+  const requestId = rec["requestId"];
+  const createdAt = parseFiniteNumber(rec["createdAt"]);
+  if (
+    id === null ||
+    action === null ||
+    summary === null ||
+    !isNullableString(requestId) ||
+    createdAt === null
+  ) {
+    return null;
+  }
+  return { id, action, summary, requestId, createdAt };
+}
+
+const parseAuditEntries = parseArray(parseAuditEntry);
+
+function parseSavedByok(value: unknown): { readonly saved: boolean; readonly last4: string } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const saved = parseBoolean(rec["saved"]);
+  const last4 = parseString(rec["last4"]);
+  if (saved === null || last4 === null) return null;
+  return { saved, last4 };
+}
+
+function parseDeletedFlag(value: unknown): { readonly deleted: boolean } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const deleted = parseBoolean(rec["deleted"]);
+  if (deleted === null) return null;
+  return { deleted };
+}
+
+function parseUnlinkedFlag(value: unknown): { readonly unlinked: boolean } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const unlinked = parseBoolean(rec["unlinked"]);
+  if (unlinked === null) return null;
+  return { unlinked };
+}
+
 /**
  * Signed-in user settings panel: hosted INR credit %, BYOK key controls,
  * moderation & document intelligence preferences, linked identities, and
@@ -47,6 +202,9 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
   const [identities, setIdentities] = useState<readonly IdentityItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<readonly AuditEntry[]>([]);
   const [byokInput, setByokInput] = useState<string>(() => getSessionByokKey());
+  const [sessionByokActive, setSessionByokActive] = useState<boolean>(
+    () => getSessionByokKey().length > 0,
+  );
   const [saveToD1, setSaveToD1] = useState(false);
   const [showProvisioned, setShowProvisioned] = useState<boolean>(() => {
     try {
@@ -59,15 +217,15 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
 
   async function refreshAll(): Promise<void> {
     const [credRes, prefRes, idRes] = await Promise.all([
-      apiFetch<CreditsData>("/api/me/credits"),
-      apiFetch<PreferencesData>("/api/me/preferences"),
-      apiFetch<readonly IdentityItem[]>("/api/me/identities"),
+      apiFetch("/api/me/credits", parseCreditsData),
+      apiFetch("/api/me/preferences", parsePreferencesData),
+      apiFetch("/api/me/identities", parseIdentityItems),
     ]);
     if (credRes.ok && credRes.envelope?.data) setCredits(credRes.envelope.data);
     if (prefRes.ok && prefRes.envelope?.data) setPrefs(prefRes.envelope.data);
     if (idRes.ok && idRes.envelope?.data) setIdentities(idRes.envelope.data);
     if (userAuditLogEnabled) {
-      const logRes = await apiFetch<readonly AuditEntry[]>("/api/me/audit-logs");
+      const logRes = await apiFetch("/api/me/audit-logs", parseAuditEntries);
       if (logRes.ok && logRes.envelope?.data) setAuditLogs(logRes.envelope.data);
     }
   }
@@ -77,7 +235,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
   }, [userAuditLogEnabled]);
 
   async function handleSavePrefs(next: PreferencesData): Promise<void> {
-    const res = await apiFetch<PreferencesData>("/api/me/preferences", {
+    const res = await apiFetch("/api/me/preferences", parsePreferencesData, {
       method: "PATCH",
       body: JSON.stringify(next),
     });
@@ -95,6 +253,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
     const trimmed = byokInput.trim();
     if (!saveToD1) {
       setSessionByokKey(trimmed);
+      setSessionByokActive(trimmed.length > 0);
       setStatusMsg(
         trimmed.length > 0
           ? "Key stored in this tab's session only (clears when tab closes)."
@@ -106,12 +265,13 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
       setStatusMsg("Enter a valid API key before saving to D1.");
       return;
     }
-    const res = await apiFetch<{ saved: boolean; last4: string }>("/api/settings/sarvam", {
+    const res = await apiFetch("/api/settings/sarvam", parseSavedByok, {
       method: "POST",
       body: JSON.stringify({ apiKey: trimmed, planTier: "payg", maxOutputTokens: 4096 }),
     });
     if (res.ok && res.envelope?.data) {
       setSessionByokKey("");
+      setSessionByokActive(false);
       setByokInput("");
       setStatusMsg(`Encrypted key saved (ending ${res.envelope.data.last4}, 15d TTL).`);
       void refreshAll();
@@ -121,7 +281,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
   }
 
   async function handleDeleteSavedByok(): Promise<void> {
-    const res = await apiFetch<{ deleted: boolean }>("/api/settings/sarvam", { method: "DELETE" });
+    const res = await apiFetch("/api/settings/sarvam", parseDeletedFlag, { method: "DELETE" });
     if (res.ok) {
       setStatusMsg("Saved BYOK key removed from D1.");
       void refreshAll();
@@ -129,7 +289,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
   }
 
   async function handleUnlink(provider: string): Promise<void> {
-    const res = await apiFetch<{ unlinked: boolean }>(`/api/me/identities/${provider}`, {
+    const res = await apiFetch(`/api/me/identities/${provider}`, parseUnlinkedFlag, {
       method: "DELETE",
     });
     if (res.ok) {
@@ -143,16 +303,18 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
   return (
     <section>
       <div className="section-title">
-        <h2>Settings &amp; Credentials</h2>
-        {statusMsg !== null && <span className="starter-meta">{statusMsg}</span>}
+        <h1>Settings &amp; Credentials</h1>
+        <span className="starter-meta" role="status" aria-live="polite">
+          {statusMsg ?? ""}
+        </span>
       </div>
 
-      <div className="tile-grid" style={{ gridTemplateColumns: "repeat(2, minmax(0, 1fr))" }}>
+      <div className="settings-grid">
         <div className="panel">
           <div className="panel-head">
             <strong>Hosted Credits</strong>
             <span className="tile-tag">
-              {credits?.byokSaved ? "BYOK active" : `${credits?.percentUsed ?? 0}% used`}
+              {buildCreditMeterProps(credits, sessionByokActive).valueText}
             </span>
           </div>
           <div className="panel-body">
@@ -164,12 +326,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
                 Expires: {formatLocalDateTime(credits.expiresAt)}
               </div>
             )}
-            <div className="meter-track" aria-label="Hosted credits used">
-              <div
-                className="meter-fill"
-                style={{ width: `${Math.min(100, credits?.percentUsed ?? 0)}%` }}
-              />
-            </div>
+            <CreditMeter credits={credits} sessionByokActive={sessionByokActive} />
             {credits?.byokSaved && (
               <button
                 type="button"
@@ -188,14 +345,19 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
             <span className="tile-tag">session-only default</span>
           </div>
           <form className="panel-body" onSubmit={(e) => void handleSaveByok(e)}>
-            <input
-              type="password"
-              className="text-input"
-              value={byokInput}
-              onChange={(e) => setByokInput(e.target.value)}
-              placeholder="Paste provider API key..."
-              autoComplete="off"
-            />
+            <FormField id="byok-api-key-input" label="Provider API key">
+              {({ id }) => (
+                <input
+                  id={id}
+                  type="password"
+                  className="text-input"
+                  value={byokInput}
+                  onChange={(e) => setByokInput(e.target.value)}
+                  placeholder="Paste provider API key..."
+                  autoComplete="off"
+                />
+              )}
+            </FormField>
             <label className="check-row">
               <input
                 type="checkbox"
@@ -291,7 +453,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
       </div>
 
       {userAuditLogEnabled && (
-        <div className="panel" style={{ marginTop: "16px" }}>
+        <div className="panel settings-audit-panel">
           <div className="panel-head">
             <strong>Your Activity Log</strong>
             <span className="starter-meta">system local time</span>

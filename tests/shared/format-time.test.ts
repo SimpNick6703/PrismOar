@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { formatLocalDateTime, formatLocalTime, utcDateKey } from "../../src/shared/format-time.js";
+import {
+  formatLocalDateTime,
+  formatLocalTime,
+  getLocalDateTimeCacheSize,
+} from "../../src/shared/format-time.js";
 
 describe("format-time (system local timezone)", () => {
   it("formats epoch ms and ISO strings without hardcoding UTC or offsets", () => {
@@ -35,8 +39,24 @@ describe("format-time (system local timezone)", () => {
     expect(formatLocalDateTime(Number.NaN)).toBe("--");
   });
 
-  it("formats YYYY-MM-DD UTC date keys for server-side ledger partitioning", () => {
-    expect(utcDateKey(Date.UTC(2026, 11, 26, 23, 59, 59))).toBe("2026-12-26");
-    expect(utcDateKey(Date.UTC(2026, 0, 1, 0, 0, 0))).toBe("2026-01-01");
+  it("caches repeated timestamps and bounds cache size to 512 entries", () => {
+    const baseMs = Date.UTC(2025, 0, 1, 0, 0, 0);
+
+    const first = formatLocalDateTime(baseMs);
+    const sizeAfterFirst = getLocalDateTimeCacheSize();
+
+    // Repeating the same epoch ms (as number, Date, or ISO string) must reuse the same entry.
+    expect(formatLocalDateTime(baseMs)).toBe(first);
+    expect(formatLocalDateTime(new Date(baseMs))).toBe(first);
+    expect(formatLocalDateTime(new Date(baseMs).toISOString())).toBe(first);
+    expect(getLocalDateTimeCacheSize()).toBe(sizeAfterFirst);
+
+    // Insert 600 distinct timestamps and confirm the cache stays bounded at 512 entries.
+    for (let i = 1; i <= 600; i += 1) {
+      formatLocalDateTime(baseMs + i * 60_000);
+    }
+    expect(getLocalDateTimeCacheSize()).toBe(512);
+    expect(formatLocalDateTime(baseMs)).toBe(first);
+    expect(getLocalDateTimeCacheSize()).toBe(512);
   });
 });

@@ -23,12 +23,35 @@ function base64ToBytes(encoded: string): Uint8Array<ArrayBuffer> {
   return out;
 }
 
+const MAX_AES_KEY_CACHE_ENTRIES = 16;
+const aesKeyCache = new Map<string, CryptoKey>();
+
+/**
+ * Clears the isolate-level AES-GCM CryptoKey cache (used by unit tests).
+ */
+export function clearAesKeyCache(): void {
+  aesKeyCache.clear();
+}
+
 async function importAesKey(base64Key: string, usage: "encrypt" | "decrypt"): Promise<CryptoKey> {
+  const cacheKey = `${usage}:${base64Key}`;
+  const cached = aesKeyCache.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
   const raw = base64ToBytes(base64Key);
   if (raw.byteLength !== 32) {
     throw new Error("CREDENTIAL_ENCRYPTION_KEY must decode to exactly 32 bytes.");
   }
-  return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, [usage]);
+  const imported = await crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, [usage]);
+  if (aesKeyCache.size >= MAX_AES_KEY_CACHE_ENTRIES) {
+    const oldestKey = aesKeyCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      aesKeyCache.delete(oldestKey);
+    }
+  }
+  aesKeyCache.set(cacheKey, imported);
+  return imported;
 }
 
 /**
