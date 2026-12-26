@@ -46,6 +46,16 @@ function nodeColor(mode: CartridgeBundle["mode"], active: boolean): string {
   return "rgba(148, 163, 184, 0.36)";
 }
 
+function truncateLabel(label: string, maxLen = 18): string {
+  if (label.length <= maxLen) {
+    return label;
+  }
+  const clipped = label.slice(0, maxLen - 1);
+  const lastSpace = clipped.lastIndexOf(" ");
+  const clean = lastSpace >= 8 ? clipped.slice(0, lastSpace) : clipped;
+  return `${clean}...`;
+}
+
 /**
  * Interactive local split Chat + Decision Graph workspace preview.
  * Displays all timestamps in the viewer's local system timezone.
@@ -334,9 +344,9 @@ export function WorkspaceView({
                     style={{ cursor: "pointer" }}
                   >
                     <rect
-                      x={pos.x - 52}
+                      x={pos.x - 58}
                       y={pos.y - 22}
-                      width={104}
+                      width={116}
                       height={44}
                       rx={activeBundle.mode === "quest" ? 12 : 6}
                       fill={isSelected ? "rgba(37, 99, 235, 0.18)" : "rgba(15, 23, 42, 0.72)"}
@@ -351,7 +361,7 @@ export function WorkspaceView({
                       fontSize="10"
                       fontWeight="600"
                     >
-                      {node.label.slice(0, 16)}
+                      {truncateLabel(node.label)}
                     </text>
                     <text
                       x={pos.x}
