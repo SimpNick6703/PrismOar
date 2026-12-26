@@ -723,6 +723,16 @@ const worker = {
     const db = env.DB;
     const nowMs = Date.now();
     const runTask = async (): Promise<void> => {
+      if (controller.cron === "0 * * * *") {
+        const mode = await getAppSetting(db, "postgres_sync.mode");
+        const flushDaysRaw = await getAppSetting(db, "postgres_sync.flush_after_days");
+        const flushDays = typeof flushDaysRaw === "number" ? flushDaysRaw : 30;
+        const resolvedSyncMode = typeof mode === "string" ? mode : "disabled";
+        await flushAgedSyncedRows(db, flushDays, nowMs, resolvedSyncMode);
+        await expireExportedRepos(db, 20, nowMs);
+        return;
+      }
+
       const mode = await getAppSetting(db, "postgres_sync.mode");
       const endpointRaw = await getAppSetting(db, "postgres_sync.http_endpoint");
       const authToken =
@@ -738,14 +748,6 @@ const worker = {
       await expireTransientRecords(db, nowMs);
       if (mode === "http") {
         await syncWalBatch(db, sink, 50, nowMs);
-      }
-
-      if (controller.cron === "0 * * * *") {
-        const flushDaysRaw = await getAppSetting(db, "postgres_sync.flush_after_days");
-        const flushDays = typeof flushDaysRaw === "number" ? flushDaysRaw : 30;
-        const resolvedSyncMode = typeof mode === "string" ? mode : "disabled";
-        await flushAgedSyncedRows(db, flushDays, nowMs, resolvedSyncMode);
-        await expireExportedRepos(db, 20, nowMs);
       }
     };
     ctx.waitUntil(runTask());

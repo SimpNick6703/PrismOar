@@ -260,8 +260,11 @@ export async function verifyCsrfAndOrigin(
 
 export const INITIAL_ADMINS_SEEDED_KEY = "auth.initial_admins_seeded";
 
+const seededAdminsByDb = new WeakMap<D1Database, Map<string, Promise<void>>>();
+
 /**
- * Seeds INITIAL_ADMIN_IDENTITIES into D1 admin_allowlist at most once during initial bootstrap.
+ * Seeds INITIAL_ADMIN_IDENTITIES into D1 admin_allowlist at most once during initial bootstrap,
+ * memoized per D1Database instance and normalized admin list for the lifetime of the isolate.
  *
  * Example:
  * ```ts
@@ -276,48 +279,68 @@ export async function seedInitialAdmins(
   if (admins.length === 0) {
     return;
   }
-
-  const sentinel = await db
-    .prepare(`SELECT key FROM app_settings WHERE key = ?1 LIMIT 1`)
-    .bind(INITIAL_ADMINS_SEEDED_KEY)
-    .first<{ key: string }>();
-  if (sentinel !== null) {
-    return;
+  const cacheKey = admins
+    .map((entry) => `${entry.provider}:${entry.providerUserId}`)
+    .join(",");
+  let byKey = seededAdminsByDb.get(db);
+  if (byKey === undefined) {
+    byKey = new Map<string, Promise<void>>();
+    seededAdminsByDb.set(db, byKey);
   }
-
-  const existing = await db
-    .prepare(`SELECT COUNT(*) AS cnt FROM admin_allowlist`)
-    .first<{ cnt: number }>();
-  const now = Date.now();
-  if ((existing?.cnt ?? 0) > 0) {
-    await db
-      .prepare(
-        `INSERT OR IGNORE INTO app_settings (key, value_json, description, updated_by, updated_at)
-         VALUES (?1, 'true', 'Marks one-time INITIAL_ADMIN_IDENTITIES bootstrap complete.', 'env', ?2)`,
-      )
-      .bind(INITIAL_ADMINS_SEEDED_KEY, now)
-      .run();
-    return;
+  const existingPromise = byKey.get(cacheKey);
+  if (existingPromise !== undefined) {
+    return existingPromise;
   }
+  const seedPromise: Promise<void> = (async () => {
+    const sentinel = await db
+      .prepare(`SELECT key FROM app_settings WHERE key = ?1 LIMIT 1`)
+      .bind(INITIAL_ADMINS_SEEDED_KEY)
+      .first<{ key: string }>();
+    if (sentinel !== null) {
+      return;
+    }
 
-  const stmts: D1PreparedStatement[] = admins.map((entry) =>
-    db
-      .prepare(
-        `INSERT OR IGNORE INTO admin_allowlist (provider, provider_user_id, note, added_by, created_at)
-         SELECT ?1, ?2, 'bootstrap', 'env', ?3
-         WHERE NOT EXISTS (SELECT 1 FROM app_settings WHERE key = ?4)`,
-      )
-      .bind(entry.provider, entry.providerUserId, now, INITIAL_ADMINS_SEEDED_KEY),
-  );
-  stmts.push(
-    db
-      .prepare(
-        `INSERT OR IGNORE INTO app_settings (key, value_json, description, updated_by, updated_at)
-         VALUES (?1, 'true', 'Marks one-time INITIAL_ADMIN_IDENTITIES bootstrap complete.', 'env', ?2)`,
-      )
-      .bind(INITIAL_ADMINS_SEEDED_KEY, now),
-  );
-  await db.batch(stmts);
+    const existing = await db
+      .prepare(`SELECT COUNT(*) AS cnt FROM admin_allowlist`)
+      .first<{ cnt: number }>();
+    const now = Date.now();
+    if ((existing?.cnt ?? 0) > 0) {
+      await db
+        .prepare(
+          `INSERT OR IGNORE INTO app_settings (key, value_json, description, updated_by, updated_at)
+           VALUES (?1, 'true', 'Marks one-time INITIAL_ADMIN_IDENTITIES bootstrap complete.', 'env', ?2)`,
+        )
+        .bind(INITIAL_ADMINS_SEEDED_KEY, now)
+        .run();
+      return;
+    }
+
+    const stmts: D1PreparedStatement[] = admins.map((entry) =>
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO admin_allowlist (provider, provider_user_id, note, added_by, created_at)
+           SELECT ?1, ?2, 'bootstrap', 'env', ?3
+           WHERE NOT EXISTS (SELECT 1 FROM app_settings WHERE key = ?4)`,
+        )
+        .bind(entry.provider, entry.providerUserId, now, INITIAL_ADMINS_SEEDED_KEY),
+    );
+    stmts.push(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO app_settings (key, value_json, description, updated_by, updated_at)
+           VALUES (?1, 'true', 'Marks one-time INITIAL_ADMIN_IDENTITIES bootstrap complete.', 'env', ?2)`,
+        )
+        .bind(INITIAL_ADMINS_SEEDED_KEY, now),
+    );
+    await db.batch(stmts);
+  })().catch((err: unknown) => {
+    if (byKey.get(cacheKey) === seedPromise) {
+      byKey.delete(cacheKey);
+    }
+    throw err;
+  });
+  byKey.set(cacheKey, seedPromise);
+  return seedPromise;
 }
 
 /**

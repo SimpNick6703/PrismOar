@@ -103,6 +103,19 @@ export function sanitizeFtsQuery(rawQuery: string): string {
 }
 
 /**
+ * Builds a thread-scoped FTS5 MATCH expression by quoting the thread identifier
+ * and constraining content_text to sanitized search terms.
+ */
+export function buildThreadScopedFtsQuery(threadId: string, rawQuery: string): string {
+  const safeQuery = sanitizeFtsQuery(rawQuery);
+  const cleanedThreadId = threadId.replaceAll('"', "").trim();
+  if (safeQuery.length === 0 || cleanedThreadId.length === 0) {
+    return "";
+  }
+  return `thread_id:"${cleanedThreadId}" AND content_text:(${safeQuery})`;
+}
+
+/**
  * Searches archived/full thread messages via SQLite FTS5 BM25 ranking.
  */
 export async function searchTranscriptFts(
@@ -111,22 +124,22 @@ export async function searchTranscriptFts(
   rawQuery: string,
   limit = 10,
 ): Promise<TranscriptSearchHit[]> {
-  const safeQuery = sanitizeFtsQuery(rawQuery);
-  if (safeQuery.length === 0) {
+  const scopedQuery = buildThreadScopedFtsQuery(threadId, rawQuery);
+  if (scopedQuery.length === 0) {
     return [];
   }
   const safeLimit = Math.max(1, Math.min(25, Math.floor(limit)));
   const rows = await db
     .prepare(
       `SELECT m.id AS message_id, m.role, snippet(messages_fts, 0, '[', ']', '...', 18) AS snippet,
-              m.created_at, bm25(messages_fts) AS rank
+              m.created_at, bm25(messages_fts, 1.0, 0.0) AS rank
        FROM messages_fts
-       JOIN messages m ON m.id = messages_fts.message_id
-       WHERE messages_fts MATCH ?1 AND messages_fts.thread_id = ?2
+       JOIN messages m ON m.rowid = messages_fts.rowid
+       WHERE messages_fts MATCH ?1 AND m.thread_id = ?2
        ORDER BY rank
        LIMIT ?3`,
     )
-    .bind(safeQuery, threadId, safeLimit)
+    .bind(scopedQuery, threadId, safeLimit)
     .all<{
       message_id: string;
       role: string;
