@@ -5,6 +5,7 @@ import { decryptWithAad, encryptWithAad, sha256Hex } from "../crypto.js";
 import type { AppEnv } from "../env.js";
 import {
   jsonResponse,
+  readBoundedJson,
   requireAdmin,
   requireCsrf,
   type AppContext,
@@ -40,7 +41,7 @@ export function registerAdminRoutes(
     const rows = await auth.db
       .prepare(
         `SELECT slug, title, description, active_version_id, allowed_vars_json, updated_by, updated_at
-         FROM prompts ORDER BY slug ASC`,
+         FROM prompts ORDER BY slug ASC LIMIT 100`,
       )
       .all<{
         slug: string;
@@ -118,23 +119,25 @@ export function registerAdminRoutes(
       return csrfErr;
     }
     const slug = c.req.param("slug") ?? "";
-    let body: Record<string, unknown> | null = null;
-    try {
-      body = asRecord(await c.req.json());
-    } catch {
-      body = null;
+    const parsed = await readBoundedJson(c, 128 * 1024);
+    if (!parsed.ok) {
+      return parsed.response;
     }
+    const body = asRecord(parsed.data);
     const contentMd = typeof body?.["contentMd"] === "string" ? body["contentMd"] : "";
     const changeSummary = asString(body?.["changeSummary"]) || "Updated prompt version";
     const publish = body?.["publish"] !== false;
-    if (contentMd.trim().length === 0) {
+    if (contentMd.trim().length === 0 || contentMd.length > 64_000) {
       return jsonResponse<null>(
         requestId,
         errorEnvelope({
           requestId,
           statusCode: 400,
           responseCode: "INVALID_PROMPT",
-          message: "contentMd is required.",
+          message:
+            contentMd.length > 64_000
+              ? "contentMd must not exceed 64000 characters."
+              : "contentMd is required.",
           retryable: false,
         }),
       );
@@ -194,7 +197,7 @@ export function registerAdminRoutes(
       return auth.response;
     }
     const rows = await auth.db
-      .prepare(`SELECT key, value_json, description, updated_by, updated_at FROM app_settings ORDER BY key ASC`)
+      .prepare(`SELECT key, value_json, description, updated_by, updated_at FROM app_settings ORDER BY key ASC LIMIT 200`)
       .all();
     return jsonResponse(
       requestId,
@@ -217,12 +220,11 @@ export function registerAdminRoutes(
       return csrfErr;
     }
     const key = c.req.param("key") ?? "";
-    let body: Record<string, unknown> | null = null;
-    try {
-      body = asRecord(await c.req.json());
-    } catch {
-      body = null;
+    const parsed = await readBoundedJson(c, 32 * 1024);
+    if (!parsed.ok) {
+      return parsed.response;
     }
+    const body = asRecord(parsed.data);
     if (key.length === 0 || body === null || !("value" in body)) {
       return jsonResponse<null>(
         requestId,
@@ -267,7 +269,7 @@ export function registerAdminRoutes(
       return auth.response;
     }
     const rows = await auth.db
-      .prepare(`SELECT key, key_version, last4, updated_by, updated_at FROM encrypted_secrets ORDER BY key ASC`)
+      .prepare(`SELECT key, key_version, last4, updated_by, updated_at FROM encrypted_secrets ORDER BY key ASC LIMIT 200`)
       .all<{
         key: string;
         key_version: string;
@@ -315,12 +317,11 @@ export function registerAdminRoutes(
       );
     }
     const key = c.req.param("key") ?? "";
-    let body: Record<string, unknown> | null = null;
-    try {
-      body = asRecord(await c.req.json());
-    } catch {
-      body = null;
+    const parsed = await readBoundedJson(c, 16 * 1024);
+    if (!parsed.ok) {
+      return parsed.response;
     }
+    const body = asRecord(parsed.data);
     const value = asString(body?.["value"]);
     if (key.length === 0 || value.length === 0) {
       return jsonResponse<null>(
@@ -426,12 +427,13 @@ export function registerAdminRoutes(
     }
     const rows = await auth.db
       .prepare(
-        `SELECT d.id, d.name, d.enabled, d.endpoint_url, d.auth_header_name, d.headers_json, d.resource_attrs_json,
+        `SELECT d.id, d.name, d.enabled, d.endpoint_url, d.auth_header_name,
                 CASE WHEN s.key IS NOT NULL THEN 1 ELSE 0 END AS has_auth,
                 d.updated_at, d.created_at
          FROM otlp_destinations d
          LEFT JOIN encrypted_secrets s ON s.key = ('otlp.' || d.id || '.authorization')
-         ORDER BY d.created_at ASC`,
+         ORDER BY d.created_at ASC
+         LIMIT 100`,
       )
       .all<{
         id: string;
@@ -439,8 +441,6 @@ export function registerAdminRoutes(
         enabled: number;
         endpoint_url: string;
         auth_header_name: string;
-        headers_json: string;
-        resource_attrs_json: string;
         has_auth: number;
         updated_at: number;
         created_at: number;
@@ -475,12 +475,11 @@ export function registerAdminRoutes(
     if (csrfErr !== null) {
       return csrfErr;
     }
-    let body: Record<string, unknown> | null = null;
-    try {
-      body = asRecord(await c.req.json());
-    } catch {
-      body = null;
+    const parsed = await readBoundedJson(c, 16 * 1024);
+    if (!parsed.ok) {
+      return parsed.response;
     }
+    const body = asRecord(parsed.data);
     const name = asString(body?.["name"]);
     const endpointUrl = asString(body?.["endpointUrl"]);
     const authHeaderName = asString(body?.["authHeaderName"]) || "Authorization";
@@ -716,7 +715,7 @@ export function registerAdminRoutes(
       return auth.response;
     }
     const rows = await auth.db
-      .prepare(`SELECT provider, provider_user_id, note, added_by, created_at FROM admin_allowlist ORDER BY created_at ASC`)
+      .prepare(`SELECT provider, provider_user_id, note, added_by, created_at FROM admin_allowlist ORDER BY created_at ASC LIMIT 200`)
       .all();
     return jsonResponse(
       requestId,
@@ -738,12 +737,11 @@ export function registerAdminRoutes(
     if (csrfErr !== null) {
       return csrfErr;
     }
-    let body: Record<string, unknown> | null = null;
-    try {
-      body = asRecord(await c.req.json());
-    } catch {
-      body = null;
+    const parsed = await readBoundedJson(c, 8 * 1024);
+    if (!parsed.ok) {
+      return parsed.response;
     }
+    const body = asRecord(parsed.data);
     const provider = asString(body?.["provider"]);
     const providerUserId = asString(body?.["providerUserId"]);
     const note = asString(body?.["note"]) || null;

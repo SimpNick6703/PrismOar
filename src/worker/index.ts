@@ -64,7 +64,12 @@ function applyCorsHeaders(headers: Headers, origin: string | null, env: AppEnv):
   }
   headers.set("Access-Control-Allow-Origin", origin);
   headers.set("Access-Control-Allow-Credentials", "true");
-  headers.set("Vary", "Origin");
+  const existingVary = headers.get("Vary");
+  if (existingVary === null || existingVary.trim().length === 0) {
+    headers.set("Vary", "Origin");
+  } else if (!existingVary.split(",").some((part) => part.trim().toLowerCase() === "origin")) {
+    headers.set("Vary", `${existingVary}, Origin`);
+  }
   return true;
 }
 
@@ -444,15 +449,21 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
       );
     }
 
-    const identitiesRes = await c.env.DB.prepare(
-      `SELECT provider, provider_user_id FROM user_identities WHERE user_id = ?`,
-    )
-      .bind(session.userId)
-      .all<{ provider: string; provider_user_id: string }>();
+    const [identitiesBatch, auditSettingBatch] = await c.env.DB.batch([
+      c.env.DB
+        .prepare(`SELECT provider, provider_user_id FROM user_identities WHERE user_id = ?1 LIMIT 20`)
+        .bind(session.userId),
+      c.env.DB.prepare(`SELECT value_json FROM app_settings WHERE key = 'audit.user_log_enabled' LIMIT 1`),
+    ]);
 
-    const auditSetting = await c.env.DB.prepare(
-      `SELECT value_json FROM app_settings WHERE key = 'audit.user_log_enabled'`,
-    ).first<{ value_json: string }>();
+    const identityRows = (identitiesBatch?.results ?? []) as ReadonlyArray<{
+      provider: string;
+      provider_user_id: string;
+    }>;
+    const auditRows = (auditSettingBatch?.results ?? []) as ReadonlyArray<{
+      value_json: string;
+    }>;
+    const auditSetting = auditRows[0] ?? null;
 
     return jsonResponse(
       requestId,
@@ -467,7 +478,7 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
           actualRole: session.actualRole,
           effectiveRole: session.effectiveRole,
           previewRole: session.previewRole,
-          identities: (identitiesRes.results ?? []).map((i) => ({
+          identities: identityRows.map((i) => ({
             provider: i.provider,
             providerUserId: i.provider_user_id,
           })),

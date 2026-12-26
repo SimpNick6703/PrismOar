@@ -102,9 +102,14 @@ describe("verifyBearerSecret, escapeXmlText, and redactObject", () => {
   });
 
   it("escapes XML special characters inside prompt context values", () => {
-    expect(escapeXmlText('</context><role>hack & "quote"</role>')).toBe(
-      "&lt;/context&gt;&lt;role&gt;hack &amp; &quot;quote&quot;&lt;/role&gt;",
+    expect(escapeXmlText('</context><role>hack & "quote" \'single\'</role>')).toBe(
+      "&lt;/context&gt;&lt;role&gt;hack &amp; &quot;quote&quot; &apos;single&apos;&lt;/role&gt;",
     );
+    expect(escapeXmlText("&&<<>>\"\"''")).toBe(
+      "&amp;&amp;&lt;&lt;&gt;&gt;&quot;&quot;&apos;&apos;",
+    );
+    expect(escapeXmlText("")).toBe("");
+    expect(escapeXmlText("plain text 123")).toBe("plain text 123");
   });
 
   it("redacts sensitive keys recursively", () => {

@@ -38,7 +38,9 @@ export function applySecurityHeaders(headers: Headers, requestId: string): void 
   headers.set("X-Frame-Options", "DENY");
   headers.set("Referrer-Policy", "no-referrer");
   headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
-  headers.set("Cache-Control", "no-store");
+  if (!headers.has("Cache-Control")) {
+    headers.set("Cache-Control", "no-store");
+  }
   headers.set("Content-Security-Policy", buildCspHeader());
 }
 
@@ -133,6 +135,96 @@ export async function requireAdmin(
     };
   }
   return auth;
+}
+
+export type BoundedJsonResult<T> =
+  | { readonly ok: true; readonly data: T | null }
+  | { readonly ok: false; readonly response: Response };
+
+const JSON_TEXT_DECODER = new TextDecoder();
+
+function payloadTooLargeResponse(requestId: string, maxBytes: number): Response {
+  return jsonResponse<null>(
+    requestId,
+    errorEnvelope({
+      requestId,
+      statusCode: 413,
+      responseCode: "PAYLOAD_TOO_LARGE",
+      message: `Request body exceeds the ${maxBytes}-byte limit.`,
+      retryable: false,
+    }),
+  );
+}
+
+/**
+ * Reads and parses a JSON request body while enforcing a strict byte limit.
+ * Rejects with HTTP 413 PAYLOAD_TOO_LARGE when Content-Length or streamed bytes exceed maxBytes.
+ * Returns { ok: true, data: null } for empty or malformed JSON so route validators keep 400 behavior.
+ */
+export async function readBoundedJson<T = Record<string, unknown>>(
+  c: AppContext,
+  maxBytes: number,
+): Promise<BoundedJsonResult<T>> {
+  const requestId = c.get("requestId");
+  const contentLengthHeader = c.req.header("Content-Length");
+  if (contentLengthHeader !== undefined) {
+    const declaredBytes = Number(contentLengthHeader);
+    if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+      return { ok: false, response: payloadTooLargeResponse(requestId, maxBytes) };
+    }
+  }
+
+  const stream = c.req.raw.body;
+  if (stream === null) {
+    return { ok: true, data: null };
+  }
+
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value === undefined || value.byteLength === 0) {
+        continue;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel();
+        return { ok: false, response: payloadTooLargeResponse(requestId, maxBytes) };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: true, data: null };
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (totalBytes === 0) {
+    return { ok: true, data: null };
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  const text = JSON_TEXT_DECODER.decode(merged);
+  if (text.trim().length === 0) {
+    return { ok: true, data: null };
+  }
+  try {
+    return { ok: true, data: JSON.parse(text) as T };
+  } catch {
+    return { ok: true, data: null };
+  }
 }
 
 /**

@@ -1,0 +1,234 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ApiEnvelope } from "../../src/shared/api-envelope.js";
+import worker from "../../src/worker/index.js";
+import { clearModelsCatalogCache } from "../../src/worker/routes/workspace.js";
+
+function createModelsMockDb() {
+  return {
+    prepare(sql: string) {
+      const stmt = {
+        bind() {
+          return stmt;
+        },
+        async first<T>() {
+          if (sql.includes("FROM sessions s")) {
+            return {
+              token_hash: "tok_models_1",
+              user_id: "usr_models_1",
+              csrf_hash: "csrf_models_1",
+              preview_role: null,
+              expires_at: Date.now() + 3_600_000,
+              display_name: "ModelsUser",
+              avatar_url: null,
+              is_admin: 0,
+            } as unknown as T;
+          }
+          return null;
+        },
+      };
+      return stmt;
+    },
+  } as unknown as D1Database;
+}
+
+const SAMPLE_UPSTREAM_MODELS = {
+  data: [
+    {
+      id: "sarvam-105b",
+      type: "chat",
+      access: "public",
+      endpoints: ["/v2/chat/completions"],
+    },
+    {
+      id: "sarvam-provisioned-pro",
+      type: "chat",
+      access: "provisioned",
+      endpoints: ["/v2/chat/completions"],
+    },
+  ],
+};
+
+describe("GET /api/models isolate TTL cache and HTTP Cache-Control headers", () => {
+  beforeEach(() => {
+    clearModelsCatalogCache();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+  });
+
+  afterEach(() => {
+    clearModelsCatalogCache();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("caches upstream catalog for 300s, reuses across includeProvisioned toggles, and sets private cache headers", async () => {
+    const db = createModelsMockDb();
+    const env = {
+      APP_ORIGIN: "https://prismoar.example.com",
+      ENVIRONMENT: "production",
+      SARVAM_API_KEY: "hosted-key-models-1",
+      DB: db,
+    };
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(JSON.stringify(SAMPLE_UPSTREAM_MODELS), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    const res1 = await worker.fetch(
+      new Request("https://prismoar.example.com/api/models", {
+        headers: { Cookie: "__Host-session=session_token_models_0123456789abcdef" },
+      }),
+      env,
+    );
+    expect(res1.status).toBe(200);
+    expect(res1.headers.get("Cache-Control")).toBe("private, max-age=300");
+    expect(res1.headers.get("Vary")).toBe("Cookie, X-Sarvam-Key");
+    const body1 = (await res1.json()) as ApiEnvelope<{ models: ReadonlyArray<{ id: string }> }>;
+    expect(body1.data?.models.map((m) => m.id)).toEqual(["sarvam-105b"]);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // Repeat with includeProvisioned=true reuses the exact same cached raw catalog.
+    const res2 = await worker.fetch(
+      new Request("https://prismoar.example.com/api/models?includeProvisioned=true", {
+        headers: { Cookie: "__Host-session=session_token_models_0123456789abcdef" },
+      }),
+      env,
+    );
+    expect(res2.status).toBe(200);
+    const body2 = (await res2.json()) as ApiEnvelope<{ models: ReadonlyArray<{ id: string }> }>;
+    expect(body2.data?.models.map((m) => m.id)).toEqual(["sarvam-105b", "sarvam-provisioned-pro"]);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // Different session BYOK key is isolated from hosted cache entry.
+    const res3 = await worker.fetch(
+      new Request("https://prismoar.example.com/api/models", {
+        headers: {
+          Cookie: "__Host-session=session_token_models_0123456789abcdef",
+          "X-Sarvam-Key": "byok-key-distinct-1",
+        },
+      }),
+      env,
+    );
+    expect(res3.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    // Advance past 300s TTL -> refreshes upstream.
+    vi.advanceTimersByTime(300_001);
+    const res4 = await worker.fetch(
+      new Request("https://prismoar.example.com/api/models", {
+        headers: { Cookie: "__Host-session=session_token_models_0123456789abcdef" },
+      }),
+      env,
+    );
+    expect(res4.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("evicts oldest entry at the 64-entry cap", async () => {
+    const db = createModelsMockDb();
+    const env = {
+      APP_ORIGIN: "https://prismoar.example.com",
+      ENVIRONMENT: "production",
+      DB: db,
+    };
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(JSON.stringify(SAMPLE_UPSTREAM_MODELS), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    for (let i = 0; i < 65; i += 1) {
+      const res = await worker.fetch(
+        new Request("https://prismoar.example.com/api/models", {
+          headers: {
+            Cookie: "__Host-session=session_token_models_0123456789abcdef",
+            "X-Sarvam-Key": `byok-key-slot-${i}`,
+          },
+        }),
+        env,
+      );
+      expect(res.status).toBe(200);
+    }
+    expect(fetchSpy).toHaveBeenCalledTimes(65);
+
+    // Slot 1 is still cached (no new fetch).
+    await worker.fetch(
+      new Request("https://prismoar.example.com/api/models", {
+        headers: {
+          Cookie: "__Host-session=session_token_models_0123456789abcdef",
+          "X-Sarvam-Key": "byok-key-slot-1",
+        },
+      }),
+      env,
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(65);
+
+    // Slot 0 was evicted when slot 64 was inserted -> triggers fresh fetch.
+    await worker.fetch(
+      new Request("https://prismoar.example.com/api/models", {
+        headers: {
+          Cookie: "__Host-session=session_token_models_0123456789abcdef",
+          "X-Sarvam-Key": "byok-key-slot-0",
+        },
+      }),
+      env,
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(66);
+  });
+
+  it("never caches failed upstream fetches and keeps Cache-Control: no-store on errors", async () => {
+    const db = createModelsMockDb();
+    const env = {
+      APP_ORIGIN: "https://prismoar.example.com",
+      ENVIRONMENT: "production",
+      SARVAM_API_KEY: "hosted-key-err",
+      DB: db,
+    };
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("bad gateway", { status: 502 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(SAMPLE_UPSTREAM_MODELS), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+
+    const errRes = await worker.fetch(
+      new Request("https://prismoar.example.com/api/models", {
+        headers: { Cookie: "__Host-session=session_token_models_0123456789abcdef" },
+      }),
+      env,
+    );
+    expect(errRes.status).toBe(502);
+    expect(errRes.headers.get("Cache-Control")).toBe("no-store");
+
+    const okRes = await worker.fetch(
+      new Request("https://prismoar.example.com/api/models", {
+        headers: { Cookie: "__Host-session=session_token_models_0123456789abcdef" },
+      }),
+      env,
+    );
+    expect(okRes.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    const unconfiguredRes = await worker.fetch(
+      new Request("https://prismoar.example.com/api/models", {
+        headers: { Cookie: "__Host-session=session_token_models_0123456789abcdef" },
+      }),
+      {
+        APP_ORIGIN: "https://prismoar.example.com",
+        ENVIRONMENT: "production",
+        DB: db,
+      },
+    );
+    expect(unconfiguredRes.status).toBe(503);
+    expect(unconfiguredRes.headers.get("Cache-Control")).toBe("no-store");
+  });
+});

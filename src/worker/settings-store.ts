@@ -69,6 +69,40 @@ export async function setAppSetting(
     .run();
 }
 
+export interface AppSettingRow {
+  readonly key: string;
+  readonly value_json: string;
+}
+
+/**
+ * Parses app_settings rows for credits.daily_limit_inr and credits.expires_at into a CreditPolicy.
+ */
+export function parseCreditPolicyRows(
+  rows: readonly AppSettingRow[],
+  nowMs = Date.now(),
+): CreditPolicy {
+  let limitRaw: unknown;
+  let expiresRaw: unknown;
+  for (const row of rows) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row.value_json) as unknown;
+    } catch {
+      parsed = undefined;
+    }
+    if (row.key === "credits.daily_limit_inr") {
+      limitRaw = parsed;
+    } else if (row.key === "credits.expires_at") {
+      expiresRaw = parsed;
+    }
+  }
+  return {
+    dailyLimitInr: typeof limitRaw === "number" && Number.isFinite(limitRaw) ? limitRaw : 0,
+    expiresAtIso: typeof expiresRaw === "string" ? expiresRaw : "",
+    nowMs,
+  };
+}
+
 /**
  * Reads the dynamic hosted credit policy from D1 app_settings without hardcoding limits.
  */
@@ -76,13 +110,14 @@ export async function getCreditPolicy(
   db: D1Database,
   nowMs = Date.now(),
 ): Promise<CreditPolicy> {
-  const [limitRaw, expiresRaw] = await Promise.all([
-    getAppSetting(db, "credits.daily_limit_inr"),
-    getAppSetting(db, "credits.expires_at"),
-  ]);
-  return {
-    dailyLimitInr: typeof limitRaw === "number" && Number.isFinite(limitRaw) ? limitRaw : 0,
-    expiresAtIso: typeof expiresRaw === "string" ? expiresRaw : "",
-    nowMs,
-  };
+  const res = await db
+    .prepare(
+      `SELECT key, value_json
+       FROM app_settings
+       WHERE key IN (?1, ?2)
+       LIMIT 2`,
+    )
+    .bind("credits.daily_limit_inr", "credits.expires_at")
+    .all<AppSettingRow>();
+  return parseCreditPolicyRows(res.results ?? [], nowMs);
 }

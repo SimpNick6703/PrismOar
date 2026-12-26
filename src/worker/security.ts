@@ -151,6 +151,15 @@ export async function verifyBearerSecret(
   return diff === 0;
 }
 
+const XML_ESCAPE_MAP: Readonly<Record<string, string>> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&apos;",
+};
+const XML_ESCAPE_RE = /[&<>"']/g;
+
 /**
  * Escapes XML special characters before inserting dynamic context inside XML prompt tags.
  *
@@ -160,12 +169,7 @@ export async function verifyBearerSecret(
  * ```
  */
 export function escapeXmlText(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
+  return value.replace(XML_ESCAPE_RE, (ch) => XML_ESCAPE_MAP[ch] ?? ch);
 }
 
 function redactValue(value: unknown, depth: number): unknown {
