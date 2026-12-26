@@ -8,10 +8,10 @@ import {
   verifyBearerSecret,
 } from "../../src/worker/security.js";
 
-describe("CORS origin allow-list (exact APP_ORIGIN + local/LAN)", () => {
+describe("CORS origin allow-list (ENVIRONMENT-gated local/LAN + explicit list)", () => {
   const appOrigin = "https://prismoar.simpnick6703.dpdns.org";
 
-  it("accepts localhost, loopback, and RFC1918 LAN origins with optional ports", () => {
+  it("accepts localhost, loopback, and RFC1918 LAN origins only in development", () => {
     const allowed = [
       "http://localhost",
       "http://localhost:5173",
@@ -28,7 +28,9 @@ describe("CORS origin allow-list (exact APP_ORIGIN + local/LAN)", () => {
     ];
     for (const origin of allowed) {
       expect(isLocalNetworkOrigin(origin), origin).toBe(true);
-      expect(isAllowedOrigin(origin, appOrigin, true), origin).toBe(true);
+      expect(isAllowedOrigin(origin, { appOrigin, environment: "development" }), origin).toBe(true);
+      expect(isAllowedOrigin(origin, { appOrigin, environment: "production" }), origin).toBe(false);
+      expect(isAllowedOrigin(origin, { appOrigin, environment: undefined }), origin).toBe(false);
     }
   });
 
@@ -48,14 +50,21 @@ describe("CORS origin allow-list (exact APP_ORIGIN + local/LAN)", () => {
     ];
     for (const origin of rejected) {
       expect(isLocalNetworkOrigin(origin), origin).toBe(false);
-      expect(isAllowedOrigin(origin, appOrigin, true), origin).toBe(false);
+      expect(isAllowedOrigin(origin, { appOrigin, environment: "development" }), origin).toBe(false);
     }
   });
 
-  it("allows exact APP_ORIGIN even when local CORS is disabled", () => {
-    expect(isAllowedOrigin(appOrigin, appOrigin, false)).toBe(true);
-    expect(isAllowedOrigin("http://localhost:5173", appOrigin, false)).toBe(false);
-    expect(isAllowedOrigin("https://other.example.com", appOrigin, false)).toBe(false);
+  it("allows exact APP_ORIGIN and CORS_ALLOWED_ORIGINS entries in any environment", () => {
+    const cfg = {
+      appOrigin,
+      environment: "production",
+      allowedOriginsCsv: "https://tunnel.example.org, https://preview.example.org/",
+    };
+    expect(isAllowedOrigin(appOrigin, cfg)).toBe(true);
+    expect(isAllowedOrigin("https://tunnel.example.org", cfg)).toBe(true);
+    expect(isAllowedOrigin("https://preview.example.org", cfg)).toBe(true);
+    expect(isAllowedOrigin("http://localhost:5173", cfg)).toBe(false);
+    expect(isAllowedOrigin("https://other.example.com", cfg)).toBe(false);
   });
 });
 

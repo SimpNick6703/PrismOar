@@ -28,30 +28,52 @@ export function isLocalNetworkOrigin(origin: string): boolean {
   return LOCAL_NETWORK_ORIGIN_RE.test(origin);
 }
 
+export interface CorsOriginConfig {
+  readonly appOrigin: string;
+  readonly environment: string | undefined;
+  readonly allowedOriginsCsv?: string | undefined;
+}
+
+function parseOriginList(rawCsv: string | undefined): ReadonlySet<string> {
+  if (rawCsv === undefined || rawCsv.trim().length === 0) {
+    return new Set<string>();
+  }
+  const normalized = rawCsv
+    .split(",")
+    .map((item) => item.trim().replace(/\/$/, ""))
+    .filter((item) => item.length > 0 && item !== "null");
+  return new Set<string>(normalized);
+}
+
 /**
  * Validates whether a request Origin is allowed for CORS echo and credentialed requests.
- *
- * TODO(security): Set ALLOW_LOCAL_CORS=false in hardened single-origin deployments
- * where local/LAN cross-origin access is not required.
+ * Exact APP_ORIGIN and CORS_ALLOWED_ORIGINS entries are always allowed.
+ * Localhost and RFC1918 LAN regex origins are allowed ONLY when ENVIRONMENT === "development".
  *
  * Example:
  * ```ts
- * isAllowedOrigin("http://localhost:5173", "https://prismoar.example.com", true); // true
+ * isAllowedOrigin("http://localhost:5173", {
+ *   appOrigin: "https://prismoar.example.com",
+ *   environment: "development",
+ * }); // true
  * ```
  */
 export function isAllowedOrigin(
   origin: string | null,
-  appOrigin: string,
-  allowLocalOrigins = true,
+  config: CorsOriginConfig,
 ): boolean {
   if (origin === null || origin.length === 0 || origin === "null") {
     return false;
   }
-  const normalizedApp = appOrigin.trim().replace(/\/$/, "");
-  if (normalizedApp.length > 0 && origin === normalizedApp) {
+  const normalizedOrigin = origin.trim().replace(/\/$/, "");
+  const normalizedApp = config.appOrigin.trim().replace(/\/$/, "");
+  if (normalizedApp.length > 0 && normalizedOrigin === normalizedApp) {
     return true;
   }
-  if (allowLocalOrigins && isLocalNetworkOrigin(origin)) {
+  if (parseOriginList(config.allowedOriginsCsv).has(normalizedOrigin)) {
+    return true;
+  }
+  if (config.environment === "development" && isLocalNetworkOrigin(normalizedOrigin)) {
     return true;
   }
   return false;

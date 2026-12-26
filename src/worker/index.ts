@@ -57,8 +57,13 @@ function applyCorsHeaders(headers: Headers, origin: string | null, env: AppEnv):
   if (origin === null) {
     return false;
   }
-  const allowLocal = env.ALLOW_LOCAL_CORS !== "false";
-  if (!isAllowedOrigin(origin, env.APP_ORIGIN ?? "", allowLocal)) {
+  if (
+    !isAllowedOrigin(origin, {
+      appOrigin: env.APP_ORIGIN ?? "",
+      environment: env.ENVIRONMENT,
+      allowedOriginsCsv: env.CORS_ALLOWED_ORIGINS,
+    })
+  ) {
     return false;
   }
   headers.set("Access-Control-Allow-Origin", origin);

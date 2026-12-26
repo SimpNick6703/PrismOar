@@ -6,8 +6,7 @@ INSERT OR IGNORE INTO app_settings (key, value_json, description, updated_by, up
   ('credits.expires_at', '"2026-12-31T23:59:00+05:30"', 'Hosted credit expiry ISO timestamp.', 'seed', 0),
   ('postgres_sync.mode', '"disabled"', 'WAL Postgres archive sink mode: disabled | http | hyperdrive.', 'seed', 0),
   ('observability.max_active_destinations', '3', 'Maximum concurrent enabled OTLP destinations.', 'seed', 0),
-  ('audit.user_log_enabled', 'true', 'Expose scoped user activity audit log inside Settings.', 'seed', 0),
-  ('cors.allow_local_origins', 'true', 'Allow localhost and RFC1918 LAN origins for CORS.', 'seed', 0);
+  ('audit.user_log_enabled', 'true', 'Expose scoped user activity audit log inside Settings.', 'seed', 0);
 
 INSERT OR IGNORE INTO prompts (slug, title, description, active_version_id, allowed_vars_json, updated_by, updated_at) VALUES
   ('chat.system', 'Default Chat System Prompt', 'Baseline system prompt for learning threads.', 'pv_chat_system_v1', '["active_node_context","compaction_summary"]', 'seed', 0),
