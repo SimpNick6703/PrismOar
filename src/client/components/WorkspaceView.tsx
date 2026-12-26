@@ -11,7 +11,11 @@ import {
 } from "react";
 import type { CartridgeBundle } from "../../shared/cartridge-schema.js";
 import { formatLocalDateTime } from "../../shared/format-time.js";
-import { buildLearningMap, type LearningNode } from "../../shared/learning-map.js";
+import {
+  buildLearningMap,
+  buildStarterLearningMap,
+  type LearningNode,
+} from "../../shared/learning-map.js";
 import {
   parseArray,
   parseBoolean,
@@ -40,6 +44,7 @@ interface WorkspaceViewProps {
   readonly signedIn?: boolean;
   readonly initialThreadId?: string | null;
   readonly pendingTopic?: string | null;
+  readonly onSignInClick?: () => void;
   readonly onClearLaunchState?: () => void;
 }
 
@@ -213,13 +218,23 @@ export function WorkspaceView({
   signedIn = false,
   initialThreadId = null,
   pendingTopic = null,
+  onSignInClick,
   onClearLaunchState,
 }: WorkspaceViewProps): ReactElement {
   const mapId = useId();
   const [orientation, setOrientation] = useState<Orientation>("LR");
   const [leftCollapsed, setLeftCollapsed] = useState(false);
   const [chatCollapsed, setChatCollapsed] = useState(false);
-  const [selectedNodeId, setSelectedNodeId] = useState<string>("node-start");
+  const [starterFilesOpen, setStarterFilesOpen] = useState(false);
+  const [selectedFilePath, setSelectedFilePath] = useState<string>(
+    () => activeBundle.files.find((f) => f.path.endsWith(".md"))?.path ?? activeBundle.files[0]?.path ?? "",
+  );
+  const [usingStarterPreview, setUsingStarterPreview] = useState<boolean>(
+    () => pendingTopic === null && initialThreadId === null,
+  );
+  const [selectedNodeId, setSelectedNodeId] = useState<string>(
+    () => activeBundle.graph.nodes[0]?.id ?? "node-start",
+  );
   const [input, setInput] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [searchNote, setSearchNote] = useState<string | null>(null);
@@ -245,7 +260,9 @@ export function WorkspaceView({
     {
       id: "init-1",
       role: "system",
-      text: `Ready to explore "${activeBundle.title}". Send a message below to build checkpoints from your start point toward your goal.`,
+      text: signedIn
+        ? `Ready to explore "${activeBundle.title}". Send a message below to build checkpoints from your start point toward your goal.`
+        : `Previewing "${activeBundle.title}". Guest mode records notes locally; sign in for live AI replies and automatic checkpoints.`,
       createdAtMs: Date.now(),
     },
   ]);
@@ -345,32 +362,60 @@ export function WorkspaceView({
     if (pendingTopic !== null && pendingTopic.trim().length > 0) {
       setInput(pendingTopic);
       setActiveThreadId(null);
+      setUsingStarterPreview(false);
       setActiveTopicTitle(pendingTopic);
+      setSelectedNodeId("node-start");
       setZoom(1);
       setPan({ x: 0, y: 0 });
       setMessages([
         {
           id: `topic-${Date.now()}`,
           role: "system",
-          text: `Ready to start "${pendingTopic}". Press Send to begin building your checkpoints.`,
+          text: signedIn
+            ? `Ready to start "${pendingTopic}". Press Send to begin building your checkpoints.`
+            : `Ready to start "${pendingTopic}". Guest mode records notes locally; sign in for live AI replies and automatic checkpoints.`,
           createdAtMs: Date.now(),
         },
       ]);
       onClearLaunchState?.();
     } else if (signedIn && initialThreadId !== null) {
+      setUsingStarterPreview(false);
       void handleOpenThread(initialThreadId);
       onClearLaunchState?.();
     }
   }, [pendingTopic, initialThreadId, signedIn]);
 
-  const learningMap = useMemo(
-    () =>
-      buildLearningMap(
-        activeTopicTitle,
-        messages.map((m) => ({ role: m.role, text: m.text })),
-      ),
-    [activeTopicTitle, messages],
+  const hasAssistantMessages = useMemo(
+    () => messages.some((m) => m.role === "assistant"),
+    [messages],
   );
+
+  const learningMap = useMemo(() => {
+    if (usingStarterPreview && !hasAssistantMessages && activeBundle.graph.nodes.length > 0) {
+      return buildStarterLearningMap(activeBundle.graph);
+    }
+    return buildLearningMap(
+      activeTopicTitle,
+      messages.map((m) => ({ role: m.role, text: m.text })),
+    );
+  }, [usingStarterPreview, hasAssistantMessages, activeBundle.graph, activeTopicTitle, messages]);
+
+  const activeStarterFile = useMemo(
+    () =>
+      activeBundle.files.find((f) => f.path === selectedFilePath) ??
+      activeBundle.files.find((f) => f.path.endsWith(".md")) ??
+      activeBundle.files[0] ??
+      null,
+    [activeBundle.files, selectedFilePath],
+  );
+
+  function handleSelectMapNode(nodeId: string): void {
+    setSelectedNodeId(nodeId);
+    const matchingPath = `nodes/${nodeId}.md`;
+    if (activeBundle.files.some((f) => f.path === matchingPath)) {
+      setSelectedFilePath(matchingPath);
+    }
+  }
 
   // Compute clean LR or TD coordinates from (depth, lane) so parallel branches spread cleanly
   const { nodeCoords, canvasW, canvasH } = useMemo(() => {
@@ -384,8 +429,9 @@ export function WorkspaceView({
       if (node.lane > maxLane) maxLane = node.lane;
     }
 
-    const depthStep = orientation === "LR" ? 190 : 108;
-    const laneStep = orientation === "LR" ? 86 : 168;
+    const hasEdgeLabels = learningMap.edges.some((e) => e.label !== undefined && e.label.length > 0);
+    const depthStep = orientation === "LR" ? (hasEdgeLabels ? 265 : 190) : hasEdgeLabels ? 124 : 108;
+    const laneStep = orientation === "LR" ? (hasEdgeLabels ? 104 : 86) : hasEdgeLabels ? 210 : 168;
     const laneSpan = Math.max(1, maxLane - minLane);
 
     for (const node of learningMap.nodes) {
@@ -482,13 +528,20 @@ export function WorkspaceView({
   function handleSwitchStarter(bundle: CartridgeBundle): void {
     onSelectBundle(bundle);
     setActiveThreadId(null);
+    setUsingStarterPreview(true);
     setActiveTopicTitle(bundle.title);
+    setSelectedNodeId(bundle.graph.nodes[0]?.id ?? "node-start");
+    setSelectedFilePath(
+      bundle.files.find((f) => f.path.endsWith(".md"))?.path ?? bundle.files[0]?.path ?? "",
+    );
     resetView();
     setMessages([
       {
         id: `switch-${Date.now()}`,
         role: "system",
-        text: `Switched to "${bundle.title}". Send a message below to advance step by step.`,
+        text: signedIn
+          ? `Switched to "${bundle.title}". Send a message below to advance step by step.`
+          : `Switched to "${bundle.title}". Guest mode records notes locally; sign in for live AI replies and automatic checkpoints.`,
         createdAtMs: Date.now(),
       },
     ]);
@@ -498,6 +551,7 @@ export function WorkspaceView({
     const res = await apiFetch(`/api/threads/${threadId}`, parseThreadDetail);
     if (res.ok && res.envelope?.data) {
       setActiveThreadId(threadId);
+      setUsingStarterPreview(false);
       setActiveTopicTitle(res.envelope.data.thread.title);
       setLastRequestId(res.envelope.requestId);
       setExportStatus(null);
@@ -522,14 +576,18 @@ export function WorkspaceView({
 
   async function handleNewThread(): Promise<void> {
     setActiveThreadId(null);
+    setUsingStarterPreview(false);
     setActiveTopicTitle("New learning goal");
+    setSelectedNodeId("node-start");
     resetView();
     setInput("");
     setMessages([
       {
         id: `new-${Date.now()}`,
         role: "system",
-        text: "Type what you want to learn below to start a new thread and build its map.",
+        text: signedIn
+          ? "Type what you want to learn below to start a new thread and build its map."
+          : "Type what you want to learn below to record local notes, or sign in for live AI replies.",
         createdAtMs: Date.now(),
       },
     ]);
@@ -1002,11 +1060,11 @@ export function WorkspaceView({
                       tabIndex={0}
                       aria-pressed={selected}
                       aria-labelledby={`${labelId} ${kindId}`}
-                      onClick={() => setSelectedNodeId(node.id)}
+                      onClick={() => handleSelectMapNode(node.id)}
                       onKeyDown={(e) => {
                         if (e.key === "Enter" || e.key === " ") {
                           e.preventDefault();
-                          setSelectedNodeId(node.id);
+                          handleSelectMapNode(node.id);
                         }
                       }}
                       className="ws-map-node"
@@ -1062,7 +1120,53 @@ export function WorkspaceView({
               <span>
                 Scroll to zoom · Drag, arrow keys, or buttons to pan · Solid = main path · Dotted = detour / next
               </span>
+              {activeBundle.files.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-sm ws-notes-toggle"
+                  aria-expanded={starterFilesOpen}
+                  onClick={() => setStarterFilesOpen((prev) => !prev)}
+                >
+                  {starterFilesOpen
+                    ? `Hide Starter Notes (${activeBundle.files.length})`
+                    : `Starter Notes & Files (${activeBundle.files.length})`}
+                </button>
+              )}
             </div>
+
+            {starterFilesOpen && activeBundle.files.length > 0 && (
+              <div className="ws-starter-notes" aria-label="Starter notes and files">
+                <div className="ws-file-tabs" role="tablist" aria-label="Starter bundle files">
+                  {activeBundle.files.map((file) => {
+                    const isSelected = activeStarterFile?.path === file.path;
+                    const matchesSelectedNode = file.path === `nodes/${selectedNodeId}.md`;
+                    return (
+                      <button
+                        key={file.path}
+                        type="button"
+                        role="tab"
+                        aria-selected={isSelected}
+                        className={`ws-file-tab${isSelected ? " active" : ""}${matchesSelectedNode ? " node-linked" : ""}`}
+                        onClick={() => setSelectedFilePath(file.path)}
+                      >
+                        {file.path}
+                      </button>
+                    );
+                  })}
+                </div>
+                {activeStarterFile !== null && (
+                  <div className="ws-file-viewer" role="tabpanel">
+                    {activeStarterFile.path.endsWith(".md") ? (
+                      <SafeMarkdown text={activeStarterFile.content} />
+                    ) : (
+                      <pre className="ws-file-code">
+                        <code>{activeStarterFile.content}</code>
+                      </pre>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* COLLAPSIBLE CONVERSATION PANEL */}
@@ -1075,6 +1179,20 @@ export function WorkspaceView({
                 </span>
               </div>
               <div className="panel-body ws-chat-body">
+                {!signedIn && (
+                  <div className="ws-guest-banner" role="status">
+                    <span>Guest mode records messages locally. Sign in for live AI replies.</span>
+                    {onSignInClick !== undefined && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        onClick={onSignInClick}
+                      >
+                        Sign in
+                      </button>
+                    )}
+                  </div>
+                )}
                 <div className="msg-list ws-msg-scroll">
                   {messages.map((msg) => (
                     <div key={msg.id} className={`msg-item ${msg.role}`}>

@@ -485,7 +485,7 @@ export function App(): ReactElement {
             onStartCustomPath={handleStartCustomPath}
             onOpenRecentPath={handleOpenRecentPath}
             onOpenStarter={handleOpenStarter}
-            onOpenDiff={() => navigate("diff")}
+            onSignInClick={() => setAuthMenuOpen(true)}
           />
         )}
         {route === "workspace" && activeBundle !== null && (
@@ -496,6 +496,7 @@ export function App(): ReactElement {
             signedIn={me !== null}
             initialThreadId={launchThreadId}
             pendingTopic={pendingTopic}
+            onSignInClick={() => setAuthMenuOpen(true)}
             onClearLaunchState={() => {
               setPendingTopic(null);
               setLaunchThreadId(null);

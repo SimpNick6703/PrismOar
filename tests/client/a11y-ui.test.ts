@@ -124,7 +124,7 @@ describe("BlueprintLanding suggestion list ARIA group", () => {
         onStartCustomPath: () => {},
         onOpenRecentPath: () => {},
         onOpenStarter: () => {},
-        onOpenDiff: () => {},
+        onSignInClick: () => {},
       }),
     );
     expect(html).toContain(
