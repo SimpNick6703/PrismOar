@@ -1,3 +1,4 @@
+import { parseRecord } from "../shared/runtime-guards.js";
 import { generateOpaqueToken, sha256Hex } from "./crypto.js";
 import type { AppEnv } from "./env.js";
 import { discordAuthProvider } from "./providers/auth/discord.js";
@@ -332,7 +333,12 @@ export async function exchangeOAuthCode(
     if (!tokenRes.ok) {
       throw new Error(`OAuth token exchange failed (${tokenRes.status}).`);
     }
-    tokenJson = (await tokenRes.json()) as Record<string, unknown>;
+    const rawTokenJson: unknown = await tokenRes.json();
+    const parsedTokenJson = parseRecord(rawTokenJson);
+    if (parsedTokenJson === null) {
+      throw new Error("OAuth provider returned a non-object token response.");
+    }
+    tokenJson = parsedTokenJson;
   } finally {
     clearTimeout(tokenTimer);
   }
@@ -359,7 +365,11 @@ export async function exchangeOAuthCode(
     if (!infoRes.ok) {
       throw new Error(`OAuth profile fetch failed (${infoRes.status}).`);
     }
-    const profileJson = (await infoRes.json()) as Record<string, unknown>;
+    const rawProfileJson: unknown = await infoRes.json();
+    const profileJson = parseRecord(rawProfileJson);
+    if (profileJson === null) {
+      throw new Error("OAuth provider returned a non-object profile response.");
+    }
     return provider.mapProfile(profileJson);
   } finally {
     clearTimeout(infoTimer);

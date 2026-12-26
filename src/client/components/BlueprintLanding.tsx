@@ -56,10 +56,10 @@ const DEFAULT_STARTER_SUGGESTIONS: readonly LeanSuggestion[] = [
  * user's recent thread titles so no extra LLM calls are spent on home loads.
  */
 function buildSuggestions(recentPaths: readonly RecentPathSummary[]): readonly LeanSuggestion[] {
-  if (recentPaths.length === 0) {
+  const latest = recentPaths[0];
+  if (latest === undefined) {
     return DEFAULT_STARTER_SUGGESTIONS;
   }
-  const latest = recentPaths[0]!;
   const second = recentPaths[1];
   const latestMode: CartridgeBundle["mode"] =
     latest.mode === "diagnose" || latest.mode === "quest" ? latest.mode : "guided_chat";

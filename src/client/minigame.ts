@@ -213,9 +213,12 @@ function generateStartingCells(): readonly DuelCell[] {
     const indices = [0, 1, 2, 3, 4, 5, 6, 7, 8];
     for (let i = indices.length - 1; i > 0; i -= 1) {
       const j = Math.floor(Math.random() * (i + 1));
-      const tmp = indices[i]!;
-      indices[i] = indices[j]!;
-      indices[j] = tmp;
+      const current = indices[i];
+      const swapVal = indices[j];
+      if (current !== undefined && swapVal !== undefined) {
+        indices[i] = swapVal;
+        indices[j] = current;
+      }
     }
     const board: DuelCell[] = [null, null, null, null, null, null, null, null, null];
     for (const idx of indices.slice(0, 3)) {

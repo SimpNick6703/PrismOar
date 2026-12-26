@@ -1,11 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildSetCookie,
   clearCookie,
+  exchangeOAuthCode,
   parseCookieHeader,
   parseInitialAdminIdentities,
   readOAuthConfigsFromEnv,
 } from "../../src/worker/auth.js";
+import { discordAuthProvider } from "../../src/worker/providers/auth/discord.js";
 import type { ApiEnvelope } from "../../src/shared/api-envelope.js";
 import worker from "../../src/worker/index.js";
 
@@ -105,5 +107,65 @@ describe("live /auth/* and /api/me route guards", () => {
       BASE_ENV,
     );
     expect(res.status).toBe(404);
+  });
+});
+
+describe("exchangeOAuthCode runtime JSON validation", () => {
+  const oauthConfig = {
+    id: "discord",
+    displayName: "Discord",
+    enabled: true,
+    clientId: "cid",
+    clientSecret: "csecret",
+    authorizeUrl: "https://discord.com/oauth2/authorize",
+    tokenUrl: "https://discord.com/api/oauth2/token",
+    userInfoUrl: "https://discord.com/api/users/@me",
+    scopes: ["identify"],
+    redirectUri: "https://prismoar.simpnick6703.dpdns.org/auth/discord/callback",
+    usePkce: true,
+  } as const;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("throws a descriptive error when token endpoint returns non-object JSON", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify(["not", "an", "object"]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      ),
+    );
+
+    await expect(
+      exchangeOAuthCode(discordAuthProvider, oauthConfig, "code-123", "verifier-123"),
+    ).rejects.toThrow("OAuth provider returned a non-object token response.");
+  });
+
+  it("throws a descriptive error when userinfo endpoint returns non-object JSON", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ access_token: "tok-123" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify("plain-string-profile"), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        ),
+    );
+
+    await expect(
+      exchangeOAuthCode(discordAuthProvider, oauthConfig, "code-123", "verifier-123"),
+    ).rejects.toThrow("OAuth provider returned a non-object profile response.");
   });
 });

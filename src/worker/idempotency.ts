@@ -1,4 +1,5 @@
 import { errorEnvelope, type ApiEnvelope } from "../shared/api-envelope.js";
+import { parseApiEnvelope, type Parser } from "../shared/runtime-guards.js";
 import { sha256Hex } from "./crypto.js";
 
 export type IdempotencyState = "in_progress" | "completed" | "failed_retryable";
@@ -127,16 +128,17 @@ export interface WithIdempotencyResult<TData> {
 
 /**
  * Executes a mutating handler at most once per (scope, userId, key) and replays
- * the stored ApiEnvelope on identical retries.
+ * the stored ApiEnvelope on identical retries after validating its runtime shape.
  *
  * Example:
  * ```ts
- * const result = await withIdempotency(store, input, async () => okEnvelope(...));
+ * const result = await withIdempotency(store, input, parseReply, async () => okEnvelope(...));
  * ```
  */
 export async function withIdempotency<TData>(
   store: IdempotencyStore,
   input: WithIdempotencyInput,
+  parseData: Parser<TData>,
   handler: () => Promise<ApiEnvelope<TData>>,
 ): Promise<WithIdempotencyResult<TData>> {
   const nowMs = input.nowMs ?? Date.now();
@@ -151,9 +153,22 @@ export async function withIdempotency<TData>(
   });
 
   if (claim.kind === "replay") {
+    const validated = parseApiEnvelope(claim.envelope, parseData);
+    if (validated === null) {
+      return {
+        replayed: false,
+        envelope: errorEnvelope({
+          requestId: crypto.randomUUID(),
+          statusCode: 500,
+          responseCode: "IDEMPOTENCY_CACHE_CORRUPTED",
+          message: "Cached idempotency response failed validation.",
+          retryable: false,
+        }),
+      };
+    }
     return {
       replayed: true,
-      envelope: claim.envelope as ApiEnvelope<TData | null>,
+      envelope: validated,
     };
   }
 

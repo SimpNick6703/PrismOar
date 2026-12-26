@@ -20,6 +20,33 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+interface PromptVersionDbRow {
+  readonly id: string;
+  readonly version_number: number;
+  readonly content_md: string;
+  readonly content_sha256: string;
+  readonly change_summary: string | null;
+  readonly status: string;
+  readonly created_by: string | null;
+  readonly created_at: number;
+}
+
+interface AppSettingDbRow {
+  readonly key: string;
+  readonly value_json: string;
+  readonly description: string | null;
+  readonly updated_by: string | null;
+  readonly updated_at: number;
+}
+
+interface AdminAllowlistDbRow {
+  readonly provider: string;
+  readonly provider_user_id: string;
+  readonly note: string | null;
+  readonly added_by: string | null;
+  readonly created_at: number;
+}
+
 function asString(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
@@ -96,7 +123,7 @@ export function registerAdminRoutes(
          FROM prompt_versions WHERE prompt_slug = ?1 ORDER BY version_number DESC LIMIT 25`,
       )
       .bind(slug)
-      .all();
+      .all<PromptVersionDbRow>();
     return jsonResponse(
       requestId,
       okEnvelope({
@@ -195,7 +222,7 @@ export function registerAdminRoutes(
     }
     const rows = await auth.db
       .prepare(`SELECT key, value_json, description, updated_by, updated_at FROM app_settings ORDER BY key ASC`)
-      .all();
+      .all<AppSettingDbRow>();
     return jsonResponse(
       requestId,
       okEnvelope({
@@ -717,7 +744,7 @@ export function registerAdminRoutes(
     }
     const rows = await auth.db
       .prepare(`SELECT provider, provider_user_id, note, added_by, created_at FROM admin_allowlist ORDER BY created_at ASC`)
-      .all();
+      .all<AdminAllowlistDbRow>();
     return jsonResponse(
       requestId,
       okEnvelope({

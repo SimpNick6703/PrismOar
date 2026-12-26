@@ -1,7 +1,16 @@
 import { useEffect, useState, type ReactElement } from "react";
-import type { ApiEnvelope } from "../shared/api-envelope.js";
 import type { CartridgeBundle } from "../shared/cartridge-schema.js";
 import { formatLocalTime } from "../shared/format-time.js";
+import {
+  isNullableString,
+  parseArray,
+  parseBoolean,
+  parseCartridgeBundle,
+  parseFiniteNumber,
+  parseLiteral,
+  parseRecord,
+  parseString,
+} from "../shared/runtime-guards.js";
 import { BlueprintLanding, type RecentPathSummary } from "./components/BlueprintLanding.js";
 import { AdminConsole } from "./components/AdminConsole.js";
 import { CircuitMiniGame } from "./components/CircuitMiniGame.js";
@@ -9,7 +18,7 @@ import { LegalPages } from "./components/LegalPages.js";
 import { SettingsView } from "./components/SettingsView.js";
 import { SplitDiffDemo } from "./components/SplitDiffDemo.js";
 import { WorkspaceView } from "./components/WorkspaceView.js";
-import { readCookie } from "./api.js";
+import { apiFetch, readCookie } from "./api.js";
 
 type RouteTab = "overview" | "workspace" | "diff" | "settings" | "admin" | "privacy" | "terms";
 
@@ -37,6 +46,91 @@ interface MePayload {
   readonly features?: {
     readonly userAuditLogEnabled?: boolean;
   };
+}
+
+const parseRole = parseLiteral<"admin" | "user">("admin", "user");
+
+function parseAuthProviderInfo(value: unknown): AuthProviderInfo | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const displayName = parseString(rec["displayName"]);
+  const iconKey = parseString(rec["iconKey"]);
+  if (id === null || displayName === null || iconKey === null) {
+    return null;
+  }
+  return { id, displayName, iconKey };
+}
+
+const parseAuthProviders = parseArray(parseAuthProviderInfo);
+
+function parseMePayload(value: unknown): MePayload | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const userRec = parseRecord(rec["user"]);
+  if (userRec === null) return null;
+  const id = parseString(userRec["id"]);
+  const displayName = parseString(userRec["displayName"]);
+  const avatarUrl = userRec["avatarUrl"];
+  const actualRole = parseRole(rec["actualRole"]);
+  const effectiveRole = parseRole(rec["effectiveRole"]);
+  const rawPreviewRole = rec["previewRole"];
+  if (
+    id === null ||
+    displayName === null ||
+    !isNullableString(avatarUrl) ||
+    actualRole === null ||
+    effectiveRole === null ||
+    (rawPreviewRole !== null && rawPreviewRole !== "user")
+  ) {
+    return null;
+  }
+  const base: MePayload = {
+    user: { id, displayName, avatarUrl },
+    actualRole,
+    effectiveRole,
+    previewRole: rawPreviewRole,
+  };
+  const rawFeatures = rec["features"];
+  if (rawFeatures === undefined) {
+    return base;
+  }
+  const featuresRec = parseRecord(rawFeatures);
+  if (featuresRec === null) {
+    return null;
+  }
+  const rawAuditEnabled = featuresRec["userAuditLogEnabled"];
+  if (rawAuditEnabled === undefined) {
+    return { ...base, features: {} };
+  }
+  const userAuditLogEnabled = parseBoolean(rawAuditEnabled);
+  if (userAuditLogEnabled === null) {
+    return null;
+  }
+  return { ...base, features: { userAuditLogEnabled } };
+}
+
+function parseRecentPathSummary(value: unknown): RecentPathSummary | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const title = parseString(rec["title"]);
+  const mode = parseString(rec["mode"]);
+  const lastActivityAt = parseFiniteNumber(rec["lastActivityAt"]);
+  if (id === null || title === null || mode === null || lastActivityAt === null) {
+    return null;
+  }
+  return { id, title, mode, lastActivityAt };
+}
+
+const parseRecentPaths = parseArray(parseRecentPathSummary);
+
+function parseHealthPayload(value: unknown): { readonly status: "ok" } | null {
+  const rec = parseRecord(value);
+  if (rec === null || rec["status"] !== "ok") {
+    return null;
+  }
+  return { status: "ok" };
 }
 
 const STARTER_PATHS: readonly string[] = [
@@ -97,7 +191,12 @@ export function App(): ReactElement {
             if (!res.ok) {
               throw new Error(`Failed to fetch ${url}`);
             }
-            return (await res.json()) as CartridgeBundle;
+            const raw: unknown = await res.json();
+            const parsed = parseCartridgeBundle(raw);
+            if (parsed === null) {
+              throw new Error(`Invalid starter bundle at ${url}`);
+            }
+            return parsed;
           }),
         );
         if (active) {
@@ -117,29 +216,18 @@ export function App(): ReactElement {
   async function loadAuth(): Promise<void> {
     try {
       const [provRes, meRes] = await Promise.all([
-        fetch("/auth/providers"),
-        fetch("/api/me"),
+        apiFetch("/auth/providers", parseAuthProviders),
+        apiFetch("/api/me", parseMePayload),
       ]);
-      if (provRes.ok) {
-        const provEnv = (await provRes.json()) as ApiEnvelope<readonly AuthProviderInfo[]>;
-        if (provEnv.success && provEnv.data !== null) {
-          setProviders(provEnv.data);
-        }
+      if (provRes.ok && provRes.envelope?.data !== null && provRes.envelope?.data !== undefined) {
+        setProviders(provRes.envelope.data);
       }
-      if (meRes.ok) {
-        const meEnv = (await meRes.json()) as ApiEnvelope<MePayload>;
-        const activeMe = meEnv.success ? meEnv.data : null;
+      if (meRes.ok && meRes.envelope?.data !== null && meRes.envelope?.data !== undefined) {
+        const activeMe = meRes.envelope.data;
         setMe(activeMe);
-        if (activeMe !== null) {
-          const thrRes = await fetch("/api/threads?limit=6");
-          if (thrRes.ok) {
-            const thrEnv = (await thrRes.json()) as ApiEnvelope<readonly RecentPathSummary[]>;
-            if (thrEnv.success && thrEnv.data !== null) {
-              setRecentPaths(thrEnv.data);
-            }
-          }
-        } else {
-          setRecentPaths([]);
+        const thrRes = await apiFetch("/api/threads?limit=6", parseRecentPaths);
+        if (thrRes.ok && thrRes.envelope?.data !== null && thrRes.envelope?.data !== undefined) {
+          setRecentPaths(thrRes.envelope.data);
         }
       } else {
         setMe(null);
@@ -153,13 +241,20 @@ export function App(): ReactElement {
   async function checkHealth(): Promise<void> {
     setHealth((prev) => ({ ...prev, status: "loading" }));
     try {
-      const res = await fetch("/api/health");
-      const envelope = (await res.json()) as ApiEnvelope<{ readonly status: "ok" }>;
-      setHealth({
-        status: res.ok && envelope.success ? "ok" : "error",
-        requestId: envelope.requestId,
-        checkedAt: formatLocalTime(envelope.timestamp),
-      });
+      const res = await apiFetch("/api/health", parseHealthPayload);
+      if (res.envelope !== null) {
+        setHealth({
+          status: res.ok ? "ok" : "error",
+          requestId: res.envelope.requestId,
+          checkedAt: formatLocalTime(res.envelope.timestamp),
+        });
+      } else {
+        setHealth({
+          status: "error",
+          requestId: null,
+          checkedAt: formatLocalTime(Date.now()),
+        });
+      }
     } catch {
       setHealth({
         status: "error",
