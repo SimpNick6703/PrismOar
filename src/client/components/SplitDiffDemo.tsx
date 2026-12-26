@@ -135,12 +135,13 @@ export function SplitDiffDemo(): ReactElement {
   return (
     <section>
       <div className="section-title">
-        <h2>Prompt Split Diff Viewer</h2>
+        <h1>Prompt Split Diff Viewer</h1>
         <div className="hero-actions">
           <span className="starter-meta">{diff.changedCount} changed lines</span>
           <button
             type="button"
             className={`btn btn-sm${hideUnchanged ? " btn-primary" : ""}`}
+            aria-pressed={hideUnchanged}
             onClick={() => setHideUnchanged((prev) => !prev)}
           >
             {hideUnchanged ? "Show all lines" : "Hide unchanged lines"}
@@ -183,6 +184,19 @@ export function SplitDiffDemo(): ReactElement {
             onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
           >
             <table className="diff-table">
+              <caption className="sr-only">Side-by-side prompt revision comparison</caption>
+              <thead>
+                <tr>
+                  <th scope="col" className="diff-ln">
+                    V1
+                  </th>
+                  <th scope="col">Version 1 (base)</th>
+                  <th scope="col" className="diff-ln">
+                    V2
+                  </th>
+                  <th scope="col">Version 2 (draft)</th>
+                </tr>
+              </thead>
               <tbody>
                 {rowWindow.topSpacerPx > 0 && (
                   <tr aria-hidden="true" className="diff-spacer">
@@ -218,9 +232,45 @@ export function SplitDiffDemo(): ReactElement {
                   return (
                     <tr key={`row-${idx}`} className={cls}>
                       <td className="diff-ln">{row.leftLine ?? ""}</td>
-                      <td>{row.leftText}</td>
+                      <td>
+                        {row.kind === "remove" && (
+                          <>
+                            <span className="diff-marker diff-marker-remove" aria-hidden="true">
+                              -
+                            </span>
+                            <span className="sr-only">Removed: </span>
+                          </>
+                        )}
+                        {row.kind === "change" && (
+                          <>
+                            <span className="diff-marker diff-marker-change" aria-hidden="true">
+                              ~
+                            </span>
+                            <span className="sr-only">Changed: </span>
+                          </>
+                        )}
+                        {row.leftText}
+                      </td>
                       <td className="diff-ln">{row.rightLine ?? ""}</td>
-                      <td>{row.rightText}</td>
+                      <td>
+                        {row.kind === "add" && (
+                          <>
+                            <span className="diff-marker diff-marker-add" aria-hidden="true">
+                              +
+                            </span>
+                            <span className="sr-only">Added: </span>
+                          </>
+                        )}
+                        {row.kind === "change" && (
+                          <>
+                            <span className="diff-marker diff-marker-change" aria-hidden="true">
+                              ~
+                            </span>
+                            <span className="sr-only">Changed: </span>
+                          </>
+                        )}
+                        {row.rightText}
+                      </td>
                     </tr>
                   );
                 })}

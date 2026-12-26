@@ -2,6 +2,9 @@ import {
   Component,
   lazy,
   Suspense,
+  useCallback,
+  useEffect,
+  useRef,
   useState,
   type ErrorInfo,
   type ReactElement,
@@ -38,7 +41,7 @@ class MiniGameErrorBoundary extends Component<
   public override render(): ReactNode {
     if (this.state.hasError) {
       return (
-        <aside className="minigame-dock" aria-label="Board Duel unavailable">
+        <aside id="board-duel-panel" className="minigame-dock" aria-label="Board Duel unavailable">
           <div className="minigame-card">
             <div className="tile-head">
               <span className="tile-tag">vs ai</span>
@@ -75,15 +78,37 @@ class MiniGameErrorBoundary extends Component<
 export function CircuitMiniGame(): ReactElement {
   const [open, setOpen] = useState(false);
   const [hasOpened, setHasOpened] = useState(false);
+  const launcherRef = useRef<HTMLButtonElement | null>(null);
+  const hasInteractedRef = useRef(false);
+  const returnFocusRef = useRef(false);
+
+  useEffect(() => {
+    if (!hasInteractedRef.current) {
+      return;
+    }
+    if (!open && returnFocusRef.current) {
+      returnFocusRef.current = false;
+      launcherRef.current?.focus();
+    }
+  }, [open]);
+
+  const handleHide = useCallback((returnFocus: boolean): void => {
+    returnFocusRef.current = returnFocus;
+    setOpen(false);
+  }, []);
 
   return (
     <>
       {!open && (
         <div className="minigame-dock">
           <button
+            ref={launcherRef}
             type="button"
             className="btn btn-sm"
+            aria-expanded={false}
+            aria-controls="board-duel-panel"
             onClick={() => {
+              hasInteractedRef.current = true;
               setHasOpened(true);
               setOpen(true);
             }}
@@ -93,11 +118,15 @@ export function CircuitMiniGame(): ReactElement {
         </div>
       )}
       {hasOpened && (
-        <MiniGameErrorBoundary onReset={() => setOpen(false)}>
+        <MiniGameErrorBoundary onReset={() => handleHide(true)}>
           <Suspense
             fallback={
               open ? (
-                <aside className="minigame-dock" aria-label="Loading Board Duel">
+                <aside
+                  id="board-duel-panel"
+                  className="minigame-dock"
+                  aria-label="Loading Board Duel"
+                >
                   <div className="minigame-card">
                     <p className="starter-meta" role="status" aria-live="polite">
                       Loading Board Duel...
@@ -107,7 +136,7 @@ export function CircuitMiniGame(): ReactElement {
               ) : null
             }
           >
-            <LazyCircuitMiniGamePanel open={open} onHide={() => setOpen(false)} />
+            <LazyCircuitMiniGamePanel open={open} onHide={handleHide} />
           </Suspense>
         </MiniGameErrorBoundary>
       )}

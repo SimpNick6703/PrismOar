@@ -2,11 +2,13 @@ import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope, type ApiEnvelope } from "../../shared/api-envelope.js";
 import { writeAuditLog, queryAuditLogs } from "../audit.js";
 import {
+  COMPACTION_PRECHECK_SQL,
   estimateTokens,
   MAX_CONTEXT_LENGTH,
   MIN_CONTEXT_LENGTH,
   runCompactionIfNeeded,
   searchTranscriptFts,
+  shouldCompactOnPromptSend,
 } from "../compaction.js";
 import { evaluateCreditPolicy } from "../credits.js";
 import { decryptWithAad, encryptWithAad, sha256Hex } from "../crypto.js";
@@ -20,16 +22,34 @@ import {
 } from "../git-export-guard.js";
 import {
   jsonResponse,
+  readBoundedJson,
+  readBoundedText,
   requireCsrf,
   requireSession,
   type AppContext,
   type AppVariables,
 } from "../http-utils.js";
 import { D1IdempotencyStore, withIdempotency } from "../idempotency.js";
-import { fetchActivePrompt, renderPromptTemplate } from "../prompts.js";
-import { createChatCompletion, fetchModels, filterChatModels } from "../providers/ai/openai-compat.js";
+import {
+  buildActivePromptsStatement,
+  parsePromptRows,
+  renderPromptTemplate,
+  type ActivePromptRow,
+} from "../prompts.js";
+import {
+  createChatCompletion,
+  fetchModels,
+  filterChatModels,
+  type ModelMetadata,
+} from "../providers/ai/openai-compat.js";
 import { moderateInput } from "../providers/moderation/openai-moderation.js";
-import { getAppSetting, getCreditPolicy, maskSecretHint } from "../settings-store.js";
+import {
+  getAppSetting,
+  getCreditPolicy,
+  maskSecretHint,
+  parseCreditPolicyRows,
+  type AppSettingRow,
+} from "../settings-store.js";
 import {
   DEFAULT_TITLE_PROMPT_MD,
   generateThreadTitle,
@@ -39,6 +59,9 @@ import {
 const THIRTY_DAYS_MS = 30 * 86_400_000;
 const FIFTEEN_DAYS_MS = 15 * 86_400_000;
 const TWENTY_FOUR_HOURS_MS = 86_400_000;
+const MODELS_CACHE_TTL_MS = 300_000;
+const MODELS_CACHE_MAX_ENTRIES = 64;
+const IMPORT_INSERT_CHUNK_SIZE = 16;
 const VALID_MODES = new Set<string>(["diagnose", "guided_chat", "quest"]);
 const VALID_PLAN_TIERS = new Set<string>(["payg", "pro", "growth", "business", "custom"]);
 const MAX_ACTIVE_NODE_CONTEXT_CHARS = 500;
@@ -96,8 +119,7 @@ function computeActualInr(totalTokens: number): number {
   return Math.max(0.01, Number(((safeTokens / 1000) * 0.05).toFixed(4)));
 }
 
-async function getHostedAllowedModels(db: D1Database): Promise<readonly string[] | null> {
-  const raw = await getAppSetting(db, "ai.hosted_allowed_models");
+function parseHostedAllowedModelsValue(raw: unknown): readonly string[] | null {
   if (!Array.isArray(raw)) {
     return null;
   }
@@ -105,6 +127,113 @@ async function getHostedAllowedModels(db: D1Database): Promise<readonly string[]
     .filter((item): item is string => typeof item === "string")
     .map((item) => item.trim())
     .filter((item) => item.length > 0);
+}
+
+function parseHostedAllowedModelsRows(rows: readonly AppSettingRow[]): readonly string[] | null {
+  const row = rows.find((item) => item.key === "ai.hosted_allowed_models");
+  if (row === undefined) {
+    return null;
+  }
+  try {
+    return parseHostedAllowedModelsValue(JSON.parse(row.value_json) as unknown);
+  } catch {
+    return null;
+  }
+}
+
+async function getHostedAllowedModels(db: D1Database): Promise<readonly string[] | null> {
+  const raw = await getAppSetting(db, "ai.hosted_allowed_models");
+  return parseHostedAllowedModelsValue(raw);
+}
+
+interface ModelsCacheEntry {
+  readonly models: readonly ModelMetadata[];
+  readonly expiresAt: number;
+}
+
+const modelsCatalogCache = new Map<string, ModelsCacheEntry>();
+
+/**
+ * Clears the isolate-level /api/models catalog cache (used by unit tests).
+ */
+export function clearModelsCatalogCache(): void {
+  modelsCatalogCache.clear();
+}
+
+export interface NormalizedImportMessage {
+  readonly id: string;
+  readonly threadId: string;
+  readonly role: "user" | "assistant";
+  readonly contentText: string;
+  readonly tokenEstimate: number;
+  readonly createdAt: number;
+}
+
+/**
+ * Builds chunked multi-row INSERT INTO messages statements staying within the 100-parameter D1 limit.
+ */
+export function buildChunkedMessageInsertStatements(
+  db: D1Database,
+  messages: readonly NormalizedImportMessage[],
+  chunkSize = IMPORT_INSERT_CHUNK_SIZE,
+): D1PreparedStatement[] {
+  const safeChunkSize = Math.max(1, Math.min(IMPORT_INSERT_CHUNK_SIZE, Math.floor(chunkSize)));
+  const stmts: D1PreparedStatement[] = [];
+  for (let start = 0; start < messages.length; start += safeChunkSize) {
+    const chunk = messages.slice(start, start + safeChunkSize);
+    const placeholders: string[] = [];
+    const params: Array<string | number> = [];
+    chunk.forEach((msg, rowIdx) => {
+      const base = rowIdx * 6;
+      placeholders.push(
+        `(?${base + 1}, ?${base + 2}, ?${base + 3}, ?${base + 4}, ?${base + 5}, ?${base + 6})`,
+      );
+      params.push(msg.id, msg.threadId, msg.role, msg.contentText, msg.tokenEstimate, msg.createdAt);
+    });
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
+           VALUES ${placeholders.join(", ")}`,
+        )
+        .bind(...params),
+    );
+  }
+  return stmts;
+}
+
+async function fetchModelsCached(
+  creds: ResolvedAiCreds,
+  nowMs: number,
+): Promise<readonly ModelMetadata[]> {
+  const cacheKey = await sha256Hex(`${creds.source}:${creds.baseUrl}:${creds.apiKey}`);
+  const existing = modelsCatalogCache.get(cacheKey);
+  if (existing !== undefined) {
+    if (existing.expiresAt > nowMs) {
+      return existing.models;
+    }
+    modelsCatalogCache.delete(cacheKey);
+  }
+
+  const fetched = await fetchModels({ baseUrl: creds.baseUrl, apiKey: creds.apiKey });
+
+  for (const [key, entry] of modelsCatalogCache.entries()) {
+    if (entry.expiresAt <= nowMs) {
+      modelsCatalogCache.delete(key);
+    }
+  }
+  while (modelsCatalogCache.size >= MODELS_CACHE_MAX_ENTRIES) {
+    const oldestKey = modelsCatalogCache.keys().next().value;
+    if (oldestKey === undefined) {
+      break;
+    }
+    modelsCatalogCache.delete(oldestKey);
+  }
+  modelsCatalogCache.set(cacheKey, {
+    models: fetched,
+    expiresAt: nowMs + MODELS_CACHE_TTL_MS,
+  });
+  return fetched;
 }
 
 interface ResolvedAiCreds {
@@ -233,7 +362,8 @@ export function registerWorkspaceRoutes(
       return auth.response;
     }
     const sessionKey = c.req.header("X-Sarvam-Key") ?? null;
-    const creds = await resolveAiCredentials(auth.db, c.env, auth.session.userId, sessionKey, Date.now());
+    const now = Date.now();
+    const creds = await resolveAiCredentials(auth.db, c.env, auth.session.userId, sessionKey, now);
     if (creds === null) {
       return jsonResponse<null>(
         requestId,
@@ -249,13 +379,13 @@ export function registerWorkspaceRoutes(
     try {
       const includeProvisioned =
         creds.source !== "hosted" && c.req.query("includeProvisioned") === "true";
-      const allModels = await fetchModels({ baseUrl: creds.baseUrl, apiKey: creds.apiKey });
+      const allModels = await fetchModelsCached(creds, now);
       let models = filterChatModels(allModels, includeProvisioned);
       if (creds.source === "hosted") {
         setCachedHostedModelIds(
           creds.baseUrl,
           models.map((model) => model.id),
-          Date.now(),
+          now,
         );
         const hostedAllowed = await getHostedAllowedModels(auth.db);
         if (hostedAllowed !== null) {
@@ -342,7 +472,11 @@ export function registerWorkspaceRoutes(
     if (csrfErr !== null) {
       return csrfErr;
     }
-    const rawText = await c.req.text();
+    const bounded = await readBoundedText(c, 8 * 1024);
+    if (!bounded.ok) {
+      return bounded.response;
+    }
+    const rawText = bounded.text;
     const body = parseJsonRecord(rawText);
     return runWithOptionalIdempotency(
       c,
@@ -497,12 +631,11 @@ export function registerWorkspaceRoutes(
       return csrfErr;
     }
     const threadId = c.req.param("id") ?? "";
-    let body: Record<string, unknown> | null = null;
-    try {
-      body = asRecord(await c.req.json());
-    } catch {
-      body = null;
+    const parsed = await readBoundedJson(c, 8 * 1024);
+    if (!parsed.ok) {
+      return parsed.response;
     }
+    const body = asRecord(parsed.data);
     const title = sanitizeManualTitle(asString(body?.["title"]), 80);
     const now = Date.now();
     const res = await auth.db
@@ -634,7 +767,11 @@ export function registerWorkspaceRoutes(
       return csrfErr;
     }
     const threadId = c.req.param("id") ?? "";
-    const rawText = await c.req.text();
+    const bounded = await readBoundedText(c, 64 * 1024);
+    if (!bounded.ok) {
+      return bounded.response;
+    }
+    const rawText = bounded.text;
     const body = parseJsonRecord(rawText);
 
     return runWithOptionalIdempotency(
@@ -644,19 +781,66 @@ export function registerWorkspaceRoutes(
       `thread.turn:${threadId}`,
       rawText,
       async (): Promise<ApiEnvelope<unknown>> => {
-        const thread = await auth.db
-          .prepare(
-            `SELECT id, title, title_source, mode, active_compaction_id
-             FROM threads WHERE id = ?1 AND user_id = ?2 AND expires_at > ?3`,
-          )
-          .bind(threadId, auth.session.userId, Date.now())
-          .first<{
-            id: string;
-            title: string;
-            title_source: string;
-            mode: string;
-            active_compaction_id: string | null;
-          }>();
+        const now = Date.now();
+        const usageDate = utcDateKey(now);
+        const sessionKey = c.req.header("X-Sarvam-Key") ?? null;
+        const hasSessionKey = sessionKey !== null && sessionKey.length > 0;
+        const hasEncryptionKey =
+          c.env.CREDENTIAL_ENCRYPTION_KEY !== undefined && c.env.CREDENTIAL_ENCRYPTION_KEY.length > 0;
+
+        // Wave 1: Batch all read-only pre-moderation lookups in a single D1 round-trip.
+        const preReadStmts: D1PreparedStatement[] = [
+          auth.db
+            .prepare(
+              `SELECT t.id, t.title, t.title_source, t.mode, t.active_compaction_id,
+                      c.summary_markdown AS active_compaction_summary
+               FROM threads t
+               LEFT JOIN compactions c ON c.id = t.active_compaction_id
+               WHERE t.id = ?1 AND t.user_id = ?2 AND t.expires_at > ?3
+               LIMIT 1`,
+            )
+            .bind(threadId, auth.session.userId, now),
+          auth.db
+            .prepare(`SELECT moderation_opt_out FROM user_preferences WHERE user_id = ?1 LIMIT 1`)
+            .bind(auth.session.userId),
+        ];
+
+        let byokBatchIndex = -1;
+        let policyBatchIndex = -1;
+
+        if (!hasSessionKey) {
+          if (hasEncryptionKey) {
+            byokBatchIndex = preReadStmts.length;
+            preReadStmts.push(
+              auth.db
+                .prepare(
+                  `SELECT ciphertext, iv, preferred_model
+                   FROM byok_credentials
+                   WHERE user_id = ?1 AND expires_at > ?2
+                   LIMIT 1`,
+                )
+                .bind(auth.session.userId, now),
+            );
+          }
+          policyBatchIndex = preReadStmts.length;
+          preReadStmts.push(
+            auth.db
+              .prepare(`SELECT key, value_json FROM app_settings WHERE key IN (?1, ?2, ?3) LIMIT 3`)
+              .bind("credits.daily_limit_inr", "credits.expires_at", "ai.hosted_allowed_models"),
+          );
+        }
+
+        const preResults = await auth.db.batch(preReadStmts);
+
+        const threadRows = (preResults[0]?.results ?? []) as ReadonlyArray<{
+          id: string;
+          title: string;
+          title_source: string;
+          mode: string;
+          active_compaction_id: string | null;
+          active_compaction_summary: string | null;
+        }>;
+        const thread = threadRows[0] ?? null;
         if (thread === null) {
           return errorEnvelope({
             requestId,
@@ -691,11 +875,9 @@ export function registerWorkspaceRoutes(
           .replace(CONTROL_CHARS_RE, " ")
           .replace(/\s+/g, " ")
           .trim();
-        const now = Date.now();
-        const prefs = await auth.db
-          .prepare(`SELECT moderation_opt_out FROM user_preferences WHERE user_id = ?1`)
-          .bind(auth.session.userId)
-          .first<{ moderation_opt_out: number }>();
+
+        const prefRows = (preResults[1]?.results ?? []) as ReadonlyArray<{ moderation_opt_out: number }>;
+        const prefs = prefRows[0] ?? null;
 
         if (
           prefs?.moderation_opt_out !== 1 &&
@@ -730,8 +912,51 @@ export function registerWorkspaceRoutes(
           }
         }
 
-        const sessionKey = c.req.header("X-Sarvam-Key") ?? null;
-        const creds = await resolveAiCredentials(auth.db, c.env, auth.session.userId, sessionKey, now);
+        const hostedBase = (c.env.HOSTED_AI_BASE_URL ?? "https://api.sarvam.ai/v2").trim();
+        let creds: ResolvedAiCreds | null = null;
+        if (hasSessionKey) {
+          creds = {
+            baseUrl: hostedBase,
+            apiKey: sessionKey,
+            source: "byok_session",
+            preferredModel: "sarvam-105b",
+          };
+        } else {
+          if (byokBatchIndex >= 0 && hasEncryptionKey && c.env.CREDENTIAL_ENCRYPTION_KEY !== undefined) {
+            const savedRows = (preResults[byokBatchIndex]?.results ?? []) as ReadonlyArray<{
+              ciphertext: string;
+              iv: string;
+              preferred_model: string | null;
+            }>;
+            const saved = savedRows[0] ?? null;
+            if (saved !== null) {
+              try {
+                const apiKey = await decryptWithAad(
+                  { ciphertext: saved.ciphertext, iv: saved.iv },
+                  c.env.CREDENTIAL_ENCRYPTION_KEY,
+                  auth.session.userId,
+                );
+                creds = {
+                  baseUrl: hostedBase,
+                  apiKey,
+                  source: "byok_saved",
+                  preferredModel: saved.preferred_model ?? "sarvam-105b",
+                };
+              } catch {
+                // Fall through to hosted key if decryption key rotated.
+              }
+            }
+          }
+          if (creds === null && c.env.SARVAM_API_KEY !== undefined && c.env.SARVAM_API_KEY.length > 0) {
+            creds = {
+              baseUrl: hostedBase,
+              apiKey: c.env.SARVAM_API_KEY,
+              source: "hosted",
+              preferredModel: "sarvam-105b",
+            };
+          }
+        }
+
         if (creds === null) {
           return errorEnvelope({
             requestId,
@@ -758,8 +983,12 @@ export function registerWorkspaceRoutes(
           });
         }
 
+        const policyRows = (
+          policyBatchIndex >= 0 ? preResults[policyBatchIndex]?.results ?? [] : []
+        ) as ReadonlyArray<AppSettingRow>;
+
         if (creds.source === "hosted") {
-          const configuredAllowlist = await getHostedAllowedModels(auth.db);
+          const configuredAllowlist = parseHostedAllowedModelsRows(policyRows);
           if (configuredAllowlist !== null) {
             if (!configuredAllowlist.includes(selectedModel)) {
               return errorEnvelope({
@@ -810,10 +1039,9 @@ export function registerWorkspaceRoutes(
             : 128_000;
         const estimatedInr = 0.5;
         let reservationId: string | null = null;
-        const usageDate = utcDateKey(now);
 
         if (creds.source === "hosted") {
-          const policy = await getCreditPolicy(auth.db, now);
+          const policy = parseCreditPolicyRows(policyRows, now);
           const check = evaluateCreditPolicy(policy);
           if (!check.allowed) {
             return errorEnvelope({
@@ -852,15 +1080,59 @@ export function registerWorkspaceRoutes(
             });
           }
           reservationId = `res_${crypto.randomUUID()}`;
-          try {
-            await auth.db
+        }
+
+        // Wave 2: Record hosted credit reservation (if hosted), persist user message,
+        // load needed active prompts, run compaction aggregate pre-check, and fetch recent window.
+        const userMsgId = `msg_${crypto.randomUUID()}`;
+        const promptSlugs = [`mode.${thread.mode}`, "chat.system", "compaction.summarize"];
+        if (thread.title_source === "pending") {
+          promptSlugs.push("title.generate");
+        }
+        const promptsStmt = buildActivePromptsStatement(auth.db, promptSlugs);
+
+        const wave2Stmts: D1PreparedStatement[] = [];
+        if (reservationId !== null) {
+          wave2Stmts.push(
+            auth.db
               .prepare(
                 `INSERT INTO credit_reservations (id, user_id, usage_date, estimated_inr, status, expires_at, created_at)
                  VALUES (?1, ?2, ?3, ?4, 'reserved', ?5, ?6)`,
               )
-              .bind(reservationId, auth.session.userId, usageDate, estimatedInr, now + 120_000, now)
-              .run();
-          } catch {
+              .bind(reservationId, auth.session.userId, usageDate, estimatedInr, now + 120_000, now),
+          );
+        }
+        wave2Stmts.push(
+          auth.db
+            .prepare(
+              `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
+               VALUES (?1, ?2, 'user', ?3, ?4, ?5)`,
+            )
+            .bind(userMsgId, threadId, messageText, estimateTokens(messageText), now),
+        );
+
+        const promptsBatchIndex = promptsStmt !== null ? wave2Stmts.length : -1;
+        if (promptsStmt !== null) {
+          wave2Stmts.push(promptsStmt);
+        }
+        const precheckBatchIndex = wave2Stmts.length;
+        wave2Stmts.push(auth.db.prepare(COMPACTION_PRECHECK_SQL).bind(threadId));
+        const recentBatchIndex = wave2Stmts.length;
+        wave2Stmts.push(
+          auth.db
+            .prepare(
+              `SELECT role, content_text FROM messages
+               WHERE thread_id = ?1 AND compaction_id IS NULL
+               ORDER BY created_at ASC, id ASC LIMIT 40`,
+            )
+            .bind(threadId),
+        );
+
+        let wave2Results: D1Result<unknown>[];
+        try {
+          wave2Results = await auth.db.batch(wave2Stmts);
+        } catch {
+          if (reservationId !== null) {
             await auth.db
               .prepare(
                 `UPDATE credit_balances
@@ -869,30 +1141,43 @@ export function registerWorkspaceRoutes(
               )
               .bind(estimatedInr, Date.now(), auth.session.userId, usageDate)
               .run();
-            return errorEnvelope({
-              requestId,
-              statusCode: 500,
-              responseCode: "CREDIT_RESERVATION_FAILED",
-              message: "Could not reserve hosted credits.",
-              retryable: true,
-            });
           }
+          return errorEnvelope({
+            requestId,
+            statusCode: 500,
+            responseCode: "CREDIT_RESERVATION_FAILED",
+            message: "Could not reserve hosted credits.",
+            retryable: true,
+          });
         }
 
-        const userMsgId = `msg_${crypto.randomUUID()}`;
         let auxiliaryTokensUsed = 0;
 
         try {
-          await auth.db
-            .prepare(
-              `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
-               VALUES (?1, ?2, 'user', ?3, ?4, ?5)`,
-            )
-            .bind(userMsgId, threadId, messageText, estimateTokens(messageText), now)
-            .run();
+          const promptRows = (
+            promptsBatchIndex >= 0 ? wave2Results[promptsBatchIndex]?.results ?? [] : []
+          ) as ReadonlyArray<ActivePromptRow>;
+          const promptMap = parsePromptRows(promptRows);
 
-          const compactPrompt = await fetchActivePrompt(auth.db, "compaction.summarize");
-          if (compactPrompt !== null) {
+          const precheckRows = (wave2Results[precheckBatchIndex]?.results ?? []) as ReadonlyArray<{
+            cnt: number;
+            total_tokens: number;
+          }>;
+          const precheckCount = Number(precheckRows[0]?.cnt ?? 0);
+          const precheckTokens = Number(precheckRows[0]?.total_tokens ?? 0);
+
+          let activeCompactionSummary = thread.active_compaction_summary ?? "";
+          let recentMessages = (wave2Results[recentBatchIndex]?.results ?? []) as ReadonlyArray<{
+            role: string;
+            content_text: string;
+          }>;
+
+          const compactPrompt = promptMap.get("compaction.summarize") ?? null;
+          if (
+            compactPrompt !== null &&
+            precheckCount >= 4 &&
+            shouldCompactOnPromptSend(precheckTokens, contextLength)
+          ) {
             const compactionResult = await runCompactionIfNeeded(
               auth.db,
               { baseUrl: creds.baseUrl, apiKey: creds.apiKey },
@@ -902,6 +1187,18 @@ export function registerWorkspaceRoutes(
               compactPrompt.contentMd,
               now,
             );
+            if (compactionResult.compacted) {
+              activeCompactionSummary = compactionResult.summaryMarkdown ?? activeCompactionSummary;
+              const refreshedRes = await auth.db
+                .prepare(
+                  `SELECT role, content_text FROM messages
+                   WHERE thread_id = ?1 AND compaction_id IS NULL
+                   ORDER BY created_at ASC, id ASC LIMIT 40`,
+                )
+                .bind(threadId)
+                .all<{ role: string; content_text: string }>();
+              recentMessages = refreshedRes.results ?? [];
+            }
             if (
               compactionResult.usage !== undefined &&
               Number.isFinite(compactionResult.usage.totalTokens)
@@ -911,16 +1208,7 @@ export function registerWorkspaceRoutes(
           }
 
           const systemPromptRec =
-            (await fetchActivePrompt(auth.db, `mode.${thread.mode}`)) ??
-            (await fetchActivePrompt(auth.db, "chat.system"));
-          const activeCompaction = await auth.db
-            .prepare(
-              `SELECT c.summary_markdown FROM threads t
-               JOIN compactions c ON c.id = t.active_compaction_id
-               WHERE t.id = ?1`,
-            )
-            .bind(threadId)
-            .first<{ summary_markdown: string }>();
+            promptMap.get(`mode.${thread.mode}`) ?? promptMap.get("chat.system") ?? null;
 
           const systemPrompt =
             systemPromptRec !== null
@@ -928,28 +1216,19 @@ export function registerWorkspaceRoutes(
                   systemPromptRec.contentMd,
                   {
                     active_node_context: activeNodeContext,
-                    compaction_summary: activeCompaction?.summary_markdown ?? "",
+                    compaction_summary: activeCompactionSummary,
                   },
                   systemPromptRec.allowedVars,
                 )
               : "You are a concise technical mentor.";
 
-          const recentRes = await auth.db
-            .prepare(
-              `SELECT role, content_text FROM messages
-               WHERE thread_id = ?1 AND compaction_id IS NULL
-               ORDER BY created_at ASC LIMIT 40`,
-            )
-            .bind(threadId)
-            .all<{ role: string; content_text: string }>();
-
-          const completion = await createChatCompletion(
+          const completionPromise = createChatCompletion(
             { baseUrl: creds.baseUrl, apiKey: creds.apiKey },
             {
               model: selectedModel,
               messages: [
                 { role: "system", content: systemPrompt },
-                ...(recentRes.results ?? []).map((m) => ({
+                ...recentMessages.map((m) => ({
                   role: (m.role === "assistant" ? "assistant" : "user") as "user" | "assistant",
                   content: m.content_text,
                 })),
@@ -957,22 +1236,38 @@ export function registerWorkspaceRoutes(
             },
           );
 
+          const titlePrompt = promptMap.get("title.generate") ?? null;
+          const titlePromise =
+            thread.title_source === "pending"
+              ? generateThreadTitle(
+                  { baseUrl: creds.baseUrl, apiKey: creds.apiKey, model: selectedModel },
+                  messageText,
+                  titlePrompt?.contentMd ?? DEFAULT_TITLE_PROMPT_MD,
+                )
+              : null;
+
+          const [completionSettled, titleSettled] = await Promise.allSettled([
+            completionPromise,
+            titlePromise ?? Promise.resolve(null),
+          ]);
+          if (completionSettled.status === "rejected") {
+            throw completionSettled.reason;
+          }
+          const completion = completionSettled.value;
+
           const assistantMsgId = `msg_${crypto.randomUUID()}`;
           let updatedTitle = thread.title;
           let updatedTitleSource = thread.title_source;
           let attemptedAutoTitle = false;
-          if (thread.title_source === "pending") {
-            const titlePrompt = await fetchActivePrompt(auth.db, "title.generate");
-            const generated = await generateThreadTitle(
-              { baseUrl: creds.baseUrl, apiKey: creds.apiKey, model: selectedModel },
-              messageText,
-              titlePrompt?.contentMd ?? DEFAULT_TITLE_PROMPT_MD,
-            );
-            updatedTitle = generated.title;
-            updatedTitleSource = generated.source;
+          if (titleSettled.status === "fulfilled" && titleSettled.value !== null) {
+            updatedTitle = titleSettled.value.title;
+            updatedTitleSource = titleSettled.value.source;
             attemptedAutoTitle = true;
-            if (generated.usage !== undefined && Number.isFinite(generated.usage.totalTokens)) {
-              auxiliaryTokensUsed += Math.max(0, generated.usage.totalTokens);
+            if (
+              titleSettled.value.usage !== undefined &&
+              Number.isFinite(titleSettled.value.usage.totalTokens)
+            ) {
+              auxiliaryTokensUsed += Math.max(0, titleSettled.value.usage.totalTokens);
             }
           }
 
@@ -1167,12 +1462,11 @@ export function registerWorkspaceRoutes(
         }),
       );
     }
-    let body: Record<string, unknown> | null = null;
-    try {
-      body = asRecord(await c.req.json());
-    } catch {
-      body = null;
+    const parsed = await readBoundedJson(c, 512 * 1024);
+    if (!parsed.ok) {
+      return parsed.response;
     }
+    const body = asRecord(parsed.data);
     const rawFiles = Array.isArray(body?.["files"]) ? body["files"] : [];
     const files: ExportFileEntry[] = rawFiles
       .map((item) => {
@@ -1265,12 +1559,11 @@ export function registerWorkspaceRoutes(
       return csrfErr;
     }
     const threadId = c.req.param("id") ?? "";
-    let body: Record<string, unknown> | null = null;
-    try {
-      body = asRecord(await c.req.json());
-    } catch {
-      body = null;
+    const parsed = await readBoundedJson(c, 8 * 1024);
+    if (!parsed.ok) {
+      return parsed.response;
     }
+    const body = asRecord(parsed.data);
     const repoName = asString(body?.["repoName"]);
     const headSha = asString(body?.["headSha"]);
     const contentSha256 = asString(body?.["contentSha256"]);
@@ -1428,21 +1721,24 @@ export function registerWorkspaceRoutes(
             )
             .bind(threadId, auth.session.userId, title, mode, importHash, now, now + THIRTY_DAYS_MS, now),
         ];
+        const normalizedMessages: NormalizedImportMessage[] = [];
         rawMessages.forEach((item, idx) => {
           const rec = asRecord(item);
-          const role = rec?.["role"] === "assistant" ? "assistant" : "user";
+          const role: "user" | "assistant" = rec?.["role"] === "assistant" ? "assistant" : "user";
           const content = typeof rec?.["contentText"] === "string" ? rec["contentText"] : "";
           if (content.length > 0) {
-            stmts.push(
-              auth.db
-                .prepare(
-                  `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
-                )
-                .bind(`msg_${crypto.randomUUID()}`, threadId, role, content.slice(0, 16_000), estimateTokens(content), now + idx),
-            );
+            const slicedContent = content.slice(0, 16_000);
+            normalizedMessages.push({
+              id: `msg_${crypto.randomUUID()}`,
+              threadId,
+              role,
+              contentText: slicedContent,
+              tokenEstimate: estimateTokens(slicedContent),
+              createdAt: now + idx,
+            });
           }
         });
+        stmts.push(...buildChunkedMessageInsertStatements(auth.db, normalizedMessages));
         await auth.db.batch(stmts);
         return okEnvelope({
           requestId,
@@ -1525,12 +1821,11 @@ export function registerWorkspaceRoutes(
     if (csrfErr !== null) {
       return csrfErr;
     }
-    let body: Record<string, unknown> | null = null;
-    try {
-      body = asRecord(await c.req.json());
-    } catch {
-      body = null;
+    const parsed = await readBoundedJson(c, 8 * 1024);
+    if (!parsed.ok) {
+      return parsed.response;
     }
+    const body = asRecord(parsed.data);
     const modOptOut = body?.["moderationOptOut"] === true ? 1 : 0;
     const providerRaw = asString(body?.["docIntelProvider"]);
     const docIntelProvider = providerRaw === "azure" ? "azure" : "sarvam";
@@ -1578,7 +1873,7 @@ export function registerWorkspaceRoutes(
       return auth.response;
     }
     const rows = await auth.db
-      .prepare(`SELECT provider, provider_user_id, created_at FROM user_identities WHERE user_id = ?1`)
+      .prepare(`SELECT provider, provider_user_id, created_at FROM user_identities WHERE user_id = ?1 LIMIT 20`)
       .bind(auth.session.userId)
       .all<{ provider: string; provider_user_id: string; created_at: number }>();
 
@@ -1723,12 +2018,11 @@ export function registerWorkspaceRoutes(
         }),
       );
     }
-    let body: Record<string, unknown> | null = null;
-    try {
-      body = asRecord(await c.req.json());
-    } catch {
-      body = null;
+    const parsed = await readBoundedJson(c, 8 * 1024);
+    if (!parsed.ok) {
+      return parsed.response;
     }
+    const body = asRecord(parsed.data);
     const apiKey = asString(body?.["apiKey"]);
     const planTier = VALID_PLAN_TIERS.has(asString(body?.["planTier"])) ? asString(body?.["planTier"]) : "payg";
     const maxOutputTokens = Math.max(256, Math.min(32_768, Number(body?.["maxOutputTokens"] ?? 4096) || 4096));

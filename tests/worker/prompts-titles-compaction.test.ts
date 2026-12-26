@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { renderPromptTemplate } from "../../src/worker/prompts.js";
+import { fetchActivePrompts, renderPromptTemplate } from "../../src/worker/prompts.js";
 import {
   DEFAULT_TITLE_PROMPT_MD,
   buildFallbackTitle,
@@ -11,6 +11,7 @@ import {
   buildThreadScopedFtsQuery,
   computeCompactionThreshold,
   estimateTokens,
+  runCompactionIfNeeded,
   sanitizeFtsQuery,
   searchTranscriptFts,
   shouldCompactOnPromptSend,
@@ -123,6 +124,212 @@ describe("compaction helpers", () => {
       '"cloudflare" "worker" "AND" "1102" "OR" "cpu"',
     );
     expect(sanitizeFtsQuery("!!!")).toBe("");
+  });
+
+  it("gates runCompactionIfNeeded with one aggregate query and skips content_text below threshold", async () => {
+    const queries: Array<{ sql: string; params: readonly unknown[] }> = [];
+    const batchCalls: D1PreparedStatement[][] = [];
+
+    const mockDb = {
+      prepare(sql: string) {
+        let bound: readonly unknown[] = [];
+        const stmt = {
+          bind(...args: unknown[]) {
+            bound = args;
+            return stmt;
+          },
+          async first<T>() {
+            queries.push({ sql, params: bound });
+            return { cnt: 12, total_tokens: 40_000 } as T;
+          },
+          async all<T>() {
+            queries.push({ sql, params: bound });
+            return { results: [] as T[] };
+          },
+          async run() {
+            queries.push({ sql, params: bound });
+            return { meta: { changes: 0 } };
+          },
+        };
+        return stmt;
+      },
+      async batch(stmts: D1PreparedStatement[]) {
+        batchCalls.push(stmts);
+        return [];
+      },
+    } as unknown as D1Database;
+
+    const mockFetch = vi.fn<typeof fetch>();
+    const result = await runCompactionIfNeeded(
+      mockDb,
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "test-key" },
+      "sarvam-105b",
+      128_000,
+      "thr_noop",
+      "Summarize:\n{{transcript_chunk}}",
+      1_700_000_000_000,
+      mockFetch,
+    );
+
+    expect(result).toEqual({
+      compacted: false,
+      coveredMessageCount: 0,
+      sourceTokenEstimate: 40_000,
+    });
+    expect(queries).toHaveLength(1);
+    expect(queries[0]?.sql).toContain("COUNT(*)");
+    expect(queries[0]?.sql).not.toContain("SELECT id, role");
+    expect(batchCalls).toHaveLength(0);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("bounds compacted rows to 50, respects 120K char cap, and emits 3 statements with deterministic (created_at, id) range update", async () => {
+    interface CapturedStmt {
+      readonly sql: string;
+      readonly params: readonly unknown[];
+    }
+    const selectQueries: CapturedStmt[] = [];
+    const capturedBatch: CapturedStmt[] = [];
+
+    const fetchedRows = Array.from({ length: 50 }, (_, idx) => ({
+      id: `msg_${String(idx + 1).padStart(3, "0")}`,
+      role: idx % 2 === 0 ? "user" : "assistant",
+      content_text: `Message body ${idx + 1} ${"x".repeat(4000)}`,
+      token_estimate: 1000,
+      // Shared timestamp for rows 25..35 to verify deterministic tie-breaking on id.
+      created_at: idx >= 24 && idx <= 34 ? 1_700_000_050_000 : 1_700_000_000_000 + idx * 1000,
+    }));
+
+    const mockDb = {
+      prepare(sql: string) {
+        let bound: readonly unknown[] = [];
+        const stmt = {
+          sql,
+          get params() {
+            return bound;
+          },
+          bind(...args: unknown[]) {
+            bound = args;
+            return stmt;
+          },
+          async first<T>() {
+            selectQueries.push({ sql, params: bound });
+            return { cnt: 100, total_tokens: 120_000 } as T;
+          },
+          async all<T>() {
+            selectQueries.push({ sql, params: bound });
+            return { results: fetchedRows as unknown as T[] };
+          },
+          async run() {
+            return { meta: { changes: 1 } };
+          },
+        };
+        return stmt;
+      },
+      async batch(stmts: D1PreparedStatement[]) {
+        for (const s of stmts) {
+          const captured = s as unknown as CapturedStmt;
+          capturedBatch.push({ sql: captured.sql, params: captured.params });
+        }
+        return stmts.map(() => ({ success: true, results: [], meta: {} }));
+      },
+    } as unknown as D1Database;
+
+    const mockFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          model: "sarvam-105b",
+          choices: [{ message: { content: "Compacted summary" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const result = await runCompactionIfNeeded(
+      mockDb,
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "test-key" },
+      "sarvam-105b",
+      128_000,
+      "thr_long",
+      "Summarize:\n{{transcript_chunk}}",
+      1_700_000_999_000,
+      mockFetch,
+    );
+
+    expect(result.compacted).toBe(true);
+    expect(result.summaryMarkdown).toBe("Compacted summary");
+    // 100 * 0.7 = 70, capped to MAX_COMPACTION_ROWS = 50 in SQL LIMIT.
+    expect(selectQueries).toHaveLength(2);
+    expect(selectQueries[1]?.sql).toContain("ORDER BY created_at ASC, id ASC");
+    expect(selectQueries[1]?.sql).toContain("LIMIT ?2");
+    expect(selectQueries[1]?.params).toEqual(["thr_long", 50]);
+
+    // Each formatted message is ~4024 chars, so 120_000 char cap stops at 29 messages (< 50).
+    expect(result.coveredMessageCount).toBeGreaterThan(0);
+    expect(result.coveredMessageCount).toBeLessThan(50);
+
+    // Exactly 3 statements in db.batch regardless of compacted message count.
+    expect(capturedBatch).toHaveLength(3);
+    expect(capturedBatch[0]?.sql).toContain("INSERT INTO compactions");
+    expect(capturedBatch[1]?.sql).toContain("UPDATE threads SET active_compaction_id");
+    expect(capturedBatch[2]?.sql).toContain("UPDATE messages");
+    expect(capturedBatch[2]?.sql).toContain("created_at < ?3 OR (created_at = ?3 AND id <= ?4)");
+
+    const lastCompacted = fetchedRows[result.coveredMessageCount - 1];
+    expect(capturedBatch[2]?.params[2]).toBe(lastCompacted?.created_at);
+    expect(capturedBatch[2]?.params[3]).toBe(lastCompacted?.id);
+  });
+
+  it("loads multiple active prompts in a single parameterized IN query via fetchActivePrompts", async () => {
+    const executed: Array<{ sql: string; params: readonly unknown[] }> = [];
+    const mockDb = {
+      prepare(sql: string) {
+        let bound: readonly unknown[] = [];
+        const stmt = {
+          bind(...args: unknown[]) {
+            bound = args;
+            return stmt;
+          },
+          async all<T>() {
+            executed.push({ sql, params: bound });
+            return {
+              results: [
+                {
+                  slug: "mode.guided_chat",
+                  allowed_vars_json: '["active_node_context","compaction_summary"]',
+                  version_id: "pv_1",
+                  content_md: "Guided mode prompt",
+                },
+                {
+                  slug: "title.generate",
+                  allowed_vars_json: '["first_message"]',
+                  version_id: "pv_2",
+                  content_md: "Title prompt",
+                },
+              ] as unknown as T[],
+            };
+          },
+        };
+        return stmt;
+      },
+    } as unknown as D1Database;
+
+    const empty = await fetchActivePrompts(mockDb, []);
+    expect(empty.size).toBe(0);
+    expect(executed).toHaveLength(0);
+
+    const prompts = await fetchActivePrompts(mockDb, [
+      "mode.guided_chat",
+      "title.generate",
+      "mode.guided_chat",
+    ]);
+    expect(executed).toHaveLength(1);
+    expect(executed[0]?.sql).toContain("WHERE p.slug IN (?1, ?2)");
+    expect(executed[0]?.sql).toContain("LIMIT ?3");
+    expect(executed[0]?.params).toEqual(["mode.guided_chat", "title.generate", 2]);
+    expect(prompts.get("mode.guided_chat")?.contentMd).toBe("Guided mode prompt");
+    expect(prompts.get("title.generate")?.contentMd).toBe("Title prompt");
   });
 
   it("builds thread-scoped FTS5 MATCH queries and strips quotes from threadId", () => {

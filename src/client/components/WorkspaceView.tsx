@@ -2,10 +2,12 @@ import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
   type FormEvent,
+  type KeyboardEvent,
   type PointerEvent,
   type ReactElement,
 } from "react";
@@ -23,6 +25,7 @@ import {
   type WorkspaceMessage,
   type WorkspaceModelItem,
 } from "../workspace-state.js";
+import { FormField } from "./FormField.js";
 import { SafeMarkdown } from "./SafeMarkdown.js";
 
 export interface ThreadSummary {
@@ -49,6 +52,7 @@ type Orientation = "LR" | "TD";
 
 const LAST_MODEL_STORAGE_KEY = "prismoar.lastModel";
 const SHOW_PROVISIONED_STORAGE_KEY = "prismoar.showProvisionedModels";
+const PAN_STEP_PX = 48;
 
 interface CreditsSummary {
   readonly percentUsed: number;
@@ -101,13 +105,18 @@ const ChatComposer = memo(function ChatComposer({
 
   return (
     <form className="compose-row" onSubmit={(e) => void handleFormSubmit(e)}>
-      <input
-        type="text"
-        className="text-input"
-        value={input}
-        onChange={(e) => setInput(e.target.value)}
-        placeholder="Ask a question or explore a checkpoint..."
-      />
+      <FormField label="Conversation message" visuallyHidden>
+        {({ id }) => (
+          <input
+            id={id}
+            type="text"
+            className="text-input"
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            placeholder="Ask a question or explore a checkpoint..."
+          />
+        )}
+      </FormField>
       <button type="submit" className="btn btn-primary" disabled={sending}>
         {sending ? "..." : "Send"}
       </button>
@@ -181,21 +190,9 @@ const LearningMapSvgContent = memo(function LearningMapSvgContent({
   selectedNodeId,
   onSelectNode,
 }: LearningMapSvgContentProps): ReactElement {
+  const mapId = useId();
   return (
     <>
-      <defs>
-        <marker
-          id="map-arrow"
-          markerWidth="8"
-          markerHeight="8"
-          refX="7"
-          refY="4"
-          orient="auto"
-        >
-          <path d="M 0 0 L 8 4 L 0 8 z" fill="var(--text-dim)" />
-        </marker>
-      </defs>
-
       {learningMap.edges.map((edge) => {
         const from = nodeCoords.get(edge.src);
         const to = nodeCoords.get(edge.dst);
@@ -244,13 +241,17 @@ const LearningMapSvgContent = memo(function LearningMapSvgContent({
           return null;
         }
         const selected = node.id === selectedNodeId;
+        const labelId = `${mapId}-${node.id}-label`;
+        const kindId = `${mapId}-${node.id}-kind`;
+        const truncated = node.label.length > 20;
         return (
           <g
             key={node.id}
             data-map-node="true"
             role="button"
             tabIndex={0}
-            aria-label={`${node.label} (${node.kind})`}
+            aria-pressed={selected}
+            aria-labelledby={`${labelId} ${kindId}`}
             onClick={() => onSelectNode(node.id)}
             onKeyDown={(e) => {
               if (e.key === "Enter" || e.key === " ") {
@@ -260,6 +261,7 @@ const LearningMapSvgContent = memo(function LearningMapSvgContent({
             }}
             className="ws-map-node"
           >
+            {truncated && <title>{node.label}</title>}
             <rect
               x={pos.x - 68}
               y={pos.y - 24}
@@ -279,6 +281,7 @@ const LearningMapSvgContent = memo(function LearningMapSvgContent({
               strokeWidth={selected ? 2.4 : 1.5}
             />
             <text
+              id={labelId}
               x={pos.x}
               y={pos.y - 2}
               textAnchor="middle"
@@ -286,9 +289,10 @@ const LearningMapSvgContent = memo(function LearningMapSvgContent({
               fontSize="10.5"
               fontWeight="600"
             >
-              {node.label.length > 20 ? `${node.label.slice(0, 18)}...` : node.label}
+              {truncated ? `${node.label.slice(0, 18)}...` : node.label}
             </text>
             <text
+              id={kindId}
               x={pos.x}
               y={pos.y + 13}
               textAnchor="middle"
@@ -432,6 +436,38 @@ const LearningMapCanvas = memo(function LearningMapCanvas({
     }
   }
 
+  function panBy(dx: number, dy: number): void {
+    setPan((prev) => {
+      const next = { x: prev.x + dx, y: prev.y + dy };
+      panRef.current = next;
+      return next;
+    });
+  }
+
+  function handleViewportKeyDown(e: KeyboardEvent<HTMLDivElement>): void {
+    const target = e.target;
+    if (
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLSelectElement
+    ) {
+      return;
+    }
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      panBy(PAN_STEP_PX, 0);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      panBy(-PAN_STEP_PX, 0);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      panBy(0, PAN_STEP_PX);
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      panBy(0, -PAN_STEP_PX);
+    }
+  }
+
   return (
     <div className="panel ws-map-panel">
       <div className="panel-head">
@@ -439,6 +475,38 @@ const LearningMapCanvas = memo(function LearningMapCanvas({
           LEARNING MAP ({orientation}) · {activeTopicTitle}
         </strong>
         <div className="ws-toolbar-right">
+          <button
+            type="button"
+            className="btn btn-sm"
+            aria-label="Pan left"
+            onClick={() => panBy(PAN_STEP_PX, 0)}
+          >
+            Left
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            aria-label="Pan up"
+            onClick={() => panBy(0, PAN_STEP_PX)}
+          >
+            Up
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            aria-label="Pan down"
+            onClick={() => panBy(0, -PAN_STEP_PX)}
+          >
+            Down
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            aria-label="Pan right"
+            onClick={() => panBy(-PAN_STEP_PX, 0)}
+          >
+            Right
+          </button>
           <button
             type="button"
             className="btn btn-sm"
@@ -465,6 +533,10 @@ const LearningMapCanvas = memo(function LearningMapCanvas({
       <div
         ref={panViewportRef}
         className="ws-pan-viewport"
+        tabIndex={0}
+        role="region"
+        aria-label="Learning map viewport"
+        onKeyDown={handleViewportKeyDown}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerEnd}
@@ -473,9 +545,21 @@ const LearningMapCanvas = memo(function LearningMapCanvas({
         <svg
           className="ws-pan-svg"
           viewBox={`0 0 ${canvasW} ${canvasH}`}
-          role="img"
+          role="group"
           aria-label="Interactive state-machine learning map"
         >
+          <defs>
+            <marker
+              id="map-arrow"
+              markerWidth="8"
+              markerHeight="8"
+              refX="7"
+              refY="4"
+              orient="auto"
+            >
+              <path d="M 0 0 L 8 4 L 0 8 z" fill="var(--text-dim)" />
+            </marker>
+          </defs>
           <g
             ref={transformGroupRef}
             transform={formatMapTransform(pan.x, pan.y, zoom, canvasW, canvasH)}
@@ -491,7 +575,10 @@ const LearningMapCanvas = memo(function LearningMapCanvas({
         </svg>
       </div>
       <div className="ws-map-footer">
-        <span>Scroll to zoom · Click &amp; drag to pan · Solid = main path · Dotted = detour / next</span>
+        <span>
+          Scroll to zoom · Drag, arrow keys, or buttons to pan · Solid = main path · Dotted = detour
+          / next
+        </span>
       </div>
     </div>
   );
@@ -915,11 +1002,13 @@ export function WorkspaceView({
 
   return (
     <section className="ws-shell">
+      <h1 className="sr-only">Workspace: {activeTopicTitle}</h1>
       <div className="ws-toolbar">
         <div className="ws-toolbar-right">
           <button
             type="button"
             className="btn btn-sm"
+            aria-expanded={!leftCollapsed}
             onClick={() => setLeftCollapsed((prev) => !prev)}
           >
             {leftCollapsed ? "Show Threads" : "Hide Threads"}
@@ -928,6 +1017,7 @@ export function WorkspaceView({
             <button
               type="button"
               className={`ws-seg-btn${orientation === "LR" ? " active" : ""}`}
+              aria-pressed={orientation === "LR"}
               onClick={() => {
                 setOrientation("LR");
                 requestViewReset();
@@ -938,6 +1028,7 @@ export function WorkspaceView({
             <button
               type="button"
               className={`ws-seg-btn${orientation === "TD" ? " active" : ""}`}
+              aria-pressed={orientation === "TD"}
               onClick={() => {
                 setOrientation("TD");
                 requestViewReset();
@@ -949,6 +1040,7 @@ export function WorkspaceView({
           <button
             type="button"
             className="btn btn-sm"
+            aria-expanded={!chatCollapsed}
             onClick={() => setChatCollapsed((prev) => !prev)}
           >
             {chatCollapsed ? "Show Chat" : "Hide Chat"}
@@ -1025,6 +1117,7 @@ export function WorkspaceView({
                           key={t.id}
                           type="button"
                           className={`ws-thread-item${activeThreadId === t.id ? " active" : ""}`}
+                          aria-current={activeThreadId === t.id ? "true" : undefined}
                           onClick={() => void handleOpenThread(t.id)}
                         >
                           <strong>{t.title}</strong>
@@ -1038,6 +1131,7 @@ export function WorkspaceView({
                           key={s.id}
                           type="button"
                           className={`ws-thread-item${activeTopicTitle === s.title ? " active" : ""}`}
+                          aria-current={activeTopicTitle === s.title ? "true" : undefined}
                           onClick={() => handleSwitchStarter(s)}
                         >
                           <strong>{s.title}</strong>
@@ -1052,8 +1146,16 @@ export function WorkspaceView({
               <div className="panel-body">
                 <div className="starter-meta">SEARCH (FTS5)</div>
                 <TranscriptSearchForm onSearch={handleSearchTranscript} />
-                {searchNote !== null && <span className="starter-meta">{searchNote}</span>}
-                {exportStatus !== null && <span className="tile-tag">{exportStatus}</span>}
+                <span className="starter-meta" role="status" aria-live="polite">
+                  {searchNote ?? ""}
+                </span>
+                <span
+                  className={exportStatus !== null ? "tile-tag" : "sr-only"}
+                  role="status"
+                  aria-live="polite"
+                >
+                  {exportStatus ?? ""}
+                </span>
               </div>
             </div>
           </aside>
