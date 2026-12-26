@@ -1,4 +1,5 @@
 import { memo, type ReactElement, type ReactNode } from "react";
+import { SafeMath } from "./SafeMath.js";
 
 interface SafeMarkdownProps {
   readonly text: string;
@@ -31,6 +32,52 @@ function renderInline(line: string, keyPrefix: string): ReactNode[] {
         pos = close + 1;
         textStart = pos;
         continue;
+      }
+      pos += 1;
+      continue;
+    }
+
+    if (ch === "\\" && line[pos + 1] === "(") {
+      const close = line.indexOf("\\)", pos + 2);
+      if (close > pos + 2) {
+        flushText(pos);
+        parts.push(
+          <SafeMath key={`${keyPrefix}-m-${idx}`} tex={line.slice(pos + 2, close)} display={false} />,
+        );
+        idx += 1;
+        pos = close + 2;
+        textStart = pos;
+        continue;
+      }
+      pos += 2;
+      continue;
+    }
+
+    if (ch === "$" && line[pos - 1] !== "\\" && line[pos + 1] !== "$") {
+      const afterOpen = line[pos + 1];
+      if (afterOpen !== undefined && !/\s/.test(afterOpen)) {
+        let close = line.indexOf("$", pos + 1);
+        while (close !== -1 && line[close - 1] === "\\") {
+          close = line.indexOf("$", close + 1);
+        }
+        const beforeClose = close > pos + 1 ? line[close - 1] : undefined;
+        const afterClose = close > pos + 1 ? line[close + 1] : undefined;
+        if (
+          close > pos + 1 &&
+          beforeClose !== undefined &&
+          !/\s/.test(beforeClose) &&
+          !line.slice(pos + 1, close).includes("`") &&
+          (afterClose === undefined || !/[0-9]/.test(afterClose))
+        ) {
+          flushText(pos);
+          parts.push(
+            <SafeMath key={`${keyPrefix}-mi-${idx}`} tex={line.slice(pos + 1, close)} display={false} />,
+          );
+          idx += 1;
+          pos = close + 1;
+          textStart = pos;
+          continue;
+        }
       }
       pos += 1;
       continue;
@@ -207,6 +254,77 @@ export const SafeMarkdown = memo(function SafeMarkdown({ text }: SafeMarkdownPro
         </pre>,
       );
       i = c;
+      continue;
+    }
+
+    // Display math blocks: $$...$$ or \[...\] (single-line or multi-line).
+    if (line.startsWith("$$")) {
+      flushLists(`math-${i}`);
+      if (line.length > 4 && line.endsWith("$$")) {
+        blocks.push(
+          <SafeMath key={`math-${i}`} tex={line.slice(2, -2)} display={true} />,
+        );
+        i += 1;
+        continue;
+      }
+      const mathLines: string[] = [];
+      const firstBody = line.slice(2).trim();
+      if (firstBody.length > 0) {
+        mathLines.push(firstBody);
+      }
+      let m = i + 1;
+      while (m < lines.length) {
+        const mathLine = (lines[m] ?? "").trim();
+        if (mathLine.endsWith("$$")) {
+          const beforeEnd = mathLine.slice(0, -2).trim();
+          if (beforeEnd.length > 0) {
+            mathLines.push(beforeEnd);
+          }
+          m += 1;
+          break;
+        }
+        mathLines.push(lines[m] ?? "");
+        m += 1;
+      }
+      blocks.push(
+        <SafeMath key={`math-${i}`} tex={mathLines.join("\n")} display={true} />,
+      );
+      i = m;
+      continue;
+    }
+
+    if (line.startsWith("\\[")) {
+      flushLists(`mathb-${i}`);
+      if (line.length > 4 && line.endsWith("\\]")) {
+        blocks.push(
+          <SafeMath key={`mathb-${i}`} tex={line.slice(2, -2)} display={true} />,
+        );
+        i += 1;
+        continue;
+      }
+      const mathLines: string[] = [];
+      const firstBody = line.slice(2).trim();
+      if (firstBody.length > 0) {
+        mathLines.push(firstBody);
+      }
+      let m = i + 1;
+      while (m < lines.length) {
+        const mathLine = (lines[m] ?? "").trim();
+        if (mathLine.endsWith("\\]")) {
+          const beforeEnd = mathLine.slice(0, -2).trim();
+          if (beforeEnd.length > 0) {
+            mathLines.push(beforeEnd);
+          }
+          m += 1;
+          break;
+        }
+        mathLines.push(lines[m] ?? "");
+        m += 1;
+      }
+      blocks.push(
+        <SafeMath key={`mathb-${i}`} tex={mathLines.join("\n")} display={true} />,
+      );
+      i = m;
       continue;
     }
 

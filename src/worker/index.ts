@@ -15,6 +15,7 @@ import {
   type AppContext,
   type AppVariables,
 } from "./http-utils.js";
+import { redactObject } from "./security.js";
 import {
   expireExportedRepos,
   expireTransientRecords,
@@ -32,10 +33,75 @@ interface HealthPayload {
   readonly status: "ok";
 }
 
+function extractResponseCode(response: Response): Promise<string> {
+  const contentType = response.headers.get("Content-Type") ?? "";
+  if (!contentType.includes("application/json")) {
+    return Promise.resolve(response.ok ? "OK" : `HTTP_${response.status}`);
+  }
+  return response
+    .clone()
+    .json()
+    .then((raw: unknown) => {
+      if (typeof raw === "object" && raw !== null && "responseCode" in raw) {
+        const code = (raw as { responseCode?: unknown }).responseCode;
+        if (typeof code === "string" && code.length > 0) {
+          return code;
+        }
+      }
+      return response.ok ? "OK" : `HTTP_${response.status}`;
+    })
+    .catch(() => (response.ok ? "OK" : `HTTP_${response.status}`));
+}
+
+/**
+ * Persists a redacted request diagnostic record into D1 request_logs.
+ */
+export async function writeRequestLog(
+  db: D1Database,
+  entry: {
+    readonly requestId: string;
+    readonly route: string;
+    readonly method: string;
+    readonly userId: string | null;
+    readonly actualRole: string | null;
+    readonly effectiveRole: string | null;
+    readonly statusCode: number;
+    readonly responseCode: string;
+    readonly latencyMs: number;
+    readonly debugInfo: Record<string, unknown> | undefined;
+    readonly createdAt: number;
+  },
+): Promise<void> {
+  const safeDebugJson =
+    entry.debugInfo !== undefined ? JSON.stringify(redactObject(entry.debugInfo)).slice(0, 4096) : null;
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO request_logs
+       (request_id, trace_id, route, method, user_id, actual_role, effective_role,
+        status_code, response_code, latency_ms, debug_json, created_at)
+       VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
+    )
+    .bind(
+      entry.requestId,
+      entry.route.slice(0, 200),
+      entry.method.slice(0, 16),
+      entry.userId,
+      entry.actualRole,
+      entry.effectiveRole,
+      entry.statusCode,
+      entry.responseCode.slice(0, 64),
+      Math.max(0, Math.round(entry.latencyMs)),
+      safeDebugJson,
+      entry.createdAt,
+    )
+    .run();
+}
+
 function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
   const app = new Hono<{ Bindings: AppEnv; Variables: AppVariables }>();
 
   app.use("*", async (c: AppContext, next: () => Promise<void>) => {
+    const startedAt = Date.now();
     const requestId = resolveRequestId(c.req.header("X-Request-Id") ?? null);
     c.set("requestId", requestId);
     const origin = c.req.header("Origin") ?? null;
@@ -47,6 +113,60 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
     await next();
     applySecurityHeaders(c.res.headers, requestId);
     applyCorsHeaders(c.res.headers, origin, c.env);
+
+    const path = c.req.path;
+    const shouldLog =
+      c.env.DB !== undefined &&
+      path !== "/api/health" &&
+      (path.startsWith("/api/") || path.startsWith("/auth/")) &&
+      (c.req.method.toUpperCase() !== "GET" || c.res.status >= 400 || c.get("debugInfo") !== undefined);
+
+    if (shouldLog && c.env.DB !== undefined) {
+      let executionCtx: { waitUntil(promise: Promise<unknown>): void } | undefined;
+      try {
+        executionCtx = c.executionCtx;
+      } catch {
+        executionCtx = undefined;
+      }
+      if (executionCtx !== undefined) {
+        const db = c.env.DB;
+        const statusCode = c.res.status;
+        const route = path;
+        const method = c.req.method.toUpperCase();
+        const userId = c.get("userId") ?? null;
+        const actualRole = c.get("actualRole") ?? null;
+        const effectiveRole = c.get("effectiveRole") ?? null;
+        const debugInfo = c.get("debugInfo");
+        const explicitCode = c.get("responseCode");
+        const resClone = explicitCode !== undefined ? null : c.res;
+        const latencyMs = Date.now() - startedAt;
+        const createdAt = startedAt;
+        executionCtx.waitUntil(
+          (async (): Promise<void> => {
+            try {
+              const responseCode =
+                explicitCode ??
+                (resClone !== null ? await extractResponseCode(resClone) : statusCode < 400 ? "OK" : `HTTP_${statusCode}`);
+              await writeRequestLog(db, {
+                requestId,
+                route,
+                method,
+                userId,
+                actualRole,
+                effectiveRole,
+                statusCode,
+                responseCode,
+                latencyMs,
+                debugInfo,
+                createdAt,
+              });
+            } catch {
+              // Never fail a user response due to diagnostic logging.
+            }
+          })(),
+        );
+      }
+    }
   });
 
   app.all("/api/health", (c: AppContext) => {
@@ -159,7 +279,7 @@ async function resolvePostgresSyncAuthToken(
  * ```
  */
 const worker = {
-  async fetch(request: Request, env?: AppEnv): Promise<Response> {
+  async fetch(request: Request, env?: AppEnv, ctx?: ExecutionContext): Promise<Response> {
     const method = request.method.toUpperCase();
     if (method === "TRACE" || method === "TRACK" || method === "CONNECT") {
       const requestId = resolveRequestId(request.headers.get("X-Request-Id"));
@@ -178,7 +298,7 @@ const worker = {
       applySecurityHeaders(res.headers, requestId);
       return res;
     }
-    return app.fetch(request, env ?? {});
+    return app.fetch(request, env ?? {}, ctx);
   },
 
   async scheduled(

@@ -12,6 +12,7 @@ import {
   readBoundedText,
   requireCsrf,
   requireSession,
+  setDebugInfo,
   type AppContext,
   type AppVariables,
 } from "../../http-utils.js";
@@ -160,7 +161,17 @@ export function registerWorkspaceTurnRoutes(
         let wave2Results: D1Result<unknown>[];
         try {
           wave2Results = await auth.db.batch(wave2Stmts);
-        } catch {
+        } catch (err: unknown) {
+          const errName = err instanceof Error ? err.name : "UnknownError";
+          const statusMatch =
+            err instanceof Error ? /\bstatus\s+(\d{3})\b/i.exec(err.message) : null;
+          setDebugInfo(c, {
+            stage: "turn_upstream",
+            model: selectedModel,
+            credentialSource: creds.source,
+            errorName: errName,
+            ...(statusMatch?.[1] !== undefined ? { upstreamStatus: Number(statusMatch[1]) } : {}),
+          });
           if (reservationId !== null) {
             await auth.db
               .prepare(
@@ -292,6 +303,9 @@ export function registerWorkspaceTurnRoutes(
             updatedTitle = titleSettled.value.title;
             updatedTitleSource = titleSettled.value.source;
             attemptedAutoTitle = true;
+            if (updatedTitleSource === "fallback") {
+              setDebugInfo(c, { titleFallback: true, model: selectedModel });
+            }
             if (
               titleSettled.value.usage !== undefined &&
               Number.isFinite(titleSettled.value.usage.totalTokens)
@@ -385,7 +399,17 @@ export function registerWorkspaceTurnRoutes(
             },
             message: "Turn completed.",
           });
-        } catch {
+        } catch (err: unknown) {
+          const errName = err instanceof Error ? err.name : "UnknownError";
+          const statusMatch =
+            err instanceof Error ? /\bstatus\s+(\d{3})\b/i.exec(err.message) : null;
+          setDebugInfo(c, {
+            stage: "turn_upstream",
+            model: selectedModel,
+            credentialSource: creds.source,
+            errorName: errName,
+            ...(statusMatch?.[1] !== undefined ? { upstreamStatus: Number(statusMatch[1]) } : {}),
+          });
           if (reservationId !== null) {
             await settleOrReleaseOnTurnFailure(auth.db, {
               userId: auth.session.userId,

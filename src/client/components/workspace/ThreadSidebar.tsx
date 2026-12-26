@@ -45,9 +45,12 @@ export interface ThreadSidebarProps {
   readonly exportStatus: string | null;
   readonly renaming: boolean;
   readonly renameError: string | null;
+  readonly deleting?: boolean;
+  readonly deleteError?: string | null;
   readonly onNewThread: () => Promise<void>;
   readonly onOpenThread: (threadId: string) => Promise<void>;
   readonly onRenameThread: (newTitle: string) => Promise<boolean>;
+  readonly onDeleteThread?: () => Promise<boolean>;
   readonly onSwitchStarter: (bundle: CartridgeBundle) => void;
   readonly onSearchTranscript: (query: string) => Promise<void>;
 }
@@ -62,23 +65,39 @@ export function ThreadSidebar({
   exportStatus,
   renaming,
   renameError,
+  deleting = false,
+  deleteError = null,
   onNewThread,
   onOpenThread,
   onRenameThread,
+  onDeleteThread,
   onSwitchStarter,
   onSearchTranscript,
 }: ThreadSidebarProps): ReactElement {
   const [renameOpen, setRenameOpen] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [draftTitle, setDraftTitle] = useState(activeTopicTitle);
 
   useEffect(() => {
     setRenameOpen(false);
+    setConfirmDeleteOpen(false);
     setDraftTitle(activeTopicTitle);
   }, [activeThreadId]);
 
   function handleOpenRename(): void {
+    setConfirmDeleteOpen(false);
     setDraftTitle(activeTopicTitle);
     setRenameOpen(true);
+  }
+
+  async function handleConfirmDelete(): Promise<void> {
+    if (deleting || onDeleteThread === undefined) {
+      return;
+    }
+    const ok = await onDeleteThread();
+    if (ok) {
+      setConfirmDeleteOpen(false);
+    }
   }
 
   async function handleRenameSubmit(e: FormEvent): Promise<void> {
@@ -107,16 +126,65 @@ export function ThreadSidebar({
               + New Path
             </button>
             {signedIn && activeThreadId !== null && (
-              <button
-                type="button"
-                className="btn btn-sm"
-                aria-expanded={renameOpen}
-                onClick={handleOpenRename}
-              >
-                Rename
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-expanded={renameOpen}
+                  onClick={handleOpenRename}
+                >
+                  Rename
+                </button>
+                {onDeleteThread !== undefined && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-danger"
+                    aria-expanded={confirmDeleteOpen}
+                    disabled={deleting}
+                    onClick={() => {
+                      setRenameOpen(false);
+                      setConfirmDeleteOpen((prev) => !prev);
+                    }}
+                  >
+                    Delete
+                  </button>
+                )}
+              </>
             )}
           </div>
+          {signedIn && activeThreadId !== null && confirmDeleteOpen && (
+            <div className="ws-rename-form" role="alertdialog" aria-label="Confirm thread deletion">
+              <span className="starter-meta">Delete this thread permanently?</span>
+              <div className="ws-rename-actions">
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger"
+                  disabled={deleting}
+                  onClick={() => void handleConfirmDelete()}
+                >
+                  {deleting ? "Deleting..." : "Confirm Delete"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={deleting}
+                  onClick={() => setConfirmDeleteOpen(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+              {deleteError !== null && (
+                <span className="ws-inline-error" role="alert">
+                  {deleteError}
+                </span>
+              )}
+            </div>
+          )}
+          {!confirmDeleteOpen && deleteError !== null && (
+            <span className="ws-inline-error" role="alert">
+              {deleteError}
+            </span>
+          )}
           {signedIn && activeThreadId !== null && renameOpen && (
             <form className="ws-rename-form" onSubmit={(e) => void handleRenameSubmit(e)}>
               <FormField label="Rename active thread" visuallyHidden>

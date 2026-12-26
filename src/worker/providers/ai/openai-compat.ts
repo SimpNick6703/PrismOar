@@ -2,7 +2,7 @@ import { asNonEmptyString, parseRecord } from "../../../shared/runtime-guards.js
 import { safeFetch } from "../../outbound-fetch.js";
 import { assertSafeHttpsUrl } from "../../security.js";
 
-const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_TIMEOUT_MS = 30_000;
 
 export interface OpenAiCompatConfig {
   readonly baseUrl: string;

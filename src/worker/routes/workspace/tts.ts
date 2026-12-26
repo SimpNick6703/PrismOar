@@ -7,10 +7,11 @@ import {
   readBoundedJson,
   requireCsrf,
   requireSession,
+  setDebugInfo,
   type AppContext,
   type AppVariables,
 } from "../../http-utils.js";
-import { synthesizeSpeech } from "../../providers/ai/bulbul.js";
+import { DEFAULT_TTS_BASE_URL, synthesizeSpeech } from "../../providers/ai/bulbul.js";
 import { resolveAiCredentials } from "./ai-credentials.js";
 
 const MAX_TTS_BODY_BYTES = 16 * 1024;
@@ -83,8 +84,9 @@ export function registerWorkspaceTtsRoute(
     }
 
     try {
+      const ttsBaseUrl = (c.env.TTS_BASE_URL ?? DEFAULT_TTS_BASE_URL).trim() || DEFAULT_TTS_BASE_URL;
       const speech = await synthesizeSpeech(
-        { baseUrl: creds.baseUrl, apiKey: creds.apiKey },
+        { baseUrl: ttsBaseUrl, apiKey: creds.apiKey },
         { text, voice, language, model },
       );
       return new Response(speech.bytes, {
@@ -95,7 +97,15 @@ export function registerWorkspaceTtsRoute(
           "Cache-Control": "no-store",
         },
       });
-    } catch {
+    } catch (err: unknown) {
+      const errName = err instanceof Error ? err.name : "UnknownError";
+      const statusMatch =
+        err instanceof Error ? /\bstatus\s+(\d{3})\b/i.exec(err.message) : null;
+      setDebugInfo(c, {
+        stage: "tts_upstream",
+        errorName: errName,
+        ...(statusMatch?.[1] !== undefined ? { upstreamStatus: Number(statusMatch[1]) } : {}),
+      });
       return jsonResponse<null>(
         requestId,
         errorEnvelope({

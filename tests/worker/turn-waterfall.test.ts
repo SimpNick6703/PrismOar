@@ -213,7 +213,7 @@ describe("getCreditPolicy and POST /api/threads/:id/turn D1 waterfall", () => {
       const reqBody = JSON.parse(String(init?.body ?? "{}")) as { max_tokens?: number };
       activeFetches -= 1;
 
-      const content = reqBody.max_tokens === 32 ? "D1 Batching Basics" : "Batching reduces round-trips.";
+      const content = reqBody.max_tokens === 256 ? "D1 Batching Basics" : "Batching reduces round-trips.";
       return new Response(
         JSON.stringify({
           model: "sarvam-105b",

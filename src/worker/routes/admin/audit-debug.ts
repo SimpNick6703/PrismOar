@@ -39,15 +39,28 @@ export function registerAdminAuditDebugRoutes(
     if (!auth.ok) {
       return auth.response;
     }
-    const lookupId = c.req.param("requestId") ?? "";
-    const row = await auth.db
-      .prepare(
-        `SELECT request_id, trace_id, route, method, user_id, actual_role, effective_role,
-                status_code, response_code, latency_ms, debug_json, created_at
-         FROM request_logs WHERE request_id = ?1`,
-      )
-      .bind(lookupId)
-      .first<Record<string, unknown>>();
+    const lookupId = (c.req.param("requestId") ?? "").trim();
+    const isPrefixLookup = /^[a-f0-9-]{8,35}$/i.test(lookupId);
+    const row = isPrefixLookup
+      ? await auth.db
+          .prepare(
+            `SELECT request_id, trace_id, route, method, user_id, actual_role, effective_role,
+                    status_code, response_code, latency_ms, debug_json, created_at
+             FROM request_logs
+             WHERE request_id = ?1 OR request_id LIKE ?2
+             ORDER BY created_at DESC
+             LIMIT 1`,
+          )
+          .bind(lookupId, `${lookupId}%`)
+          .first<Record<string, unknown>>()
+      : await auth.db
+          .prepare(
+            `SELECT request_id, trace_id, route, method, user_id, actual_role, effective_role,
+                    status_code, response_code, latency_ms, debug_json, created_at
+             FROM request_logs WHERE request_id = ?1`,
+          )
+          .bind(lookupId)
+          .first<Record<string, unknown>>();
     if (row === null) {
       return jsonResponse<null>(
         requestId,
