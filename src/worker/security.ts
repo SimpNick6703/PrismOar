@@ -10,11 +10,54 @@ const LOCAL_NETWORK_ORIGIN_RE = new RegExp(
 );
 
 const IPV4_LITERAL_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+const NUMERIC_HOST_RE = /^(?:\d+|0x[0-9a-f]+)(?:\.(?:\d+|0x[0-9a-f]+))*$/i;
 const PRIVATE_HOST_RE =
-  /^(?:localhost|.*\.local|.*\.localhost|127\..*|10\..*|192\.168\..*|169\.254\..*|172\.(?:1[6-9]|2\d|3[01])\..*)$/i;
+  /^(?:localhost|.*\.(?:localhost|local|internal|localdomain|home\.arpa|arpa|lan|home|corp|intranet|private)|0\..*|127\..*|10\..*|192\.168\..*|169\.254\..*|172\.(?:1[6-9]|2\d|3[01])\..*|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\..*)$/i;
 
-const SENSITIVE_KEY_RE =
-  /^(?:authorization|proxy-authorization|cookie|set-cookie|csrf|x-csrf-token|x-sarvam-key|api[-_]?key|secret|token|password|client[-_]?secret|ciphertext)$/i;
+const MAX_REDACT_DEPTH = 6;
+
+const BENIGN_KEY_NAMES = new Set<string>([
+  "input_tokens",
+  "output_tokens",
+  "total_tokens",
+  "max_tokens",
+  "token_estimate",
+  "token_count",
+  "tokens_used",
+  "token_limit",
+  "tokenizer",
+  "tokenizer_version",
+]);
+
+const SENSITIVE_KEY_TOKENS = new Set<string>([
+  "authorization",
+  "cookie",
+  "cookies",
+  "csrf",
+  "sarvam",
+  "apikey",
+  "secret",
+  "secrets",
+  "token",
+  "password",
+  "passwd",
+  "pwd",
+  "credential",
+  "credentials",
+  "ciphertext",
+  "stack",
+  "stacktrace",
+  "bearer",
+  "jwt",
+  "passphrase",
+  "sessionid",
+]);
+
+const STACK_TRACE_RE = /\r?\n[ \t]*at[ \t]+\S+/;
+const AUTH_SCHEME_VALUE_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}/gi;
+const JWT_VALUE_RE = /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/g;
+const API_KEY_VALUE_RE =
+  /\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16})\b/g;
 
 /**
  * Returns true when an Origin header matches localhost, loopback, or an RFC1918 LAN IP.
@@ -103,11 +146,18 @@ export function assertSafeHttpsUrl(rawUrl: string): URL {
   if (parsed.port.length > 0 && parsed.port !== "443") {
     throw new Error("Only standard HTTPS port 443 is permitted.");
   }
-  const hostname = parsed.hostname.toLowerCase();
+  const rawHostname = parsed.hostname.toLowerCase();
+  if (rawHostname.startsWith("[") || rawHostname.includes(":")) {
+    throw new Error("Target host is not permitted.");
+  }
+  const hostname = rawHostname.replace(/\.+$/, "");
   if (
     hostname.length === 0 ||
-    hostname.startsWith("[") ||
+    hostname.startsWith(".") ||
+    hostname.includes("..") ||
+    !hostname.includes(".") ||
     IPV4_LITERAL_RE.test(hostname) ||
+    NUMERIC_HOST_RE.test(hostname) ||
     PRIVATE_HOST_RE.test(hostname)
   ) {
     throw new Error("Target host is not permitted.");
@@ -168,25 +218,100 @@ export function escapeXmlText(value: string): string {
     .replace(/'/g, "&apos;");
 }
 
-function redactValue(value: unknown, depth: number): unknown {
-  if (depth > 6 || value === null || value === undefined) {
+/**
+ * Returns true when a key name represents a credential, secret, auth header, or stack trace.
+ * Matches compound, snake_case, kebab-case, camelCase, and dot-namespaced keys while
+ * preserving benign telemetry counters such as input_tokens and token_estimate.
+ */
+export function isSensitiveKey(key: string): boolean {
+  const normalized = key.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+  const tokens = normalized.split(/[^a-z0-9]+/).filter((t) => t.length > 0);
+  if (tokens.length === 0) {
+    return false;
+  }
+  const canonical = tokens.join("_");
+  if (BENIGN_KEY_NAMES.has(canonical)) {
+    return false;
+  }
+  const lastSegment = tokens[tokens.length - 1];
+  if (lastSegment !== undefined && BENIGN_KEY_NAMES.has(lastSegment)) {
+    return false;
+  }
+  if (tokens.length >= 2) {
+    const tailPair = `${tokens[tokens.length - 2]}_${tokens[tokens.length - 1]}`;
+    if (BENIGN_KEY_NAMES.has(tailPair)) {
+      return false;
+    }
+  }
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token === undefined) {
+      continue;
+    }
+    if (SENSITIVE_KEY_TOKENS.has(token)) {
+      return true;
+    }
+    const next = tokens[i + 1];
+    if (next !== undefined) {
+      if (
+        (token === "api" && next === "key") ||
+        (token === "private" && next === "key") ||
+        (token === "auth" && (next === "header" || next === "value" || next === "key"))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Scrubs embedded credentials (Bearer/Basic tokens, JWTs, API key prefixes) and
+ * multi-line stack traces from arbitrary string values.
+ */
+export function redactString(value: string): string {
+  if (STACK_TRACE_RE.test(value)) {
+    return "[REDACTED]";
+  }
+  return value
+    .replace(AUTH_SCHEME_VALUE_RE, "$1 [REDACTED]")
+    .replace(JWT_VALUE_RE, "[REDACTED]")
+    .replace(API_KEY_VALUE_RE, "[REDACTED]");
+}
+
+function redactValue(value: unknown, depth: number, ancestors: Set<object>): unknown {
+  if (value === null || value === undefined) {
     return value;
   }
-  if (Array.isArray(value)) {
-    return value.map((item) => redactValue(item, depth + 1));
+  if (typeof value === "string") {
+    return redactString(value);
   }
-  if (typeof value === "object") {
+  if (typeof value !== "object") {
+    return value;
+  }
+  if (depth > MAX_REDACT_DEPTH) {
+    return "[TRUNCATED]";
+  }
+  if (ancestors.has(value)) {
+    return "[CIRCULAR]";
+  }
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => redactValue(item, depth + 1, ancestors));
+    }
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (SENSITIVE_KEY_RE.test(k)) {
+      if (isSensitiveKey(k)) {
         out[k] = "[REDACTED]";
       } else {
-        out[k] = redactValue(v, depth + 1);
+        out[k] = redactValue(v, depth + 1, ancestors);
       }
     }
     return out;
+  } finally {
+    ancestors.delete(value);
   }
-  return value;
 }
 
 /**
@@ -198,5 +323,5 @@ function redactValue(value: unknown, depth: number): unknown {
  * ```
  */
 export function redactObject(record: Readonly<Record<string, unknown>>): Record<string, unknown> {
-  return redactValue(record, 0) as Record<string, unknown>;
+  return redactValue(record, 0, new Set<object>()) as Record<string, unknown>;
 }

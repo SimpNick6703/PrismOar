@@ -22,7 +22,7 @@ import {
   verifyCsrfAndOrigin,
 } from "./auth.js";
 import { DisabledArchiveSink, PostgresHttpSink } from "./archive/archive-sink.js";
-import { generateOpaqueToken, sha256Hex } from "./crypto.js";
+import { decryptWithAad, generateOpaqueToken, sha256Hex } from "./crypto.js";
 import type { AppEnv } from "./env.js";
 import {
   applySecurityHeaders,
@@ -655,6 +655,32 @@ const app = createApp();
  * const res = await worker.fetch(new Request("https://example.com/api/health"));
  * ```
  */
+async function resolvePostgresSyncAuthToken(
+  db: D1Database,
+  env: AppEnv,
+): Promise<string | undefined> {
+  if (env.CREDENTIAL_ENCRYPTION_KEY !== undefined && env.CREDENTIAL_ENCRYPTION_KEY.length > 0) {
+    try {
+      const row = await db
+        .prepare(`SELECT ciphertext, iv FROM encrypted_secrets WHERE key = ?1`)
+        .bind("postgres_sync.auth_token")
+        .first<{ ciphertext: string; iv: string }>();
+      if (row !== null) {
+        const decrypted = (
+          await decryptWithAad(row, env.CREDENTIAL_ENCRYPTION_KEY, "postgres_sync.auth_token")
+        ).trim();
+        if (decrypted.length > 0) {
+          return decrypted;
+        }
+      }
+    } catch {
+      // Fall back cleanly to environment binding without exposing secret details.
+    }
+  }
+  const envToken = env.POSTGRES_SYNC_AUTH_TOKEN?.trim() ?? "";
+  return envToken.length > 0 ? envToken : undefined;
+}
+
 const worker = {
   async fetch(request: Request, env?: AppEnv): Promise<Response> {
     const method = request.method.toUpperCase();
@@ -689,9 +715,14 @@ const worker = {
     const runTask = async (): Promise<void> => {
       const mode = await getAppSetting(db, "postgres_sync.mode");
       const endpointRaw = await getAppSetting(db, "postgres_sync.http_endpoint");
+      const authToken =
+        mode === "http" ? await resolvePostgresSyncAuthToken(db, env) : undefined;
       const sink =
-        mode === "http" && typeof endpointRaw === "string" && endpointRaw.length > 0
-          ? new PostgresHttpSink({ endpointUrl: endpointRaw })
+        mode === "http"
+          ? new PostgresHttpSink({
+              endpointUrl: typeof endpointRaw === "string" ? endpointRaw.trim() : "",
+              authToken,
+            })
           : new DisabledArchiveSink();
 
       await expireTransientRecords(db, nowMs);
