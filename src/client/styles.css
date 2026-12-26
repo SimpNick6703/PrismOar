@@ -1415,9 +1415,44 @@ a {
     gap: 8px;
   }
 
+  .main-container {
+    padding: 14px 14px 108px;
+  }
+
+  .home-center {
+    min-height: auto;
+    justify-content: flex-start;
+    padding: 12px 4px 24px;
+  }
+
+  .home-heading {
+    margin-bottom: 6px;
+  }
+
+  .home-subtitle {
+    margin-bottom: 14px;
+    font-size: 0.9rem;
+  }
+
+  .mode-pills {
+    margin-top: 10px;
+  }
+
   .home-guest-cue {
     border-radius: 16px;
-    padding: 10px 14px;
+    padding: 8px 12px;
+    margin-top: 10px;
+    gap: 8px;
+    font-size: 0.8rem;
+  }
+
+  .suggestion-list {
+    margin-top: 12px;
+    gap: 4px;
+  }
+
+  .suggestion-row {
+    padding: 8px 10px;
   }
 
   .footer {
