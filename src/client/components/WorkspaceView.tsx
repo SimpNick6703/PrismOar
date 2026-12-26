@@ -167,6 +167,13 @@ export function WorkspaceView({
   });
 
   function handleSwitch(bundle: CartridgeBundle): void {
+    if (bundle.id === activeBundle.id) {
+      return;
+    }
+    const hasLocalNotes = !signedIn && messages.some((m) => m.role === "user");
+    if (hasLocalNotes && !window.confirm("Switch starters and clear your unsaved local notes?")) {
+      return;
+    }
     onSelectBundle(bundle);
     setSelectedNodeId(bundle.graph.nodes[0]?.id ?? "");
     setSelectedFileIdx(0);
@@ -189,13 +196,18 @@ export function WorkspaceView({
     }
     const now = Date.now();
     if (!signedIn) {
+      const topBranch = [...outbound].sort((a, b) => b.probability - a.probability)[0];
+      const guidance =
+        topBranch !== undefined
+          ? `On "${activeNode?.label ?? "this node"}" (${activeNode?.kind ?? "step"}), test the highest-weighted branch next: "${topBranch.label}" (${Math.round(topBranch.probability * 100)}%). Sign in for live AI mentor turns.`
+          : `You are at terminal node "${activeNode?.label ?? "complete"}". Export your notes as JSON or launch another starter path to keep practicing.`;
       setMessages((prev) => [
         ...prev,
         { id: `u-${now}`, role: "user", text: trimmed, createdAtMs: now },
         {
           id: `s-${now + 1}`,
           role: "system",
-          text: `Recorded note on node "${activeNode?.label ?? "unknown"}" (local preview mode — sign in for live AI turns).`,
+          text: guidance,
           createdAtMs: now + 1,
         },
       ]);
