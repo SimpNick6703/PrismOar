@@ -184,6 +184,43 @@ describe("atomic last-admin and last-identity delete guards", () => {
     }
   });
 
+  it("returns 404 ADMIN_NOT_FOUND when deleting a nonexistent admin even if only 1 admin exists", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      const creds = await seedAuthenticatedUser(
+        harness.db,
+        "usr_admin_single_missing",
+        [{ provider: "github", providerUserId: "only_admin" }],
+        [{ provider: "github", providerUserId: "only_admin" }],
+      );
+      const env = {
+        DB: harness.db,
+        APP_ORIGIN: TEST_ORIGIN,
+        ENVIRONMENT: "production",
+      };
+
+      const res = await worker.fetch(
+        buildDeleteRequest("/api/admin/admins/github/nonexistent", creds),
+        env,
+      );
+      expect(res.status).toBe(404);
+      const body = (await res.json()) as ApiEnvelope<null>;
+      expect(body.responseCode).toBe("ADMIN_NOT_FOUND");
+
+      const remaining = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM admin_allowlist")
+        .get() as { cnt: number };
+      expect(remaining.cnt).toBe(1);
+
+      const auditRows = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'admin.remove'")
+        .get() as { cnt: number };
+      expect(auditRows.cnt).toBe(0);
+    } finally {
+      harness.close();
+    }
+  });
+
   it("prevents concurrent DELETE /api/me/identities requests from unlinking the last identity", async () => {
     const harness = createSqliteD1Harness({ statementDelayMs: 15 });
     try {
@@ -243,6 +280,40 @@ describe("atomic last-admin and last-identity delete guards", () => {
       expect(res.status).toBe(404);
       const body = (await res.json()) as ApiEnvelope<null>;
       expect(body.responseCode).toBe("IDENTITY_NOT_FOUND");
+
+      const auditRows = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'identity.unlink'")
+        .get() as { cnt: number };
+      expect(auditRows.cnt).toBe(0);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("returns 404 IDENTITY_NOT_FOUND when unlinking a provider not linked even if only 1 identity exists", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      const creds = await seedAuthenticatedUser(harness.db, "usr_ident_single_missing", [
+        { provider: "github", providerUserId: "gh_only" },
+      ]);
+      const env = {
+        DB: harness.db,
+        APP_ORIGIN: TEST_ORIGIN,
+        ENVIRONMENT: "production",
+      };
+
+      const res = await worker.fetch(
+        buildDeleteRequest("/api/me/identities/google", creds),
+        env,
+      );
+      expect(res.status).toBe(404);
+      const body = (await res.json()) as ApiEnvelope<null>;
+      expect(body.responseCode).toBe("IDENTITY_NOT_FOUND");
+
+      const remaining = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM user_identities WHERE user_id = 'usr_ident_single_missing'")
+        .get() as { cnt: number };
+      expect(remaining.cnt).toBe(1);
 
       const auditRows = harness.sqlite
         .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'identity.unlink'")

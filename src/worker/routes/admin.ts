@@ -818,29 +818,14 @@ export function registerAdminRoutes(
         )
         .bind(provider, providerUserId)
         .first<{ found: number }>();
-      if (targetRow !== null) {
+      if (targetRow === null) {
         return jsonResponse<null>(
           requestId,
           errorEnvelope({
             requestId,
-            statusCode: 400,
-            responseCode: "CANNOT_REMOVE_LAST_ADMIN",
-            message: "At least one admin must remain in the allowlist.",
-            retryable: false,
-          }),
-        );
-      }
-      const countRow = await auth.db
-        .prepare(`SELECT COUNT(*) AS cnt FROM admin_allowlist`)
-        .first<{ cnt: number }>();
-      if ((countRow?.cnt ?? 0) <= 1) {
-        return jsonResponse<null>(
-          requestId,
-          errorEnvelope({
-            requestId,
-            statusCode: 400,
-            responseCode: "CANNOT_REMOVE_LAST_ADMIN",
-            message: "At least one admin must remain in the allowlist.",
+            statusCode: 404,
+            responseCode: "ADMIN_NOT_FOUND",
+            message: "Admin entry was not found in the allowlist.",
             retryable: false,
           }),
         );
@@ -849,9 +834,9 @@ export function registerAdminRoutes(
         requestId,
         errorEnvelope({
           requestId,
-          statusCode: 404,
-          responseCode: "ADMIN_NOT_FOUND",
-          message: "Admin entry was not found in the allowlist.",
+          statusCode: 400,
+          responseCode: "CANNOT_REMOVE_LAST_ADMIN",
+          message: "At least one admin must remain in the allowlist.",
           retryable: false,
         }),
       );
