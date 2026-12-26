@@ -35,12 +35,24 @@ function renderInline(line: string, keyPrefix: string): ReactNode[] {
   return parts;
 }
 
+function isTableSeparator(line: string): boolean {
+  return /^\|?[\s:-]+\|[\s|:-]+\|?$/.test(line.trim());
+}
+
+function splitTableCells(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((cell) => cell.trim());
+}
+
 /**
  * Lightweight XSS-safe Markdown renderer (zero dangerouslySetInnerHTML).
- * Formats headings, bold text, inline code, bullet lists, and paragraphs cleanly.
+ * Formats headings, bold text, inline code, tables, bullet lists, ordered lists, and paragraphs.
  */
 export function SafeMarkdown({ text }: SafeMarkdownProps): ReactElement {
-  // Handle single-line responses containing inline "## Heading" or " - item" nicely
   const normalized = text
     .replace(/\s+(#{2,3}\s+)/g, "\n$1")
     .replace(/\s+-\s+(?=\*\*|[A-Z0-9])/g, "\n- ");
@@ -48,57 +60,130 @@ export function SafeMarkdown({ text }: SafeMarkdownProps): ReactElement {
   const lines = normalized.split(/\r?\n/);
   const blocks: ReactNode[] = [];
   let listItems: string[] = [];
+  let orderedItems: string[] = [];
 
-  function flushList(key: string): void {
-    if (listItems.length === 0) {
-      return;
+  function flushLists(key: string): void {
+    if (listItems.length > 0) {
+      blocks.push(
+        <ul key={`${key}-ul`} className="md-list">
+          {listItems.map((item, i) => (
+            <li key={`${key}-li-${i}`}>{renderInline(item, `${key}-ul-${i}`)}</li>
+          ))}
+        </ul>,
+      );
+      listItems = [];
     }
-    blocks.push(
-      <ul key={key} className="md-list">
-        {listItems.map((item, i) => (
-          <li key={`${key}-li-${i}`}>{renderInline(item, `${key}-${i}`)}</li>
-        ))}
-      </ul>,
-    );
-    listItems = [];
+    if (orderedItems.length > 0) {
+      blocks.push(
+        <ol key={`${key}-ol`} className="md-list">
+          {orderedItems.map((item, i) => (
+            <li key={`${key}-oli-${i}`}>{renderInline(item, `${key}-ol-${i}`)}</li>
+          ))}
+        </ol>,
+      );
+      orderedItems = [];
+    }
   }
 
-  lines.forEach((rawLine, idx) => {
+  let i = 0;
+  while (i < lines.length) {
+    const rawLine = lines[i] ?? "";
     const line = rawLine.trim();
+
     if (line.length === 0) {
-      flushList(`ul-${idx}`);
-      return;
+      flushLists(`blk-${i}`);
+      i += 1;
+      continue;
     }
-    if (line.startsWith("### ")) {
-      flushList(`ul-${idx}`);
+
+    // Markdown pipe table detection: header line + separator line (|---|---|) + rows
+    const nextLine = (lines[i + 1] ?? "").trim();
+    if (line.includes("|") && nextLine.length > 0 && isTableSeparator(nextLine)) {
+      flushLists(`tbl-${i}`);
+      const headers = splitTableCells(line);
+      const rows: string[][] = [];
+      let r = i + 2;
+      while (r < lines.length) {
+        const rowLine = (lines[r] ?? "").trim();
+        if (rowLine.length === 0 || !rowLine.includes("|")) {
+          break;
+        }
+        rows.push(splitTableCells(rowLine));
+        r += 1;
+      }
       blocks.push(
-        <h4 key={`h4-${idx}`} className="md-heading">
-          {renderInline(line.slice(4), `h4-${idx}`)}
+        <div key={`tbl-wrap-${i}`} className="md-table-wrap">
+          <table className="md-table">
+            <thead>
+              <tr>
+                {headers.map((h, hi) => (
+                  <th key={`th-${i}-${hi}`}>{renderInline(h, `th-${i}-${hi}`)}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row, ri) => (
+                <tr key={`tr-${i}-${ri}`}>
+                  {headers.map((_, ci) => (
+                    <td key={`td-${i}-${ri}-${ci}`}>
+                      {renderInline(row[ci] ?? "", `td-${i}-${ri}-${ci}`)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
+      i = r;
+      continue;
+    }
+
+    if (line.startsWith("### ")) {
+      flushLists(`h4-${i}`);
+      blocks.push(
+        <h4 key={`h4-${i}`} className="md-heading">
+          {renderInline(line.slice(4), `h4-${i}`)}
         </h4>,
       );
-      return;
+      i += 1;
+      continue;
     }
     if (line.startsWith("## ")) {
-      flushList(`ul-${idx}`);
+      flushLists(`h3-${i}`);
       blocks.push(
-        <h3 key={`h3-${idx}`} className="md-heading">
-          {renderInline(line.slice(3), `h3-${idx}`)}
+        <h3 key={`h3-${i}`} className="md-heading">
+          {renderInline(line.slice(3), `h3-${i}`)}
         </h3>,
       );
-      return;
+      i += 1;
+      continue;
     }
     if (line.startsWith("- ") || line.startsWith("* ")) {
+      orderedItems = [];
       listItems.push(line.slice(2));
-      return;
+      i += 1;
+      continue;
     }
-    flushList(`ul-${idx}`);
+    const orderedMatch = /^\d+\.\s+(.+)$/.exec(line);
+    if (orderedMatch !== null && orderedMatch[1] !== undefined) {
+      if (listItems.length > 0) {
+        flushLists(`sw-${i}`);
+      }
+      orderedItems.push(orderedMatch[1]);
+      i += 1;
+      continue;
+    }
+
+    flushLists(`p-${i}`);
     blocks.push(
-      <p key={`p-${idx}`} className="md-para">
-        {renderInline(line, `p-${idx}`)}
+      <p key={`p-${i}`} className="md-para">
+        {renderInline(line, `p-${i}`)}
       </p>,
     );
-  });
-  flushList("ul-end");
+    i += 1;
+  }
+  flushLists("end");
 
   return <div className="md-prose">{blocks}</div>;
 }

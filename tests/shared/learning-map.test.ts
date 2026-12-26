@@ -24,4 +24,23 @@ describe("dynamic learning-map builder", () => {
     expect(map.edges.some((e) => e.style === "dotted")).toBe(true);
     expect(map.edges.some((e) => e.style === "solid")).toBe(true);
   });
+
+  it("splits parallel sub-topics into branches that fan out from a shared parent", () => {
+    const map = buildLearningMap("Tokens Explained", [
+      { role: "user", text: "Explain tokens" },
+      {
+        role: "assistant",
+        text: "## Key concepts\n1. **Cost**: billed per token\n2. **Context limits**: fits in window\n3. **Latency**: output speed",
+      },
+      { role: "user", text: "Lets explore things one by one" },
+      { role: "assistant", text: "## Cost deep dive\nInput vs output pricing." },
+    ]);
+
+    const edgesFromKey = map.edges.filter((e) => {
+      const srcNode = map.nodes.find((n) => n.id === e.src);
+      return srcNode?.label.includes("Key concepts");
+    });
+    expect(edgesFromKey.length).toBeGreaterThanOrEqual(2);
+    expect(map.nodes.some((n) => n.label.includes("Cost deep dive"))).toBe(true);
+  });
 });
