@@ -43,4 +43,23 @@ describe("dynamic learning-map builder", () => {
     expect(edgesFromKey.length).toBeGreaterThanOrEqual(2);
     expect(map.nodes.some((n) => n.label.includes("Cost deep dive"))).toBe(true);
   });
+
+  it("adds real-time checkpoints on unauthenticated user turns without assistant headings", () => {
+    const map = buildLearningMap("Tokens Explained", [
+      { role: "system", text: 'Ready to explore "Tokens Explained".' },
+      { role: "user", text: "How do subword tokens map to IDs?" },
+      { role: "system", text: "Recorded locally. Sign in for live AI replies and automatic checkpoints." },
+      { role: "user", text: "Weather in Tokyo today?" },
+      { role: "system", text: "Recorded locally. Sign in for live AI replies and automatic checkpoints." },
+    ]);
+
+    expect(
+      map.nodes.some(
+        (n) => n.kind === "checkpoint" && n.label.includes("How do subword tokens"),
+      ),
+    ).toBe(true);
+    expect(map.nodes.some((n) => n.kind === "detour" && n.label.includes("Weather"))).toBe(true);
+    expect(map.edges.some((e) => e.style === "solid")).toBe(true);
+    expect(map.edges.some((e) => e.style === "dotted" && e.label === "detour")).toBe(true);
+  });
 });

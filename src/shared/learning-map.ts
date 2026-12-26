@@ -130,7 +130,11 @@ export function buildLearningMap(
   let detourCounter = 0;
   const seenLabels = new Set<string>();
 
-  for (const msg of messages) {
+  for (let msgIdx = 0; msgIdx < messages.length; msgIdx += 1) {
+    const msg = messages[msgIdx];
+    if (msg === undefined) {
+      continue;
+    }
     if (msg.role === "assistant") {
       const sections = extractSections(msg.text);
       for (const sec of sections) {
@@ -223,6 +227,50 @@ export function buildLearningMap(
           style: "dotted",
           label: "detour",
         });
+      } else {
+        let nextNonSystem: MapMessageInput | undefined;
+        for (let lookahead = msgIdx + 1; lookahead < messages.length; lookahead += 1) {
+          const candidate = messages[lookahead];
+          if (candidate !== undefined && candidate.role !== "system") {
+            nextNonSystem = candidate;
+            break;
+          }
+        }
+        const followedByAssistantSections =
+          nextNonSystem?.role === "assistant" && extractSections(nextNonSystem.text).length > 0;
+        const cleanPrompt = msg.text.trim();
+        const key = cleanPrompt.toLowerCase();
+        if (
+          !followedByAssistantSections &&
+          cleanPrompt.length > 0 &&
+          !seenLabels.has(key) &&
+          nodeCounter < 18
+        ) {
+          seenLabels.add(key);
+          nodeCounter += 1;
+          currentDepth += 1;
+          const cpId = `node-cp-${nodeCounter}`;
+          for (const tok of msgTokens) {
+            anchorTokens.add(tok);
+          }
+          nodes.push({
+            id: cpId,
+            label: shorten(cleanPrompt),
+            kind: "checkpoint",
+            status: "covered",
+            depth: currentDepth,
+            lane: 0,
+          });
+          openFrontier.forEach((srcId, idx) => {
+            edges.push({
+              id: `edge-${srcId}-${cpId}-${idx}`,
+              src: srcId,
+              dst: cpId,
+              style: idx === 0 ? "solid" : "dotted",
+            });
+          });
+          openFrontier = [cpId];
+        }
       }
     }
   }

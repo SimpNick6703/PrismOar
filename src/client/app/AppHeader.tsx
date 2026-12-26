@@ -1,6 +1,6 @@
-import type { ReactElement } from "react";
+import type { MouseEvent, ReactElement } from "react";
 import type { AuthProviderInfo, HealthState, MePayload } from "./bootstrap.js";
-import type { RouteTab } from "./routing.js";
+import { isUnmodifiedPrimaryClick, pathForRoute, type RouteTab } from "./routing.js";
 
 export interface AppHeaderProps {
   readonly route: RouteTab;
@@ -47,6 +47,14 @@ export function AppHeader({
     ["terms", "Terms"],
   ];
 
+  function handleNavClick(event: MouseEvent<HTMLAnchorElement>, next: RouteTab): void {
+    if (!isUnmodifiedPrimaryClick(event)) {
+      return;
+    }
+    event.preventDefault();
+    onNavigate(next);
+  }
+
   return (
     <>
       {me?.previewRole === "user" && (
@@ -63,21 +71,26 @@ export function AppHeader({
       )}
 
       <header className="topbar">
-        <button type="button" className="brand" onClick={() => onNavigate("overview")}>
+        <a
+          href="/"
+          className="brand"
+          onClick={(event) => handleNavClick(event, "overview")}
+        >
           <img src="/favicon.svg" alt="" width="28" height="28" className="brand-mark-img" />
           <span>PrismOar</span>
-        </button>
+        </a>
 
         <nav className="nav-tabs" aria-label="Primary navigation">
           {navItems.map(([id, label]) => (
-            <button
+            <a
               key={id}
-              type="button"
+              href={pathForRoute(id)}
               className={`nav-btn${route === id ? " active" : ""}`}
-              onClick={() => onNavigate(id)}
+              aria-current={route === id ? "page" : undefined}
+              onClick={(event) => handleNavClick(event, id)}
             >
               {label}
-            </button>
+            </a>
           ))}
         </nav>
 

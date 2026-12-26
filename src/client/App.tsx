@@ -51,6 +51,14 @@ export function App(): ReactElement {
   });
 
   useEffect(() => {
+    const onPopState = (): void => {
+      setRoute(initialRouteFromPath(window.location.pathname));
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
 
@@ -133,7 +141,10 @@ export function App(): ReactElement {
 
   function navigate(next: RouteTab): void {
     setRoute(next);
-    window.history.replaceState(null, "", pathForRoute(next));
+    const nextPath = pathForRoute(next);
+    if (window.location.pathname !== nextPath) {
+      window.history.pushState(null, "", nextPath);
+    }
   }
 
   function handleOpenStarter(bundle: CartridgeBundle): void {

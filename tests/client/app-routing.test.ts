@@ -1,12 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { initialRouteFromPath, pathForRoute } from "../../src/client/app/routing.js";
+import {
+  initialRouteFromPath,
+  isUnmodifiedPrimaryClick,
+  pathForRoute,
+} from "../../src/client/app/routing.js";
 import { computeMapLayout, nodeStroke } from "../../src/client/components/workspace/types.js";
 import { buildLearningMap } from "../../src/shared/learning-map.js";
 
 describe("client app routing helpers", () => {
-  it("maps known pathnames to RouteTab and defaults unknown paths to overview", () => {
+  it("maps known pathnames (with or without trailing slash) to RouteTab and defaults unknown paths to overview", () => {
     expect(initialRouteFromPath("/")).toBe("overview");
     expect(initialRouteFromPath("/workspace")).toBe("workspace");
+    expect(initialRouteFromPath("/workspace/")).toBe("workspace");
     expect(initialRouteFromPath("/diff")).toBe("diff");
     expect(initialRouteFromPath("/settings")).toBe("settings");
     expect(initialRouteFromPath("/admin")).toBe("admin");
@@ -20,6 +25,23 @@ describe("client app routing helpers", () => {
     expect(pathForRoute("workspace")).toBe("/workspace");
     expect(pathForRoute("admin")).toBe("/admin");
     expect(pathForRoute("privacy")).toBe("/privacy");
+  });
+
+  it("intercepts only unmodified primary-button clicks", () => {
+    const base = {
+      button: 0,
+      metaKey: false,
+      ctrlKey: false,
+      shiftKey: false,
+      altKey: false,
+    };
+    expect(isUnmodifiedPrimaryClick(base)).toBe(true);
+    expect(isUnmodifiedPrimaryClick({ ...base, button: 1 })).toBe(false);
+    expect(isUnmodifiedPrimaryClick({ ...base, metaKey: true })).toBe(false);
+    expect(isUnmodifiedPrimaryClick({ ...base, ctrlKey: true })).toBe(false);
+    expect(isUnmodifiedPrimaryClick({ ...base, shiftKey: true })).toBe(false);
+    expect(isUnmodifiedPrimaryClick({ ...base, altKey: true })).toBe(false);
+    expect(isUnmodifiedPrimaryClick({ ...base, defaultPrevented: true })).toBe(false);
   });
 });
 

@@ -210,6 +210,7 @@ export function WorkspaceView({
     }
     const now = Date.now();
     if (!signedIn) {
+      if (activeTopicTitle === "New learning goal") setActiveTopicTitle(trimmed.slice(0, 48));
       setMessages((prev) => [
         ...prev,
         { id: `u-${now}`, role: "user", text: trimmed, createdAtMs: now },
