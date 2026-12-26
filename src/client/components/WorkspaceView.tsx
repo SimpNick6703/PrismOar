@@ -13,11 +13,14 @@ interface WorkspaceViewProps {
   readonly onClearLaunchState?: () => void;
 }
 
+type ViewMode = "chat" | "split" | "graph";
+
 interface ThreadSummary {
   readonly id: string;
   readonly title: string;
   readonly mode: string;
   readonly lastActivityAt: number;
+  readonly expiresAt?: number;
 }
 
 interface ModelItem {
@@ -25,28 +28,16 @@ interface ModelItem {
   readonly contextLength?: number | undefined;
 }
 
+interface CreditsSummary {
+  readonly percentUsed: number;
+  readonly byokSaved: boolean;
+}
+
 interface LocalMessage {
   readonly id: string;
   readonly role: "user" | "system" | "assistant";
   readonly text: string;
   readonly createdAtMs: number;
-}
-
-function edgeDash(mode: CartridgeBundle["mode"], probability: number): string | undefined {
-  if (mode === "diagnose") {
-    return probability < 0.5 ? "6 4" : undefined;
-  }
-  if (mode === "quest") {
-    return "3 3";
-  }
-  return undefined;
-}
-
-function nodeColor(mode: CartridgeBundle["mode"], active: boolean): string {
-  if (active) {
-    return mode === "diagnose" ? "#f59e0b" : mode === "guided_chat" ? "#2dd4bf" : "#60a5fa";
-  }
-  return "rgba(148, 163, 184, 0.36)";
 }
 
 function truncateLabel(label: string, maxLen = 18): string {
@@ -59,14 +50,18 @@ function truncateLabel(label: string, maxLen = 18): string {
   return `${clean}...`;
 }
 
+function nodeStroke(isActive: boolean, isVisited: boolean, isTerminal: boolean): string {
+  if (isActive) return "var(--amber)";
+  if (isVisited) return "var(--accent)";
+  if (isTerminal) return "var(--sage)";
+  return "var(--border-strong)";
+}
+
 /**
- * Interactive local split Chat + Decision Graph workspace preview.
- * Displays all timestamps in the viewer's local system timezone.
- *
- * Example:
- * ```tsx
- * <WorkspaceView starters={list} activeBundle={current} onSelectBundle={setCurrent} />
- * ```
+ * Three-column PrismOar Workspace matching the main-screen wireframe:
+ * - Left: threads, + Start New Path, suggested next, FTS5 search & JSON portability
+ * - Center: stacked live mindmap/decision graph ABOVE conversation thread
+ * - Right: active node inspector, branch probability bars, attached docs, 24h Git snapshot
  */
 export function WorkspaceView({
   starters,
@@ -77,11 +72,17 @@ export function WorkspaceView({
   pendingTopic = null,
   onClearLaunchState,
 }: WorkspaceViewProps): ReactElement {
+  const [viewMode, setViewMode] = useState<ViewMode>("split");
   const [selectedNodeId, setSelectedNodeId] = useState<string>(
     activeBundle.graph.nodes[0]?.id ?? "",
   );
+  const [visitedNodeIds, setVisitedNodeIds] = useState<ReadonlySet<string>>(
+    () => new Set<string>(activeBundle.graph.nodes[0] ? [activeBundle.graph.nodes[0].id] : []),
+  );
   const [selectedFileIdx, setSelectedFileIdx] = useState<number>(0);
   const [input, setInput] = useState("");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchNote, setSearchNote] = useState<string | null>(null);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
   const [lastRequestId, setLastRequestId] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
@@ -89,11 +90,12 @@ export function WorkspaceView({
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [models, setModels] = useState<readonly ModelItem[]>([]);
   const [selectedModel, setSelectedModel] = useState<string>("sarvam-105b");
+  const [credits, setCredits] = useState<CreditsSummary | null>(null);
   const [messages, setMessages] = useState<readonly LocalMessage[]>([
     {
       id: "init-1",
       role: "system",
-      text: `Loaded "${activeBundle.title}" (${activeBundle.mode}). Click any graph node to inspect its outbound branches.${signedIn ? " Live chat is connected." : " Sign in for persistent threads and AI turns."}`,
+      text: `Loaded "${activeBundle.title}" (${activeBundle.mode}). Click nodes in the map above to track covered paths.${signedIn ? " Live chat is connected." : " Sign in for persistent threads and AI turns."}`,
       createdAtMs: Date.now(),
     },
   ]);
@@ -103,9 +105,10 @@ export function WorkspaceView({
       return;
     }
     async function loadLiveWorkspace(): Promise<void> {
-      const [thrRes, modRes] = await Promise.all([
+      const [thrRes, modRes, credRes] = await Promise.all([
         apiFetch<readonly ThreadSummary[]>("/api/threads"),
         apiFetch<{ models: readonly ModelItem[] }>("/api/models"),
+        apiFetch<CreditsSummary>("/api/me/credits"),
       ]);
       if (thrRes.ok && thrRes.envelope?.data) {
         setThreads(thrRes.envelope.data);
@@ -115,6 +118,9 @@ export function WorkspaceView({
         if (modRes.envelope.data.models[0]?.id) {
           setSelectedModel(modRes.envelope.data.models[0].id);
         }
+      }
+      if (credRes.ok && credRes.envelope?.data) {
+        setCredits(credRes.envelope.data);
       }
     }
     void loadLiveWorkspace();
@@ -139,6 +145,53 @@ export function WorkspaceView({
     }
   }, [pendingTopic, initialThreadId, signedIn]);
 
+  const nodes = activeBundle.graph.nodes;
+  const activeNode: GraphNode | undefined =
+    nodes.find((n) => n.id === selectedNodeId) ?? nodes[0];
+  const outbound = activeBundle.graph.edges.filter((e) => e.src === activeNode?.id);
+
+  // Clean horizontal-staggered layout across the wide mindmap canvas
+  const positions = new Map<string, { readonly x: number; readonly y: number }>();
+  nodes.forEach((node, idx) => {
+    const step = nodes.length > 1 ? 520 / (nodes.length - 1) : 0;
+    const x = 90 + idx * step;
+    const y = idx % 2 === 0 ? 74 : 152;
+    positions.set(node.id, { x, y });
+  });
+
+  function selectNode(nodeId: string): void {
+    setSelectedNodeId(nodeId);
+    setVisitedNodeIds((prev) => {
+      const next = new Set(prev);
+      next.add(nodeId);
+      return next;
+    });
+  }
+
+  function handleSwitchStarter(bundle: CartridgeBundle): void {
+    if (bundle.id === activeBundle.id) {
+      return;
+    }
+    const hasLocalNotes = !signedIn && messages.some((m) => m.role === "user");
+    if (hasLocalNotes && !window.confirm("Switch starters and clear your unsaved local notes?")) {
+      return;
+    }
+    onSelectBundle(bundle);
+    const firstId = bundle.graph.nodes[0]?.id ?? "";
+    setSelectedNodeId(firstId);
+    setVisitedNodeIds(new Set(firstId ? [firstId] : []));
+    setSelectedFileIdx(0);
+    setExportStatus(null);
+    setMessages([
+      {
+        id: `switch-${Date.now()}`,
+        role: "system",
+        text: `Switched to "${bundle.title}" (${bundle.mode}).`,
+        createdAtMs: Date.now(),
+      },
+    ]);
+  }
+
   async function handleOpenThread(threadId: string): Promise<void> {
     const res = await apiFetch<{
       messages: ReadonlyArray<{ id: string; role: string; contentText: string; createdAt: number }>;
@@ -158,6 +211,18 @@ export function WorkspaceView({
   }
 
   async function handleNewThread(): Promise<void> {
+    if (!signedIn) {
+      setInput("");
+      setMessages([
+        {
+          id: `new-${Date.now()}`,
+          role: "system",
+          text: "Started a fresh local note thread.",
+          createdAtMs: Date.now(),
+        },
+      ]);
+      return;
+    }
     const res = await apiFetch<ThreadSummary>("/api/threads", {
       method: "POST",
       body: JSON.stringify({ mode: activeBundle.mode, starterId: activeBundle.id }),
@@ -171,46 +236,11 @@ export function WorkspaceView({
         {
           id: `thr-init-${Date.now()}`,
           role: "system",
-          text: `Created thread (${created.mode}). Ask your first question to generate a concise title.`,
+          text: `Created thread (${created.mode}). Ask your first question to generate a short title.`,
           createdAtMs: Date.now(),
         },
       ]);
     }
-  }
-
-  const nodes = activeBundle.graph.nodes;
-  const activeNode: GraphNode | undefined =
-    nodes.find((n) => n.id === selectedNodeId) ?? nodes[0];
-  const outbound = activeBundle.graph.edges.filter((e) => e.src === activeNode?.id);
-
-  const positions = new Map<string, { readonly x: number; readonly y: number }>();
-  nodes.forEach((node, idx) => {
-    const step = nodes.length > 1 ? 360 / (nodes.length - 1) : 0;
-    const x = 60 + idx * step;
-    const y = idx % 2 === 0 ? 105 : 195;
-    positions.set(node.id, { x, y });
-  });
-
-  function handleSwitch(bundle: CartridgeBundle): void {
-    if (bundle.id === activeBundle.id) {
-      return;
-    }
-    const hasLocalNotes = !signedIn && messages.some((m) => m.role === "user");
-    if (hasLocalNotes && !window.confirm("Switch starters and clear your unsaved local notes?")) {
-      return;
-    }
-    onSelectBundle(bundle);
-    setSelectedNodeId(bundle.graph.nodes[0]?.id ?? "");
-    setSelectedFileIdx(0);
-    setExportStatus(null);
-    setMessages([
-      {
-        id: `switch-${Date.now()}`,
-        role: "system",
-        text: `Switched to "${bundle.title}" (${bundle.mode}).`,
-        createdAtMs: Date.now(),
-      },
-    ]);
   }
 
   async function handleSubmit(e: FormEvent): Promise<void> {
@@ -224,17 +254,12 @@ export function WorkspaceView({
       const topBranch = [...outbound].sort((a, b) => b.probability - a.probability)[0];
       const guidance =
         topBranch !== undefined
-          ? `On "${activeNode?.label ?? "this node"}" (${activeNode?.kind ?? "step"}), test the highest-weighted branch next: "${topBranch.label}" (${Math.round(topBranch.probability * 100)}%). Sign in for live AI mentor turns.`
-          : `You are at terminal node "${activeNode?.label ?? "complete"}". Export your notes as JSON or launch another starter path to keep practicing.`;
+          ? `On "${activeNode?.label ?? "this node"}" (${activeNode?.kind ?? "step"}), probe "${topBranch.label}" (${Math.round(topBranch.probability * 100)}%) next. Sign in for live AI turns.`
+          : `Reached terminal node "${activeNode?.label ?? "complete"}". Export your JSON snapshot or start another path.`;
       setMessages((prev) => [
         ...prev,
         { id: `u-${now}`, role: "user", text: trimmed, createdAtMs: now },
-        {
-          id: `s-${now + 1}`,
-          role: "system",
-          text: guidance,
-          createdAtMs: now + 1,
-        },
+        { id: `s-${now + 1}`, role: "system", text: guidance, createdAtMs: now + 1 },
       ]);
       setInput("");
       return;
@@ -291,12 +316,29 @@ export function WorkspaceView({
     }
   }
 
+  async function handleSearchTranscript(e: FormEvent): Promise<void> {
+    e.preventDefault();
+    if (!signedIn || activeThreadId === null || searchQuery.trim().length === 0) {
+      setSearchNote("Open a saved thread to search transcript (FTS5).");
+      return;
+    }
+    const res = await apiFetch<ReadonlyArray<{ messageId: string; snippet: string }>>(
+      `/api/threads/${activeThreadId}/transcript/search?q=${encodeURIComponent(searchQuery.trim())}`,
+    );
+    if (res.ok && res.envelope?.data) {
+      setSearchNote(`${res.envelope.data.length} match(es)`);
+    } else {
+      setSearchNote("Search unavailable.");
+    }
+  }
+
   function handleExportJson(): void {
     const payload = JSON.stringify(
       {
         exportedAt: new Date().toISOString(),
         bundle: activeBundle,
-        localMessages: messages,
+        visitedNodes: [...visitedNodeIds],
+        messages,
       },
       null,
       2,
@@ -308,247 +350,353 @@ export function WorkspaceView({
     link.download = `${activeBundle.id}.json`;
     link.click();
     URL.revokeObjectURL(url);
-    setExportStatus(`Exported ${activeBundle.id}.json at ${formatLocalDateTime(Date.now())}`);
+    setExportStatus(`Saved ${activeBundle.id}.json`);
   }
 
+  const coveragePct = nodes.length > 0 ? Math.round((visitedNodeIds.size / nodes.length) * 100) : 0;
+
   return (
-    <section>
-      <div className="section-title">
-        <h2>Interactive Workspace (Local Preview)</h2>
-        <div className="hero-actions">
-          {starters.map((s) => (
+    <section className="ws-shell">
+      <div className="ws-toolbar">
+        <div className="ws-seg" role="group" aria-label="Workspace layout">
+          {(
+            [
+              ["chat", "Chat"],
+              ["split", "Split View"],
+              ["graph", "Graph"],
+            ] as const
+          ).map(([id, label]) => (
             <button
-              key={s.id}
+              key={id}
               type="button"
-              className={`btn btn-sm${s.id === activeBundle.id ? " btn-primary" : ""}`}
-              onClick={() => handleSwitch(s)}
+              className={`ws-seg-btn${viewMode === id ? " active" : ""}`}
+              onClick={() => setViewMode(id)}
             >
-              {s.mode}: {s.title}
+              {label}
             </button>
           ))}
         </div>
+
+        <div className="ws-toolbar-right">
+          {signedIn && models.length > 0 && (
+            <select
+              className="text-input ws-model-select"
+              value={selectedModel}
+              onChange={(e) => setSelectedModel(e.target.value)}
+              aria-label="Chat model"
+            >
+              {models.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.id}
+                </option>
+              ))}
+            </select>
+          )}
+          {signedIn && credits !== null && (
+            <span className="tile-tag">
+              {credits.byokSaved ? "BYOK active" : `credits: ${credits.percentUsed}% used`}
+            </span>
+          )}
+          <button type="button" className="btn btn-sm btn-primary" onClick={handleExportJson}>
+            Export Snapshot
+          </button>
+        </div>
       </div>
 
-      <div className="workspace-grid">
-        <div className="panel">
-          <div className="panel-head">
-            <strong>{activeBundle.title}</strong>
-            <span className="tile-tag">mode: {activeBundle.mode}</span>
-          </div>
-          <div className="panel-body">
-            <svg className="graph-svg" viewBox="0 0 480 280" role="img" aria-label="Decision graph">
-              {activeBundle.graph.edges.map((edge) => {
-                const from = positions.get(edge.src);
-                const to = positions.get(edge.dst);
-                if (from === undefined || to === undefined) {
-                  return null;
-                }
-                const midX = (from.x + to.x) / 2;
-                const midY = (from.y + to.y) / 2 - 8;
-                return (
-                  <g key={`${edge.src}-${edge.dst}`}>
-                    <line
-                      x1={from.x}
-                      y1={from.y}
-                      x2={to.x}
-                      y2={to.y}
-                      stroke="rgba(148,163,184,0.55)"
-                      strokeWidth={edge.src === activeNode?.id ? 2.4 : 1.5}
-                      strokeDasharray={edgeDash(activeBundle.mode, edge.probability)}
-                    />
-                    <text
-                      x={midX}
-                      y={midY}
-                      textAnchor="middle"
-                      fill="#94a3b8"
-                      fontSize="10"
-                      fontFamily="monospace"
-                    >
-                      {Math.round(edge.probability * 100)}%
-                    </text>
-                  </g>
-                );
-              })}
+      <div className="ws-3col">
+        {/* LEFT SIDEBAR: Threads, suggestions, search & portability */}
+        <aside className="ws-col ws-sidebar">
+          <div className="panel">
+            <div className="panel-body">
+              <div className="starter-meta">LEARNING THREADS</div>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => void handleNewThread()}
+              >
+                + Start New Path / Topic
+              </button>
 
-              {nodes.map((node) => {
-                const pos = positions.get(node.id);
-                if (pos === undefined) {
-                  return null;
-                }
-                const isSelected = node.id === activeNode?.id;
-                return (
-                  <g
-                    key={node.id}
-                    role="button"
-                    tabIndex={0}
-                    aria-label={`${node.label} (${node.kind})`}
-                    onClick={() => setSelectedNodeId(node.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        setSelectedNodeId(node.id);
-                      }
-                    }}
-                    style={{ cursor: "pointer" }}
-                  >
-                    <rect
-                      x={pos.x - 58}
-                      y={pos.y - 22}
-                      width={116}
-                      height={44}
-                      rx={activeBundle.mode === "quest" ? 12 : 6}
-                      fill={isSelected ? "rgba(37, 99, 235, 0.18)" : "rgba(15, 23, 42, 0.72)"}
-                      stroke={nodeColor(activeBundle.mode, isSelected)}
-                      strokeWidth={isSelected ? 2.2 : 1.2}
-                    />
-                    <text
-                      x={pos.x}
-                      y={pos.y - 3}
-                      textAnchor="middle"
-                      fill="#e2e8f0"
-                      fontSize="10"
-                      fontWeight="600"
-                    >
-                      {truncateLabel(node.label)}
-                    </text>
-                    <text
-                      x={pos.x}
-                      y={pos.y + 12}
-                      textAnchor="middle"
-                      fill="#94a3b8"
-                      fontSize="9"
-                      fontFamily="monospace"
-                    >
-                      {node.kind}
-                    </text>
-                  </g>
-                );
-              })}
-            </svg>
-
-            <div>
-              <div className="starter-meta">
-                Active node: <strong>{activeNode?.label}</strong> ({activeNode?.kind})
+              <div className="ws-list">
+                {signedIn && threads.length > 0
+                  ? threads.slice(0, 6).map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        className={`ws-thread-item${activeThreadId === t.id ? " active" : ""}`}
+                        onClick={() => void handleOpenThread(t.id)}
+                      >
+                        <strong>{t.title}</strong>
+                        <span className="starter-meta">
+                          {t.mode} · {formatLocalDateTime(t.lastActivityAt)}
+                        </span>
+                      </button>
+                    ))
+                  : starters.map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        className={`ws-thread-item${s.id === activeBundle.id ? " active" : ""}`}
+                        onClick={() => handleSwitchStarter(s)}
+                      >
+                        <strong>{s.title}</strong>
+                        <span className="starter-meta">{s.mode}</span>
+                      </button>
+                    ))}
               </div>
-              {outbound.length > 0 ? (
-                <div className="hero-actions" style={{ marginTop: "8px" }}>
-                  {outbound.map((edge) => (
-                    <button
-                      key={`${edge.src}-${edge.dst}`}
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => setSelectedNodeId(edge.dst)}
-                    >
-                      {edge.label} ({Math.round(edge.probability * 100)}%)
-                    </button>
+            </div>
+          </div>
+
+          <div className="panel">
+            <div className="panel-body">
+              <div className="starter-meta">PORTABILITY &amp; SEARCH</div>
+              <form className="compose-row" onSubmit={(e) => void handleSearchTranscript(e)}>
+                <input
+                  type="text"
+                  className="text-input"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="FTS5 search..."
+                  aria-label="Search transcript"
+                />
+                <button type="submit" className="btn btn-sm">
+                  Go
+                </button>
+              </form>
+              {searchNote !== null && <span className="starter-meta">{searchNote}</span>}
+              <button type="button" className="btn btn-sm" onClick={handleExportJson}>
+                Export JSON Bundle
+              </button>
+            </div>
+          </div>
+        </aside>
+
+        {/* CENTER COLUMN: Live Mindmap ABOVE Conversation */}
+        <div className="ws-col ws-center">
+          {viewMode !== "chat" && (
+            <div className="panel">
+              <div className="panel-head">
+                <strong>
+                  DECISION MAP · {activeBundle.mode}
+                </strong>
+                <span className="starter-meta">
+                  covered {visitedNodeIds.size}/{nodes.length} ({coveragePct}%)
+                </span>
+              </div>
+              <div className="panel-body">
+                <svg className="graph-svg ws-graph-svg" viewBox="0 0 700 220" role="img" aria-label="Decision mindmap">
+                  {activeBundle.graph.edges.map((edge) => {
+                    const from = positions.get(edge.src);
+                    const to = positions.get(edge.dst);
+                    if (from === undefined || to === undefined) {
+                      return null;
+                    }
+                    const traversed = visitedNodeIds.has(edge.src) && visitedNodeIds.has(edge.dst);
+                    const midX = (from.x + to.x) / 2;
+                    const midY = (from.y + to.y) / 2;
+                    const d = `M ${from.x + 58} ${from.y} L ${midX} ${from.y} L ${midX} ${to.y} L ${to.x - 58} ${to.y}`;
+                    return (
+                      <g key={`${edge.src}-${edge.dst}`}>
+                        <path
+                          d={d}
+                          fill="none"
+                          stroke={traversed ? "var(--accent)" : "var(--border-strong)"}
+                          strokeWidth={traversed ? 2.4 : 1.5}
+                          strokeDasharray={traversed ? undefined : "5 4"}
+                        />
+                        <text
+                          x={midX}
+                          y={midY - 6}
+                          textAnchor="middle"
+                          fill="var(--text-muted)"
+                          fontSize="10"
+                          fontFamily="monospace"
+                        >
+                          {Math.round(edge.probability * 100)}%
+                        </text>
+                      </g>
+                    );
+                  })}
+
+                  {nodes.map((node) => {
+                    const pos = positions.get(node.id);
+                    if (pos === undefined) {
+                      return null;
+                    }
+                    const isActive = node.id === activeNode?.id;
+                    const isVisited = visitedNodeIds.has(node.id);
+                    const isTerminal = node.kind === "terminal";
+                    return (
+                      <g
+                        key={node.id}
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`${node.label} (${node.kind})`}
+                        onClick={() => selectNode(node.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            selectNode(node.id);
+                          }
+                        }}
+                        style={{ cursor: "pointer" }}
+                      >
+                        <rect
+                          x={pos.x - 60}
+                          y={pos.y - 24}
+                          width={120}
+                          height={48}
+                          rx={8}
+                          fill={
+                            isActive
+                              ? "var(--change-soft)"
+                              : isVisited
+                                ? "var(--accent-soft)"
+                                : "var(--bg-inset)"
+                          }
+                          stroke={nodeStroke(isActive, isVisited, isTerminal)}
+                          strokeWidth={isActive ? 2.2 : 1.3}
+                        />
+                        <text
+                          x={pos.x}
+                          y={pos.y - 4}
+                          textAnchor="middle"
+                          fill="var(--text)"
+                          fontSize="10"
+                          fontWeight="600"
+                        >
+                          {truncateLabel(node.label, 18)}
+                        </text>
+                        <text
+                          x={pos.x}
+                          y={pos.y + 12}
+                          textAnchor="middle"
+                          fill="var(--text-muted)"
+                          fontSize="9"
+                          fontFamily="monospace"
+                        >
+                          {isActive ? "active" : isVisited ? "covered" : "unprobed"}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </svg>
+                <span className="starter-meta">
+                  Solid = covered path · Dashed = unprobed branch · Click any node to inspect
+                </span>
+              </div>
+            </div>
+          )}
+
+          {viewMode !== "graph" && (
+            <div className="panel">
+              <div className="panel-head">
+                <strong>CONVERSATION THREAD</strong>
+                <span className="starter-meta">
+                  {lastRequestId !== null ? `req: ${lastRequestId.slice(0, 8)}` : activeNode?.label ?? ""}
+                </span>
+              </div>
+              <div className="panel-body">
+                <div className="msg-list">
+                  {messages.map((msg) => (
+                    <div key={msg.id} className={`msg-item ${msg.role}`}>
+                      <div className="msg-meta">
+                        <span>{msg.role === "user" ? "you" : "prismoar"}</span>
+                        <span>{formatLocalDateTime(msg.createdAtMs)}</span>
+                      </div>
+                      <div>{msg.text}</div>
+                    </div>
                   ))}
+                </div>
+
+                <form className="compose-row" onSubmit={(e) => void handleSubmit(e)}>
+                  <input
+                    type="text"
+                    className="text-input"
+                    value={input}
+                    onChange={(e) => setInput(e.target.value)}
+                    placeholder="Ask a question, test a hypothesis, or pick a node to probe..."
+                  />
+                  <button type="submit" className="btn btn-primary" disabled={sending}>
+                    {sending ? "..." : "Send"}
+                  </button>
+                </form>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* RIGHT INSPECTOR: Node probabilities, docs & snapshot status */}
+        <aside className="ws-col ws-inspector">
+          <div className="panel">
+            <div className="panel-head">
+              <strong>INSPECTOR: {activeNode?.label ? truncateLabel(activeNode.label, 16) : "Node"}</strong>
+            </div>
+            <div className="panel-body">
+              <div className="starter-meta">OUTBOUND BRANCHES</div>
+              {outbound.length > 0 ? (
+                <div className="ws-list">
+                  {outbound.map((edge) => {
+                    const pct = Math.round(edge.probability * 100);
+                    return (
+                      <button
+                        key={`${edge.src}-${edge.dst}`}
+                        type="button"
+                        className="ws-branch-bar"
+                        onClick={() => selectNode(edge.dst)}
+                      >
+                        <div className="ws-branch-row">
+                          <span>{edge.label}</span>
+                          <span>{pct}%</span>
+                        </div>
+                        <div className="meter-track">
+                          <div className="meter-fill" style={{ width: `${pct}%` }} />
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               ) : (
-                <p className="starter-meta" style={{ marginTop: "8px" }}>
-                  Path complete at terminal node. Export your bundle JSON or switch to another starter path.
-                </p>
+                <p className="starter-meta">Terminal node reached. Export snapshot or pick another path.</p>
               )}
             </div>
-
-            <div className="hero-actions">
-              <button type="button" className="btn btn-sm btn-primary" onClick={handleExportJson}>
-                Export Bundle JSON
-              </button>
-              {exportStatus !== null && <span className="starter-meta">{exportStatus}</span>}
-            </div>
           </div>
-        </div>
 
-        <div className="panel">
-          <div className="panel-head">
-            <strong>{signedIn ? "Live Thread & Turns" : "Notes & Turn Preview"}</strong>
-            <span className="starter-meta">
-              {lastRequestId !== null ? `req: ${lastRequestId.slice(0, 8)}` : "system local time"}
-            </span>
-          </div>
-          <div className="panel-body">
-            {signedIn && (
-              <div className="hero-actions">
-                <button type="button" className="btn btn-sm" onClick={() => void handleNewThread()}>
-                  New Thread
-                </button>
-                {models.length > 0 && (
-                  <select
-                    className="text-input"
-                    style={{ width: "auto" }}
-                    value={selectedModel}
-                    onChange={(e) => setSelectedModel(e.target.value)}
-                    aria-label="Select model"
-                  >
-                    {models.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.id}
-                      </option>
+          <div className="panel">
+            <div className="panel-body">
+              <div className="starter-meta">NODE DOCS</div>
+              {activeBundle.files.length > 0 && (
+                <>
+                  <div className="hero-actions">
+                    {activeBundle.files.map((file, idx) => (
+                      <button
+                        key={file.path}
+                        type="button"
+                        className={`btn btn-sm${idx === selectedFileIdx ? " btn-primary" : ""}`}
+                        onClick={() => setSelectedFileIdx(idx)}
+                      >
+                        {file.path}
+                      </button>
                     ))}
-                  </select>
-                )}
-              </div>
-            )}
-            {signedIn && threads.length > 0 && (
-              <div className="hero-actions">
-                {threads.slice(0, 5).map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    className={`btn btn-sm${activeThreadId === t.id ? " btn-primary" : ""}`}
-                    onClick={() => void handleOpenThread(t.id)}
-                  >
-                    {t.title}
-                  </button>
-                ))}
-              </div>
-            )}
-            <div className="msg-list">
-              {messages.map((msg) => (
-                <div key={msg.id} className={`msg-item ${msg.role}`}>
-                  <div className="msg-meta">
-                    <span>{msg.role === "user" ? "you" : "prismoar"}</span>
-                    <span>{formatLocalDateTime(msg.createdAtMs)}</span>
                   </div>
-                  <div>{msg.text}</div>
-                </div>
-              ))}
+                  <pre className="file-preview">
+                    {(activeBundle.files[selectedFileIdx] ?? activeBundle.files[0])?.content ?? ""}
+                  </pre>
+                </>
+              )}
             </div>
-
-            <form className="compose-row" onSubmit={(e) => void handleSubmit(e)}>
-              <input
-                type="text"
-                className="text-input"
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                placeholder="Add a hypothesis or question on the active node..."
-              />
-              <button type="submit" className="btn btn-primary" disabled={sending}>
-                {sending ? "..." : "Send"}
-              </button>
-            </form>
-
-            {activeBundle.files.length > 0 && (
-              <div>
-                <div className="hero-actions" style={{ marginBottom: "6px" }}>
-                  {activeBundle.files.map((file, idx) => (
-                    <button
-                      key={file.path}
-                      type="button"
-                      className={`btn btn-sm${idx === selectedFileIdx ? " btn-primary" : ""}`}
-                      onClick={() => setSelectedFileIdx(idx)}
-                    >
-                      {file.path}
-                    </button>
-                  ))}
-                </div>
-                <pre className="file-preview">
-                  {(activeBundle.files[selectedFileIdx] ?? activeBundle.files[0])?.content ?? ""}
-                </pre>
-              </div>
-            )}
           </div>
-        </div>
+
+          <div className="panel">
+            <div className="panel-body">
+              <div className="starter-meta">GIT SNAPSHOT (24H)</div>
+              <div className="starter-meta">
+                {activeBundle.files.length} text/doc files · UTF-8 only
+              </div>
+              {exportStatus !== null && <span className="tile-tag">{exportStatus}</span>}
+            </div>
+          </div>
+        </aside>
       </div>
     </section>
   );

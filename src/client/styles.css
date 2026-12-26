@@ -981,6 +981,131 @@ a {
   text-align: left;
 }
 
+.ws-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ws-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ws-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ws-seg {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+
+.ws-seg-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.ws-seg-btn.active {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.ws-model-select {
+  width: auto;
+  padding: 5px 10px;
+  font-size: 0.8rem;
+}
+
+.ws-3col {
+  display: grid;
+  grid-template-columns: 230px minmax(0, 1fr) 250px;
+  gap: 14px;
+  align-items: start;
+}
+
+@media (max-width: 1080px) {
+  .ws-3col {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ws-col {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.ws-graph-svg {
+  height: 220px;
+}
+
+.ws-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ws-thread-item {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  color: var(--text);
+  text-align: left;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+
+.ws-thread-item.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.ws-branch-bar {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+}
+
+.ws-branch-bar:hover {
+  border-color: var(--accent);
+}
+
+.ws-branch-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.78rem;
+}
+
 .footer {
   padding: 16px 140px 16px 24px;
   border-top: 1px solid var(--border);
