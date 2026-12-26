@@ -16,11 +16,39 @@ interface HealthState {
   readonly checkedAt: string | null;
 }
 
+interface AuthProviderInfo {
+  readonly id: string;
+  readonly displayName: string;
+  readonly iconKey: string;
+}
+
+interface MePayload {
+  readonly user: {
+    readonly id: string;
+    readonly displayName: string;
+    readonly avatarUrl: string | null;
+  };
+  readonly actualRole: "admin" | "user";
+  readonly effectiveRole: "admin" | "user";
+  readonly previewRole: "user" | null;
+}
+
 const STARTER_PATHS: readonly string[] = [
   "/starters/outage-root-cause-lab.json",
   "/starters/system-design-tradeoffs.json",
   "/starters/auth-edge-security.json",
 ];
+
+function readCookie(name: string): string {
+  const prefix = `${name}=`;
+  for (const part of document.cookie.split(";")) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(prefix)) {
+      return trimmed.slice(prefix.length);
+    }
+  }
+  return "";
+}
 
 function initialRoute(): RouteTab {
   const path = window.location.pathname;
@@ -33,7 +61,8 @@ function initialRoute(): RouteTab {
 
 /**
  * Root PrismOar application shell with low-glare blueprint theme toggle,
- * client-side view navigation, live /api/health probe, and corner mini-game.
+ * dynamic OAuth sign-in, server-enforced View As User ribbon, client-side
+ * navigation, live /api/health probe, and corner mini-game.
  *
  * Example:
  * ```tsx
@@ -45,6 +74,9 @@ export function App(): ReactElement {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [starters, setStarters] = useState<readonly CartridgeBundle[]>([]);
   const [activeBundle, setActiveBundle] = useState<CartridgeBundle | null>(null);
+  const [providers, setProviders] = useState<readonly AuthProviderInfo[]>([]);
+  const [me, setMe] = useState<MePayload | null>(null);
+  const [authMenuOpen, setAuthMenuOpen] = useState(false);
   const [health, setHealth] = useState<HealthState>({
     status: "loading",
     requestId: null,
@@ -82,6 +114,29 @@ export function App(): ReactElement {
     };
   }, []);
 
+  async function loadAuth(): Promise<void> {
+    try {
+      const [provRes, meRes] = await Promise.all([
+        fetch("/auth/providers"),
+        fetch("/api/me"),
+      ]);
+      if (provRes.ok) {
+        const provEnv = (await provRes.json()) as ApiEnvelope<readonly AuthProviderInfo[]>;
+        if (provEnv.success && provEnv.data !== null) {
+          setProviders(provEnv.data);
+        }
+      }
+      if (meRes.ok) {
+        const meEnv = (await meRes.json()) as ApiEnvelope<MePayload>;
+        setMe(meEnv.success ? meEnv.data : null);
+      } else {
+        setMe(null);
+      }
+    } catch {
+      setMe(null);
+    }
+  }
+
   async function checkHealth(): Promise<void> {
     setHealth((prev) => ({ ...prev, status: "loading" }));
     try {
@@ -103,7 +158,31 @@ export function App(): ReactElement {
 
   useEffect(() => {
     void checkHealth();
+    void loadAuth();
   }, []);
+
+  async function handleLogout(): Promise<void> {
+    const csrf = readCookie("__Host-csrf");
+    await fetch("/auth/logout", {
+      method: "POST",
+      headers: { "X-CSRF-Token": csrf },
+    });
+    setMe(null);
+    setAuthMenuOpen(false);
+    window.location.href = "/";
+  }
+
+  async function handleToggleViewAs(nextAction: "enter" | "exit"): Promise<void> {
+    const csrf = readCookie("__Host-csrf");
+    const path = nextAction === "enter" ? "/api/admin/view-as" : "/api/admin/view-as/exit";
+    const res = await fetch(path, {
+      method: "POST",
+      headers: { "X-CSRF-Token": csrf },
+    });
+    if (res.ok) {
+      await loadAuth();
+    }
+  }
 
   function navigate(next: RouteTab): void {
     setRoute(next);
@@ -118,6 +197,19 @@ export function App(): ReactElement {
 
   return (
     <div className="app-shell">
+      {me?.previewRole === "user" && (
+        <div className="view-as-ribbon" role="status">
+          <span>Viewing as User (admin routes return 403)</span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void handleToggleViewAs("exit")}
+          >
+            Exit
+          </button>
+        </div>
+      )}
+
       <header className="topbar">
         <button type="button" className="brand" onClick={() => navigate("overview")}>
           <span className="brand-mark">PO</span>
@@ -173,6 +265,68 @@ export function App(): ReactElement {
           >
             {theme === "dark" ? "Soft Light" : "Low-Glare Dark"}
           </button>
+
+          {me === null ? (
+            <div className="auth-control">
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => setAuthMenuOpen((prev) => !prev)}
+              >
+                Sign in
+              </button>
+              {authMenuOpen && (
+                <div className="auth-popover" role="menu">
+                  {providers.length === 0 ? (
+                    <span className="starter-meta">No OAuth providers configured.</span>
+                  ) : (
+                    providers.map((prov) => (
+                      <a
+                        key={prov.id}
+                        className="btn btn-sm"
+                        href={`/auth/${prov.id}/login`}
+                      >
+                        Continue with {prov.displayName}
+                      </a>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="auth-control">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setAuthMenuOpen((prev) => !prev)}
+              >
+                {me.user.displayName} ({me.effectiveRole})
+              </button>
+              {authMenuOpen && (
+                <div className="auth-popover" role="menu">
+                  {me.actualRole === "admin" && me.previewRole === null && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        setAuthMenuOpen(false);
+                        void handleToggleViewAs("enter");
+                      }}
+                    >
+                      View as User
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void handleLogout()}
+                  >
+                    Sign out
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </header>
 
