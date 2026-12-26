@@ -3,6 +3,7 @@ import {
   buildEndpointUrl,
   createChatCompletion,
   fetchModels,
+  filterChatModels,
   parseModelsResponse,
 } from "../../src/worker/providers/ai/openai-compat.js";
 import { routeDecision } from "../../src/worker/providers/ai/sarvam-prism.js";
@@ -102,6 +103,26 @@ describe("openai-compat adapter", () => {
     };
     expect(chatCallBody.reasoning_effort).toBe("low");
     expect("thought_signature" in (chatCallBody.messages[0] ?? {})).toBe(false);
+  });
+
+  it("filters out decision, embedding, audio, and moderation models from chat list", () => {
+    const parsed = parseModelsResponse({
+      data: [
+        { id: "sarvam-105b", endpoints: ["/v2/chat/completions"] },
+        { id: "glm5.3-flash", endpoints: ["/chat/completions"] },
+        { id: "sarvam-prism", endpoints: ["/v2/systemone"] },
+        { id: "embeddinggemma-2", endpoints: ["/embeddings"] },
+        { id: "clef", endpoints: ["/v2/systemone"] },
+        { id: "deepseekv4-pro" },
+        { id: "omni-moderation-latest" },
+      ],
+    });
+    const chatOnly = filterChatModels(parsed);
+    expect(chatOnly.map((m) => m.id)).toEqual([
+      "sarvam-105b",
+      "glm5.3-flash",
+      "deepseekv4-pro",
+    ]);
   });
 });
 
