@@ -1,4 +1,16 @@
-import { useEffect, useRef, useState, type MouseEvent, type ReactElement } from "react";
+import {
+  Component,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ErrorInfo,
+  type MouseEvent,
+  type ReactElement,
+  type ReactNode,
+} from "react";
 import type { CartridgeBundle } from "../shared/cartridge-schema.js";
 import { formatLocalTime } from "../shared/format-time.js";
 import {
@@ -12,13 +24,8 @@ import {
 } from "../shared/runtime-guards.js";
 import { fetchStarterBundles, formatStarterLoadError } from "./starters.js";
 import { BlueprintLanding, type RecentPathSummary } from "./components/BlueprintLanding.js";
-import { AdminConsole } from "./components/AdminConsole.js";
 import { AuthPopover, type AuthProviderInfo } from "./components/AuthPopover.js";
 import { CircuitMiniGame } from "./components/CircuitMiniGame.js";
-import { LegalPages } from "./components/LegalPages.js";
-import { SettingsView } from "./components/SettingsView.js";
-import { SplitDiffDemo } from "./components/SplitDiffDemo.js";
-import { WorkspaceView } from "./components/WorkspaceView.js";
 import { apiFetch, readCookie } from "./api.js";
 import {
   isUnmodifiedPrimaryClick,
@@ -28,6 +35,22 @@ import {
 } from "./routes.js";
 
 export type { RouteTab };
+
+const AdminConsole = lazy(() =>
+  import("./components/AdminConsole.js").then((mod) => ({ default: mod.AdminConsole })),
+);
+const LegalPages = lazy(() =>
+  import("./components/LegalPages.js").then((mod) => ({ default: mod.LegalPages })),
+);
+const SettingsView = lazy(() =>
+  import("./components/SettingsView.js").then((mod) => ({ default: mod.SettingsView })),
+);
+const SplitDiffDemo = lazy(() =>
+  import("./components/SplitDiffDemo.js").then((mod) => ({ default: mod.SplitDiffDemo })),
+);
+const WorkspaceView = lazy(() =>
+  import("./components/WorkspaceView.js").then((mod) => ({ default: mod.WorkspaceView })),
+);
 
 export interface RouteMetaEntry {
   readonly title: string;
@@ -61,7 +84,7 @@ export function getDocumentTitle(
 }
 
 interface HealthState {
-  readonly status: "loading" | "ok" | "error";
+  readonly status: "idle" | "loading" | "ok" | "error";
   readonly requestId: string | null;
   readonly checkedAt: string | null;
 }
@@ -165,11 +188,67 @@ function parseHealthPayload(value: unknown): { readonly status: "ok" } | null {
   return { status: "ok" };
 }
 
+/**
+ * Returns true for static legal routes served with zero Worker CPU.
+ */
+export function isStaticLegalRoute(route: RouteTab): boolean {
+  return route === "privacy" || route === "terms";
+}
+
 function initialRoute(): RouteTab {
   if (typeof window === "undefined") {
     return "overview";
   }
   return pathToRoute(window.location.pathname);
+}
+
+interface RouteErrorBoundaryProps {
+  readonly resetKey: string;
+  readonly children: ReactNode;
+}
+
+interface RouteErrorBoundaryState {
+  readonly hasError: boolean;
+}
+
+class RouteErrorBoundary extends Component<RouteErrorBoundaryProps, RouteErrorBoundaryState> {
+  public override state: RouteErrorBoundaryState = { hasError: false };
+
+  public static getDerivedStateFromError(): RouteErrorBoundaryState {
+    return { hasError: true };
+  }
+
+  public override componentDidUpdate(prevProps: RouteErrorBoundaryProps): void {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  public override componentDidCatch(_error: Error, _info: ErrorInfo): void {
+    // Handled gracefully by fallback UI.
+  }
+
+  public override render(): ReactNode {
+    if (this.state.hasError) {
+      return (
+        <div className="panel" role="alert">
+          <div className="panel-body">
+            <p className="starter-meta">
+              Could not load this view. A new deployment may be available or the network request failed.
+            </p>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => this.setState({ hasError: false })}
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 /**
@@ -191,16 +270,23 @@ export function App(): ReactElement {
   const [starterError, setStarterError] = useState<string | null>(null);
   const starterLoadSeqRef = useRef<number>(0);
   const [recentPaths, setRecentPaths] = useState<readonly RecentPathSummary[]>([]);
+  const [threadsLoaded, setThreadsLoaded] = useState(false);
   const [pendingTopic, setPendingTopic] = useState<string | null>(null);
   const [launchThreadId, setLaunchThreadId] = useState<string | null>(null);
   const [providers, setProviders] = useState<readonly AuthProviderInfo[]>([]);
   const [me, setMe] = useState<MePayload | null>(null);
   const [authMenuOpen, setAuthMenuOpen] = useState(false);
-  const [health, setHealth] = useState<HealthState>({
-    status: "loading",
+  const [health, setHealth] = useState<HealthState>(() => ({
+    status: isStaticLegalRoute(initialRoute()) ? "idle" : "loading",
     requestId: null,
     checkedAt: null,
-  });
+  }));
+
+  const shellInitializedRef = useRef(false);
+  const providersLoadedRef = useRef(false);
+  const startersRequestedRef = useRef(false);
+  const recentThreadsRequestedRef = useRef(false);
+  const pendingModeRef = useRef<CartridgeBundle["mode"] | null>(null);
 
   useEffect(() => {
     const onPopState = (): void => {
@@ -218,65 +304,7 @@ export function App(): ReactElement {
     document.title = getDocumentTitle(route, me);
   }, [route, me]);
 
-  async function loadStarters(): Promise<void> {
-    const seq = ++starterLoadSeqRef.current;
-    setStartersLoading(true);
-    setStarterError(null);
-    try {
-      const responses = await fetchStarterBundles();
-      if (seq !== starterLoadSeqRef.current) {
-        return;
-      }
-      if (responses.length === 0) {
-        setStarterError("No starter bundles available.");
-        setStartersLoading(false);
-        return;
-      }
-      setStarters(responses);
-      setActiveBundle((prev) => prev ?? responses[0] ?? null);
-      setStartersLoading(false);
-    } catch (err: unknown) {
-      if (seq !== starterLoadSeqRef.current) {
-        return;
-      }
-      setStarterError(formatStarterLoadError(err));
-      setStartersLoading(false);
-    }
-  }
-
-  useEffect(() => {
-    void loadStarters();
-    return () => {
-      starterLoadSeqRef.current += 1;
-    };
-  }, []);
-
-  async function loadAuth(): Promise<void> {
-    try {
-      const [provRes, meRes] = await Promise.all([
-        apiFetch("/auth/providers", parseAuthProviders),
-        apiFetch("/api/me", parseMePayload),
-      ]);
-      if (provRes.ok && provRes.envelope?.data !== null && provRes.envelope?.data !== undefined) {
-        setProviders(provRes.envelope.data);
-      }
-      if (meRes.ok && meRes.envelope?.data !== null && meRes.envelope?.data !== undefined) {
-        const activeMe = meRes.envelope.data;
-        setMe(activeMe);
-        const thrRes = await apiFetch("/api/threads?limit=6", parseRecentPaths);
-        if (thrRes.ok && thrRes.envelope?.data !== null && thrRes.envelope?.data !== undefined) {
-          setRecentPaths(thrRes.envelope.data);
-        }
-      } else {
-        setMe(null);
-        setRecentPaths([]);
-      }
-    } catch {
-      setMe(null);
-    }
-  }
-
-  async function checkHealth(): Promise<void> {
+  const checkHealth = useCallback(async (): Promise<void> => {
     setHealth((prev) => ({ ...prev, status: "loading" }));
     try {
       const res = await apiFetch("/api/health", parseHealthPayload);
@@ -300,12 +328,143 @@ export function App(): ReactElement {
         checkedAt: formatLocalTime(Date.now()),
       });
     }
-  }
+  }, []);
 
+  const refreshMe = useCallback(async (): Promise<MePayload | null> => {
+    try {
+      const meRes = await apiFetch("/api/me", parseMePayload);
+      if (meRes.ok && meRes.envelope?.data !== null && meRes.envelope?.data !== undefined) {
+        const activeMe = meRes.envelope.data;
+        setMe(activeMe);
+        return activeMe;
+      }
+      setMe(null);
+      setRecentPaths([]);
+      setThreadsLoaded(false);
+      recentThreadsRequestedRef.current = false;
+      return null;
+    } catch {
+      setMe(null);
+      return null;
+    }
+  }, []);
+
+  const loadAuth = useCallback(async (): Promise<void> => {
+    try {
+      const shouldFetchProviders = !providersLoadedRef.current;
+      const [provRes, activeMe] = await Promise.all([
+        shouldFetchProviders
+          ? apiFetch("/auth/providers", parseAuthProviders)
+          : Promise.resolve(null),
+        refreshMe(),
+      ]);
+      if (
+        provRes !== null &&
+        provRes.ok &&
+        provRes.envelope?.data !== null &&
+        provRes.envelope?.data !== undefined
+      ) {
+        setProviders(provRes.envelope.data);
+        providersLoadedRef.current = true;
+      }
+      if (activeMe === null) {
+        setRecentPaths([]);
+        setThreadsLoaded(false);
+      }
+    } catch {
+      setMe(null);
+    }
+  }, [refreshMe]);
+
+  // Lazily initialize health and auth only on non-static routes.
   useEffect(() => {
+    if (isStaticLegalRoute(route) || shellInitializedRef.current) {
+      return;
+    }
+    shellInitializedRef.current = true;
     void checkHealth();
     void loadAuth();
+  }, [route, checkHealth, loadAuth]);
+
+  // Fetch recent thread summaries only when signed in on the overview route.
+  useEffect(() => {
+    if (route !== "overview" || me === null || threadsLoaded || recentThreadsRequestedRef.current) {
+      return;
+    }
+    recentThreadsRequestedRef.current = true;
+    let active = true;
+    async function loadRecentPaths(): Promise<void> {
+      try {
+        const thrRes = await apiFetch("/api/threads?limit=6", parseRecentPaths);
+        if (
+          active &&
+          thrRes.ok &&
+          thrRes.envelope?.data !== null &&
+          thrRes.envelope?.data !== undefined
+        ) {
+          setRecentPaths(thrRes.envelope.data);
+          setThreadsLoaded(true);
+          return;
+        }
+      } catch {
+        // Leave recent paths empty if offline.
+      }
+      if (active) {
+        recentThreadsRequestedRef.current = false;
+      }
+    }
+    void loadRecentPaths();
+    return () => {
+      active = false;
+    };
+  }, [route, me, threadsLoaded]);
+
+  const loadStarters = useCallback(async (): Promise<void> => {
+    const seq = ++starterLoadSeqRef.current;
+    setStartersLoading(true);
+    setStarterError(null);
+    try {
+      const responses = await fetchStarterBundles();
+      if (seq !== starterLoadSeqRef.current) {
+        return;
+      }
+      if (responses.length === 0) {
+        setStarterError("No starter bundles available.");
+        setStartersLoading(false);
+        startersRequestedRef.current = false;
+        return;
+      }
+      setStarters(responses);
+      const desiredMode = pendingModeRef.current;
+      pendingModeRef.current = null;
+      setActiveBundle((prev) => {
+        if (prev !== null) {
+          return prev;
+        }
+        if (desiredMode !== null) {
+          return responses.find((s) => s.mode === desiredMode) ?? responses[0] ?? null;
+        }
+        return responses[0] ?? null;
+      });
+      setStartersLoading(false);
+    } catch (err: unknown) {
+      if (seq !== starterLoadSeqRef.current) {
+        return;
+      }
+      setStarterError(formatStarterLoadError(err));
+      setStartersLoading(false);
+      startersRequestedRef.current = false;
+    }
   }, []);
+
+  // Lazily load starter cartridge bundles only when entering the workspace route.
+  useEffect(() => {
+    if (route !== "workspace" || startersRequestedRef.current) {
+      return;
+    }
+    startersRequestedRef.current = true;
+    void loadStarters();
+  }, [route, loadStarters]);
 
   async function handleLogout(): Promise<void> {
     const csrf = readCookie("__Host-csrf");
@@ -314,6 +473,9 @@ export function App(): ReactElement {
       headers: { "X-CSRF-Token": csrf },
     });
     setMe(null);
+    setRecentPaths([]);
+    setThreadsLoaded(false);
+    recentThreadsRequestedRef.current = false;
     setAuthMenuOpen(false);
     window.location.href = "/";
   }
@@ -326,7 +488,7 @@ export function App(): ReactElement {
       headers: { "X-CSRF-Token": csrf },
     });
     if (res.ok) {
-      await loadAuth();
+      await refreshMe();
     }
   }
 
@@ -346,17 +508,13 @@ export function App(): ReactElement {
     navigate(next);
   }
 
-  function handleOpenStarter(bundle: CartridgeBundle): void {
-    setActiveBundle(bundle);
-    setPendingTopic(null);
-    setLaunchThreadId(null);
-    navigate("workspace");
-  }
-
   function handleStartCustomPath(topic: string, mode: CartridgeBundle["mode"]): void {
     const match = starters.find((s) => s.mode === mode) ?? starters[0] ?? null;
     if (match !== null) {
       setActiveBundle(match);
+      pendingModeRef.current = null;
+    } else {
+      pendingModeRef.current = mode;
     }
     setLaunchThreadId(null);
     setPendingTopic(topic);
@@ -368,6 +526,37 @@ export function App(): ReactElement {
     setLaunchThreadId(threadId);
     navigate("workspace");
   }
+
+  const handleWorkspaceThreadsLoaded = useCallback((loaded: readonly RecentPathSummary[]): void => {
+    setRecentPaths(loaded.slice(0, 6));
+    setThreadsLoaded(true);
+    recentThreadsRequestedRef.current = true;
+  }, []);
+
+  const handleOpenStarter = useCallback(
+    (bundle: CartridgeBundle): void => {
+      setActiveBundle(bundle);
+      setLaunchThreadId(null);
+      setPendingTopic(null);
+      navigate("workspace");
+    },
+    [navigate],
+  );
+
+  const handleClearLaunchState = useCallback((): void => {
+    setPendingTopic(null);
+    setLaunchThreadId(null);
+  }, []);
+
+  const handleAuthMenuOpenChange = useCallback(
+    (nextOpen: boolean): void => {
+      setAuthMenuOpen(nextOpen);
+      if (nextOpen && !providersLoadedRef.current) {
+        void loadAuth();
+      }
+    },
+    [loadAuth],
+  );
 
   return (
     <div className="app-shell">
@@ -436,15 +625,17 @@ export function App(): ReactElement {
           >
             <span className={`health-dot${health.status === "error" ? " err" : ""}`} />
             <span>
-              {health.status === "loading"
-                ? "api: checking..."
-                : health.status === "ok"
-                  ? "api: ok"
-                  : "api: error"}
+              {health.status === "idle"
+                ? "api: check"
+                : health.status === "loading"
+                  ? "api: checking..."
+                  : health.status === "ok"
+                    ? "api: ok"
+                    : "api: error"}
             </span>
           </button>
           <span className="sr-only" role="status" aria-live="polite">
-            {health.status === "loading"
+            {health.status === "idle" || health.status === "loading"
               ? ""
               : health.status === "ok"
                 ? "API health check ok."
@@ -462,7 +653,7 @@ export function App(): ReactElement {
 
           <AuthPopover
             open={authMenuOpen}
-            onOpenChange={setAuthMenuOpen}
+            onOpenChange={handleAuthMenuOpenChange}
             me={me}
             providers={providers}
             onToggleViewAs={(nextAction) => void handleToggleViewAs(nextAction)}
@@ -488,82 +679,97 @@ export function App(): ReactElement {
             onSignInClick={() => setAuthMenuOpen(true)}
           />
         )}
-        {route === "workspace" && activeBundle !== null && (
-          <WorkspaceView
-            starters={starters}
-            activeBundle={activeBundle}
-            onSelectBundle={setActiveBundle}
-            signedIn={me !== null}
-            initialThreadId={launchThreadId}
-            pendingTopic={pendingTopic}
-            onSignInClick={() => setAuthMenuOpen(true)}
-            onClearLaunchState={() => {
-              setPendingTopic(null);
-              setLaunchThreadId(null);
-            }}
-          />
-        )}
-        {route === "workspace" && activeBundle === null && starterError !== null && (
-          <section className="starter-error-card" role="alert" aria-live="assertive">
-            <h1>Unable to load starter bundles</h1>
-            <p className="starter-error-detail">{starterError}</p>
-            <div>
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                onClick={() => void loadStarters()}
-                disabled={startersLoading}
-              >
-                {startersLoading ? "Retrying..." : "Retry"}
-              </button>
-            </div>
-          </section>
-        )}
-        {route === "workspace" && activeBundle === null && starterError === null && (
-          <section className="legal-card">
-            <h1>Workspace</h1>
-            <p className="starter-meta" role="status" aria-live="polite">
-              Loading starter bundles...
-            </p>
-          </section>
-        )}
-        {route === "diff" && <SplitDiffDemo />}
-        {route === "settings" && me !== null && (
-          <SettingsView userAuditLogEnabled={me.features?.userAuditLogEnabled !== false} />
-        )}
-        {route === "settings" && me === null && (
-          <section className="legal-card">
-            <h1>Sign in required</h1>
-            <p>Sign in with a configured OAuth provider to manage settings, credits, and BYOK keys.</p>
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              onClick={() => navigate("overview")}
+        {route !== "overview" && (
+          <RouteErrorBoundary resetKey={route}>
+            <Suspense
+              fallback={
+                <p className="starter-meta" role="status" aria-live="polite">
+                  Loading view...
+                </p>
+              }
             >
-              Return to Overview
-            </button>
-          </section>
+              {route === "workspace" && activeBundle !== null && (
+                <WorkspaceView
+                  starters={starters}
+                  activeBundle={activeBundle}
+                  onSelectBundle={setActiveBundle}
+                  signedIn={me !== null}
+                  initialThreadId={launchThreadId}
+                  pendingTopic={pendingTopic}
+                  onSignInClick={() => setAuthMenuOpen(true)}
+                  onClearLaunchState={handleClearLaunchState}
+                  initialThreads={recentPaths}
+                  threadsLoaded={threadsLoaded}
+                  onThreadsLoaded={handleWorkspaceThreadsLoaded}
+                />
+              )}
+              {route === "workspace" && activeBundle === null && starterError !== null && (
+                <section className="starter-error-card" role="alert" aria-live="assertive">
+                  <h1>Unable to load starter bundles</h1>
+                  <p className="starter-error-detail">{starterError}</p>
+                  <div>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      onClick={() => void loadStarters()}
+                      disabled={startersLoading}
+                    >
+                      {startersLoading ? "Retrying..." : "Retry"}
+                    </button>
+                  </div>
+                </section>
+              )}
+              {route === "workspace" && activeBundle === null && starterError === null && (
+                <section className="legal-card">
+                  <h1>Workspace</h1>
+                  <p className="starter-meta" role="status" aria-live="polite">
+                    Loading starter bundles...
+                  </p>
+                </section>
+              )}
+              {route === "diff" && <SplitDiffDemo />}
+              {route === "settings" && me !== null && (
+                <SettingsView userAuditLogEnabled={me.features?.userAuditLogEnabled !== false} />
+              )}
+              {route === "settings" && me === null && (
+                <section className="legal-card">
+                  <h1>Sign in required</h1>
+                  <p>
+                    Sign in with a configured OAuth provider to manage settings, credits, and BYOK
+                    keys.
+                  </p>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() => navigate("overview")}
+                  >
+                    Return to Overview
+                  </button>
+                </section>
+              )}
+              {route === "admin" && me?.effectiveRole === "admin" && <AdminConsole />}
+              {route === "admin" && me?.effectiveRole !== "admin" && (
+                <section className="legal-card">
+                  <h1>Admin access required</h1>
+                  <p>
+                    {me?.previewRole === "user"
+                      ? "Exit View as User mode to access the Admin Console."
+                      : "Sign in with an administrator account to access the Admin Console."}
+                  </p>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() => navigate("overview")}
+                  >
+                    Return to Overview
+                  </button>
+                </section>
+              )}
+              {route === "privacy" && <LegalPages kind="privacy" />}
+              {route === "terms" && <LegalPages kind="terms" />}
+            </Suspense>
+          </RouteErrorBoundary>
         )}
-        {route === "admin" && me?.effectiveRole === "admin" && <AdminConsole />}
-        {route === "admin" && me?.effectiveRole !== "admin" && (
-          <section className="legal-card">
-            <h1>Admin access required</h1>
-            <p>
-              {me?.previewRole === "user"
-                ? "Exit View as User mode to access the Admin Console."
-                : "Sign in with an administrator account to access the Admin Console."}
-            </p>
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              onClick={() => navigate("overview")}
-            >
-              Return to Overview
-            </button>
-          </section>
-        )}
-        {route === "privacy" && <LegalPages kind="privacy" />}
-        {route === "terms" && <LegalPages kind="terms" />}
       </main>
 
       <footer className="footer">

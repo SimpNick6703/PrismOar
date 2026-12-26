@@ -22,8 +22,13 @@ function toValidDate(input: TimestampInput): Date | null {
   return date;
 }
 
+const MAX_DATE_TIME_CACHE_ENTRIES = 512;
+const dateTimeCache = new Map<number, string>();
+
 /**
  * Formats a timestamp in the viewer's local system timezone (no hardcoded UTC or offset).
+ * Caches formatted values by epoch milliseconds with a bounded FIFO cache to avoid
+ * repeated Intl.DateTimeFormat formatting during frequent UI re-renders.
  *
  * Example:
  * ```ts
@@ -32,7 +37,30 @@ function toValidDate(input: TimestampInput): Date | null {
  */
 export function formatLocalDateTime(input: TimestampInput): string {
   const date = toValidDate(input);
-  return date === null ? "--" : DATE_TIME_FORMATTER.format(date);
+  if (date === null) {
+    return "--";
+  }
+  const epochMs = date.getTime();
+  const cached = dateTimeCache.get(epochMs);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const formatted = DATE_TIME_FORMATTER.format(date);
+  if (dateTimeCache.size >= MAX_DATE_TIME_CACHE_ENTRIES) {
+    const oldestKey = dateTimeCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      dateTimeCache.delete(oldestKey);
+    }
+  }
+  dateTimeCache.set(epochMs, formatted);
+  return formatted;
+}
+
+/**
+ * Returns the current number of cached entries in the bounded formatLocalDateTime cache.
+ */
+export function getLocalDateTimeCacheSize(): number {
+  return dateTimeCache.size;
 }
 
 /**

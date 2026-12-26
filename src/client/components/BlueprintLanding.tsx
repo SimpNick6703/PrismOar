@@ -10,7 +10,7 @@ export interface RecentPathSummary {
 }
 
 interface BlueprintLandingProps {
-  readonly starters: readonly CartridgeBundle[];
+  readonly starters?: readonly CartridgeBundle[];
   readonly signedIn: boolean;
   readonly recentPaths: readonly RecentPathSummary[];
   readonly onStartCustomPath: (topic: string, mode: CartridgeBundle["mode"]) => void;
@@ -129,7 +129,7 @@ function buildSuggestions(
  * sign-in cue, and 3 clickable starter or personalized suggestions.
  */
 export function BlueprintLanding({
-  starters,
+  starters = [],
   signedIn,
   recentPaths,
   onStartCustomPath,

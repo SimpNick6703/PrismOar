@@ -1,4 +1,4 @@
-import { type ReactElement, type ReactNode } from "react";
+import { memo, type ReactElement, type ReactNode } from "react";
 
 interface SafeMarkdownProps {
   readonly text: string;
@@ -154,7 +154,7 @@ function isClosingFence(trimmedLine: string): boolean {
  * Formats headings, bold/italic text, inline code, fenced code blocks, tables,
  * bullet lists, ordered lists, and paragraphs using a stateful line-by-line parser.
  */
-export function SafeMarkdown({ text }: SafeMarkdownProps): ReactElement {
+export const SafeMarkdown = memo(function SafeMarkdown({ text }: SafeMarkdownProps): ReactElement {
   const lines = text.split(/\r?\n/);
   const blocks: ReactNode[] = [];
   let listItems: string[] = [];
@@ -331,4 +331,4 @@ export function SafeMarkdown({ text }: SafeMarkdownProps): ReactElement {
   flushLists("end");
 
   return <div className="md-prose">{blocks}</div>;
-}
+});

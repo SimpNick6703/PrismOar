@@ -107,7 +107,6 @@ describe("Route metadata, landmarks, and single h1 per view", () => {
   it("renders aria-pressed on BlueprintLanding mode pills", () => {
     const html = renderToStaticMarkup(
       createElement(BlueprintLanding, {
-        starters: [SAMPLE_BUNDLE],
         signedIn: false,
         recentPaths: [],
         onStartCustomPath: () => undefined,

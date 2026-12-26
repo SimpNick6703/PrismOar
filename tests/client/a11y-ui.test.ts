@@ -118,7 +118,6 @@ describe("BlueprintLanding suggestion list ARIA group", () => {
   it("adds role=group to div.suggestion-list with aria-label", () => {
     const html = renderToStaticMarkup(
       createElement(BlueprintLanding, {
-        starters: [],
         signedIn: false,
         recentPaths: [],
         onStartCustomPath: () => {},
