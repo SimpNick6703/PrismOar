@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ApiEnvelope } from "../../src/shared/api-envelope.js";
-import worker from "../../src/worker/index.js";
+import worker, { buildCspHeader } from "../../src/worker/index.js";
 
 function assertSecurityHeaders(res: Response): void {
   expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
@@ -111,5 +111,31 @@ describe("worker /api/health and shell guards", () => {
       }),
     );
     expect(res.headers.get("Access-Control-Allow-Origin")).toBeNull();
+  });
+
+  it("returns 405 with security headers and X-Request-Id for TRACK and CONNECT", async () => {
+    for (const method of ["TRACK", "CONNECT"] as const) {
+      const req = new Request("https://prismoar.example.com/api/health", { method: "GET" });
+      Object.defineProperty(req, "method", { value: method });
+      const res = await worker.fetch(req);
+      expect(res.status).toBe(405);
+      expect(res.headers.get("Allow")).toBe("GET, HEAD");
+      assertSecurityHeaders(res);
+      const body = (await res.json()) as ApiEnvelope<null>;
+      expect(body.responseCode).toBe("METHOD_NOT_ALLOWED");
+      expect(body.requestId).toBe(res.headers.get("X-Request-Id"));
+    }
+  });
+
+  it("returns cached default CSP when no extra origins are provided and joins custom origins", () => {
+    const defaultA = buildCspHeader();
+    const defaultB = buildCspHeader([]);
+    expect(defaultA).toBe(defaultB);
+    expect(defaultA).toContain("connect-src 'self';");
+
+    const custom = buildCspHeader(["https://api.example.com"]);
+    expect(custom).toContain("connect-src 'self' https://api.example.com;");
+    expect(custom).toContain("default-src 'self'");
+    expect(custom).toContain("form-action 'self'");
   });
 });
