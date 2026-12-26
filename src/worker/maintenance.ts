@@ -99,9 +99,11 @@ export async function syncWalBatch(
   return { syncedCount: rows.length };
 }
 
+const EXPIRED_RESERVATION_BATCH_LIMIT = 100;
+
 /**
  * Cleans expired short-lived auth states, sessions, 15d BYOK keys, idempotency keys,
- * and stale credit reservations.
+ * and stale credit reservations while reclaiming reserved_inr on credit_balances.
  */
 export async function expireTransientRecords(db: D1Database, nowMs = Date.now()): Promise<void> {
   await db.batch([
@@ -109,10 +111,70 @@ export async function expireTransientRecords(db: D1Database, nowMs = Date.now())
     db.prepare(`DELETE FROM sessions WHERE expires_at <= ?1`).bind(nowMs),
     db.prepare(`DELETE FROM byok_credentials WHERE expires_at <= ?1`).bind(nowMs),
     db.prepare(`DELETE FROM idempotency_keys WHERE expires_at <= ?1`).bind(nowMs),
-    db
-      .prepare(`UPDATE credit_reservations SET status = 'released' WHERE status = 'reserved' AND expires_at <= ?1`)
-      .bind(nowMs),
   ]);
+
+  const expiredRes = await db
+    .prepare(
+      `SELECT id, user_id, usage_date, estimated_inr
+       FROM credit_reservations
+       WHERE status = 'reserved' AND expires_at <= ?1
+       ORDER BY expires_at ASC
+       LIMIT ?2`,
+    )
+    .bind(nowMs, EXPIRED_RESERVATION_BATCH_LIMIT)
+    .all<{
+      id: string;
+      user_id: string;
+      usage_date: string;
+      estimated_inr: number;
+    }>();
+
+  const rows = expiredRes.results ?? [];
+  if (rows.length === 0) {
+    return;
+  }
+
+  const releaseResults = await db.batch(
+    rows.map((row) =>
+      db
+        .prepare(`UPDATE credit_reservations SET status = 'released' WHERE id = ?1 AND status = 'reserved'`)
+        .bind(row.id),
+    ),
+  );
+
+  const decrements = new Map<string, { readonly userId: string; readonly usageDate: string; amount: number }>();
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    const res = releaseResults[i];
+    if (row === undefined || (res?.meta.changes ?? 0) !== 1) {
+      continue;
+    }
+    const est = Number.isFinite(row.estimated_inr) && row.estimated_inr > 0 ? row.estimated_inr : 0;
+    if (est <= 0) {
+      continue;
+    }
+    const key = `${row.user_id}:${row.usage_date}`;
+    const existing = decrements.get(key);
+    if (existing !== undefined) {
+      existing.amount += est;
+    } else {
+      decrements.set(key, { userId: row.user_id, usageDate: row.usage_date, amount: est });
+    }
+  }
+
+  if (decrements.size > 0) {
+    await db.batch(
+      Array.from(decrements.values()).map((entry) =>
+        db
+          .prepare(
+            `UPDATE credit_balances
+             SET reserved_inr = ROUND(MAX(0, reserved_inr - ?1), 4), updated_at = ?2
+             WHERE user_id = ?3 AND usage_date = ?4`,
+          )
+          .bind(entry.amount, nowMs, entry.userId, entry.usageDate),
+      ),
+    );
+  }
 }
 
 /**
