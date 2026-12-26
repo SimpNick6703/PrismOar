@@ -1340,7 +1340,7 @@ export function registerWorkspaceRoutes(
 
     const threadRes = await auth.db
       .prepare(`UPDATE threads SET last_export_hash = ?1 WHERE id = ?2 AND user_id = ?3 AND expires_at > ?4`)
-      .bind(contentSha256, threadId, auth.session.userId, Date.now())
+      .bind(contentSha256, threadId, auth.session.userId, now)
       .run();
 
     if ((threadRes.meta.changes ?? 0) === 0) {

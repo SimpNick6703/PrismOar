@@ -3,7 +3,7 @@ import { CSRF_COOKIE, SESSION_COOKIE } from "../../src/worker/auth.js";
 import { sha256Hex } from "../../src/worker/crypto.js";
 import type { AppEnv } from "../../src/worker/env.js";
 import worker from "../../src/worker/index.js";
-import { createTestSqliteD1, type TestSqliteDb } from "./helpers/sqlite-d1.js";
+import { createSqliteD1Harness, type SqliteD1Harness } from "./helpers/sqlite-d1.js";
 
 const ORIGIN = "https://prismoar.example.com";
 
@@ -14,7 +14,7 @@ interface AuthContext {
   readonly env: AppEnv;
 }
 
-async function seedAuthenticatedUser(testDb: TestSqliteDb, userId = "usr_test_1"): Promise<AuthContext> {
+async function seedAuthenticatedUser(testDb: SqliteD1Harness, userId = "usr_test_1"): Promise<AuthContext> {
   const now = Date.now();
   const sessionToken = `sess_${userId}_token`;
   const csrfToken = `csrf_${userId}_token`;
@@ -72,7 +72,7 @@ function authedRequest(
 
 describe("workspace Git export hardening", () => {
   it("rejects unsafe paths and binary null bytes with 400 and inserts 0 exported_repos rows", async () => {
-    const testDb = createTestSqliteD1();
+    const testDb = createSqliteD1Harness();
     try {
       const auth = await seedAuthenticatedUser(testDb);
       const now = Date.now();
@@ -127,7 +127,7 @@ describe("workspace Git export hardening", () => {
   });
 
   it("atomically enforces the 5-per-24h export quota under concurrent requests and keeps no-op free", async () => {
-    const testDb = createTestSqliteD1({ queryDelayMs: 15 });
+    const testDb = createSqliteD1Harness({ statementDelayMs: 15 });
     try {
       const auth = await seedAuthenticatedUser(testDb);
       const now = Date.now();
@@ -193,7 +193,7 @@ describe("workspace Git export hardening", () => {
   });
 
   it("verifies pending export ownership, content hash, and hex headSha before updating last_export_hash", async () => {
-    const testDb = createTestSqliteD1();
+    const testDb = createSqliteD1Harness();
     try {
       const auth = await seedAuthenticatedUser(testDb);
       const now = Date.now();
@@ -289,7 +289,7 @@ describe("workspace Git export hardening", () => {
 
 describe("workspace thread expiry enforcement", () => {
   it("blocks GET, PATCH, search, turn, export-git/prepare, and export-git/head on expired threads while allowing re-import and DELETE", async () => {
-    const testDb = createTestSqliteD1();
+    const testDb = createSqliteD1Harness();
     try {
       const auth = await seedAuthenticatedUser(testDb);
       const now = Date.now();
