@@ -168,7 +168,7 @@ export function BlueprintLanding({
         ))}
       </div>
 
-      <div className="suggestion-list" aria-label="Suggested starting prompts">
+      <div className="suggestion-list" role="group" aria-label="Suggested starting prompts">
         {suggestions.map((item) => (
           <button
             key={item.key}

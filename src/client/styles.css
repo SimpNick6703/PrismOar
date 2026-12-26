@@ -13,12 +13,13 @@
   --accent: #4c8dff;
   --accent-soft: rgba(76, 141, 255, 0.14);
   --teal: #739a82;
-  --amber: #be8d58;
+  --amber: #d4a36d;
   --coral: #d94640;
   --sage: #3a9b30;
   --danger-soft: rgba(217, 70, 64, 0.14);
   --add-soft: rgba(58, 155, 48, 0.16);
-  --change-soft: rgba(190, 141, 88, 0.16);
+  --change-soft: rgba(212, 163, 109, 0.16);
+  --focus-ring: #7fb2ff;
   --shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
   --radius: 20px;
   --radius-sm: 6px;
@@ -38,16 +39,17 @@
   --border-strong: #b8b8c2;
   --text: #161619;
   --text-muted: #55555c;
-  --text-dim: #73737c;
+  --text-dim: #61616a;
   --accent: #2563eb;
   --accent-soft: rgba(37, 99, 235, 0.1);
   --teal: #3f6f52;
-  --amber: #9a6d3f;
+  --amber: #754e26;
   --coral: #b8322d;
   --sage: #2d7a25;
   --danger-soft: rgba(184, 50, 45, 0.1);
   --add-soft: rgba(45, 122, 37, 0.11);
-  --change-soft: rgba(154, 109, 63, 0.12);
+  --change-soft: rgba(117, 78, 38, 0.1);
+  --focus-ring: #1d4ed8;
   --shadow: 0 10px 26px rgba(22, 22, 25, 0.08);
 }
 
@@ -55,6 +57,11 @@
 *::before,
 *::after {
   box-sizing: border-box;
+}
+
+html {
+  scroll-padding-top: 120px;
+  scroll-padding-bottom: 84px;
 }
 
 html,
@@ -84,16 +91,53 @@ a {
   color: var(--accent);
 }
 
+:is(
+  a,
+  button,
+  input,
+  textarea,
+  select,
+  summary,
+  [tabindex],
+  [role="button"],
+  [data-map-node="true"]
+):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+@media (forced-colors: active) {
+  :is(
+    a,
+    button,
+    input,
+    textarea,
+    select,
+    summary,
+    [tabindex],
+    [role="button"],
+    [data-map-node="true"]
+  ):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}
+
 .app-shell {
   min-height: 100vh;
   display: flex;
   flex-direction: column;
 }
 
-.topbar {
+.app-header-stack {
   position: sticky;
   top: 0;
-  z-index: 20;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+}
+
+.topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -343,7 +387,9 @@ a {
 }
 
 .settings-grid {
+  display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
 }
 
 @media (max-width: 960px) {
@@ -784,15 +830,12 @@ a {
 }
 
 .view-as-ribbon {
-  position: sticky;
-  top: 0;
-  z-index: 40;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 12px;
   padding: 6px 16px;
-  background: var(--change-soft);
+  background: linear-gradient(var(--change-soft), var(--change-soft)), var(--bg-elev);
   border-bottom: 1px solid var(--amber);
   color: var(--text);
   font-family: var(--font-mono);
@@ -824,7 +867,7 @@ a {
   color: var(--text);
 }
 
-.credit-progress {
+.credit-meter {
   appearance: none;
   -webkit-appearance: none;
   width: 100%;
@@ -836,18 +879,22 @@ a {
   display: block;
 }
 
-.credit-progress::-webkit-progress-bar {
+.credit-meter::-webkit-meter-bar {
   background: var(--bg-inset);
+  border: 0;
   border-radius: 999px;
+  height: 100%;
 }
 
-.credit-progress::-webkit-progress-value {
+.credit-meter::-webkit-meter-optimum-value,
+.credit-meter::-webkit-meter-suboptimum-value,
+.credit-meter::-webkit-meter-even-less-good-value {
   background: var(--accent);
   border-radius: 999px;
   transition: width 180ms ease;
 }
 
-.credit-progress::-moz-progress-bar {
+.credit-meter::-moz-meter-bar {
   background: var(--accent);
   border-radius: 999px;
 }
@@ -915,18 +962,18 @@ a {
 }
 
 .home-prompt-shell:focus-within {
-  border-color: var(--accent);
+  border-color: var(--focus-ring);
 }
 
 .home-prompt-input {
   flex: 1;
   min-width: 0;
   border: 0;
-  outline: none;
   background: transparent;
   color: var(--text);
   font-size: 1rem;
   padding: 6px 0;
+  border-radius: 6px;
 }
 
 .home-send-btn {
@@ -1373,10 +1420,31 @@ a {
 }
 
 @media (max-width: 640px) {
+  .app-header-stack {
+    display: contents;
+  }
+
+  .view-as-ribbon {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+  }
+
   .topbar {
-    position: static;
+    position: relative;
     padding: 10px 14px;
     gap: 8px;
+  }
+
+  .auth-control {
+    position: static;
+  }
+
+  .auth-popover {
+    left: 14px;
+    right: 14px;
+    top: calc(100% + 4px);
+    min-width: 0;
   }
 
   .footer {
