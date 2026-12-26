@@ -9,6 +9,7 @@
  */
 export interface AppEnv {
   readonly APP_ORIGIN?: string;
+  readonly ALLOW_LOCAL_CORS?: string;
   readonly CREDENTIAL_ENCRYPTION_KEY?: string;
   readonly CREDENTIAL_KEY_VERSION?: string;
   readonly API_AUTH_SECRET?: string;

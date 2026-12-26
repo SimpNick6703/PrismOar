@@ -6,6 +6,7 @@ import {
   type ApiEnvelope,
 } from "../shared/api-envelope.js";
 import type { AppEnv } from "./env.js";
+import { isAllowedOrigin } from "./security.js";
 
 interface AppVariables {
   requestId: string;
@@ -52,6 +53,20 @@ function applySecurityHeaders(headers: Headers, requestId: string): void {
   headers.set("Content-Security-Policy", buildCspHeader());
 }
 
+function applyCorsHeaders(headers: Headers, origin: string | null, env: AppEnv): boolean {
+  if (origin === null) {
+    return false;
+  }
+  const allowLocal = env.ALLOW_LOCAL_CORS !== "false";
+  if (!isAllowedOrigin(origin, env.APP_ORIGIN ?? "", allowLocal)) {
+    return false;
+  }
+  headers.set("Access-Control-Allow-Origin", origin);
+  headers.set("Access-Control-Allow-Credentials", "true");
+  headers.set("Vary", "Origin");
+  return true;
+}
+
 function jsonResponse<TData>(
   requestId: string,
   payload: ApiEnvelope<TData>,
@@ -78,8 +93,33 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
   app.use("*", async (c: AppContext, next: () => Promise<void>) => {
     const requestId = resolveRequestId(c.req.header("X-Request-Id") ?? null);
     c.set("requestId", requestId);
+    const origin = c.req.header("Origin") ?? null;
+
+    if (c.req.method.toUpperCase() === "OPTIONS") {
+      const headers = new Headers();
+      applySecurityHeaders(headers, requestId);
+      const allowed = applyCorsHeaders(headers, origin, c.env);
+      if (!allowed) {
+        return jsonResponse<null>(
+          requestId,
+          errorEnvelope({
+            requestId,
+            statusCode: 403,
+            responseCode: "CORS_ORIGIN_DENIED",
+            message: "Origin is not allowed.",
+            retryable: false,
+          }),
+        );
+      }
+      headers.set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
+      headers.set("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token, X-Request-Id, Idempotency-Key, Authorization");
+      headers.set("Access-Control-Max-Age", "600");
+      return new Response(null, { status: 204, headers });
+    }
+
     await next();
     applySecurityHeaders(c.res.headers, requestId);
+    applyCorsHeaders(c.res.headers, origin, c.env);
   });
 
   app.all("/api/health", (c: AppContext) => {
