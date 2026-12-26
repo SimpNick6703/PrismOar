@@ -24,4 +24,4 @@ PrismOar brings structure to learning:
 
 ## License
 
-MIT License (license file will be added during initial scaffold).
+MIT License ([LICENSE](LICENSE)).
