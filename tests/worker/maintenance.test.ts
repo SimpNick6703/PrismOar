@@ -1,9 +1,154 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   PostgresHttpSink,
   type WalOutboxRow,
 } from "../../src/worker/archive/archive-sink.js";
+import { encryptWithAad } from "../../src/worker/crypto.js";
+import worker from "../../src/worker/index.js";
 import { computeBackoffMs } from "../../src/worker/maintenance.js";
+
+const TEST_ENC_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+interface MockScheduledDbState {
+  readonly settings: Map<string, string>;
+  readonly secrets: Map<string, { ciphertext: string; iv: string }>;
+  readonly walOutbox: Array<{
+    seq: number;
+    table_name: string;
+    row_pk: string;
+    op: "UPSERT" | "DELETE";
+    payload_json: string;
+    created_at: number;
+    synced_at: number | null;
+    sync_attempts: number;
+    last_error: string | null;
+  }>;
+  syncState: {
+    last_synced_seq: number;
+    last_success_at: number | null;
+    last_attempt_at: number | null;
+    last_error: string | null;
+  };
+}
+
+function createScheduledMockDb(state: MockScheduledDbState): D1Database {
+  const executeStatement = async (
+    sql: string,
+    params: readonly unknown[],
+  ): Promise<{ results: unknown[]; meta: { changes: number } }> => {
+    const normalized = sql.replace(/\s+/g, " ").trim();
+    if (normalized.startsWith("SELECT value_json FROM app_settings WHERE key =")) {
+      const key = String(params[0] ?? "");
+      const valueJson = state.settings.get(key);
+      return {
+        results: valueJson !== undefined ? [{ value_json: valueJson }] : [],
+        meta: { changes: 0 },
+      };
+    }
+    if (normalized.startsWith("SELECT ciphertext, iv FROM encrypted_secrets WHERE key =")) {
+      const key = String(params[0] ?? "");
+      const row = state.secrets.get(key);
+      return {
+        results: row !== undefined ? [row] : [],
+        meta: { changes: 0 },
+      };
+    }
+    if (normalized.startsWith("SELECT seq, table_name, row_pk, op, payload_json, created_at FROM wal_outbox")) {
+      const limit = Number(params[0] ?? 50);
+      const pending = state.walOutbox
+        .filter((row) => row.synced_at === null)
+        .slice(0, limit);
+      return { results: pending, meta: { changes: 0 } };
+    }
+    if (normalized.startsWith("UPDATE wal_outbox SET synced_at =")) {
+      const nowMs = Number(params[0] ?? 0);
+      const upToSeq = Number(params[1] ?? 0);
+      let changes = 0;
+      for (const row of state.walOutbox) {
+        if (row.synced_at === null && row.seq <= upToSeq) {
+          row.synced_at = nowMs;
+          row.last_error = null;
+          changes += 1;
+        }
+      }
+      return { results: [], meta: { changes } };
+    }
+    if (normalized.startsWith("UPDATE wal_outbox SET sync_attempts =")) {
+      const errMsg = String(params[0] ?? "");
+      const upToSeq = Number(params[1] ?? 0);
+      let changes = 0;
+      for (const row of state.walOutbox) {
+        if (row.synced_at === null && row.seq <= upToSeq) {
+          row.sync_attempts += 1;
+          row.last_error = errMsg;
+          changes += 1;
+        }
+      }
+      return { results: [], meta: { changes } };
+    }
+    if (normalized.startsWith("UPDATE wal_sync_state SET last_synced_seq =")) {
+      const upToSeq = Number(params[0] ?? 0);
+      const nowMs = Number(params[1] ?? 0);
+      state.syncState = {
+        last_synced_seq: Math.max(state.syncState.last_synced_seq, upToSeq),
+        last_success_at: nowMs,
+        last_attempt_at: nowMs,
+        last_error: null,
+      };
+      return { results: [], meta: { changes: 1 } };
+    }
+    if (normalized.startsWith("UPDATE wal_sync_state SET last_attempt_at =")) {
+      const nowMs = Number(params[0] ?? 0);
+      const errMsg = String(params[1] ?? "");
+      state.syncState = {
+        ...state.syncState,
+        last_attempt_at: nowMs,
+        last_error: errMsg,
+      };
+      return { results: [], meta: { changes: 1 } };
+    }
+    return { results: [], meta: { changes: 0 } };
+  };
+
+  interface BoundStmt {
+    readonly sql: string;
+    readonly params: readonly unknown[];
+  }
+
+  const makePrepared = (sql: string, params: readonly unknown[] = []): D1PreparedStatement => {
+    const stmt: Record<string, unknown> = {
+      sql,
+      params,
+      bind: (...bound: unknown[]) => makePrepared(sql, bound),
+      first: async () => {
+        const res = await executeStatement(sql, params);
+        return res.results[0] ?? null;
+      },
+      all: async () => {
+        const res = await executeStatement(sql, params);
+        return { success: true, results: res.results, meta: res.meta };
+      },
+      run: async () => {
+        const res = await executeStatement(sql, params);
+        return { success: true, results: res.results, meta: res.meta };
+      },
+    };
+    return stmt as unknown as D1PreparedStatement;
+  };
+
+  return {
+    prepare: (sql: string) => makePrepared(sql),
+    batch: async (stmts: readonly D1PreparedStatement[]) => {
+      const out = [];
+      for (const s of stmts) {
+        const raw = s as unknown as BoundStmt;
+        const res = await executeStatement(raw.sql, raw.params);
+        out.push({ success: true, results: res.results, meta: res.meta });
+      }
+      return out as unknown as D1Result[];
+    },
+  } as unknown as D1Database;
+}
 
 describe("maintenance backoff", () => {
   it("computes exponential retry backoff starting at 5s and capping at 300s", () => {
@@ -47,7 +192,7 @@ describe("PostgresHttpSink", () => {
   it("returns ok: false on upstream outage without throwing", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response("down", { status: 503 }));
     const sink = new PostgresHttpSink(
-      { endpointUrl: "https://archive.example.com/wal" },
+      { endpointUrl: "https://archive.example.com/wal", authToken: "sink-token" },
       fetchMock,
     );
     const result = await sink.pushBatch([
@@ -62,5 +207,182 @@ describe("PostgresHttpSink", () => {
     ]);
     expect(result.ok).toBe(false);
     expect(result.error).toContain("503");
+  });
+
+  it("fails closed without invoking fetch when authToken is missing or blank", async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    for (const authToken of [undefined, "", "   "]) {
+      const sink = new PostgresHttpSink(
+        { endpointUrl: "https://archive.example.com/wal", authToken },
+        fetchMock,
+      );
+      const result = await sink.pushBatch([
+        {
+          seq: 2,
+          tableName: "audit_logs",
+          rowPk: "aud_2",
+          op: "UPSERT",
+          payloadJson: "{}",
+          createdAt: 1700000000000,
+        },
+      ]);
+      expect(result.ok).toBe(false);
+      expect(result.error).toContain("auth token");
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("worker.scheduled WAL archive authentication", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const makeScheduledContext = () => {
+    const pending: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil: (promise: Promise<unknown>) => {
+        pending.push(promise);
+      },
+      passThroughOnException: () => {},
+    } as unknown as ExecutionContext;
+    const controller = {
+      cron: "*/5 * * * *",
+      scheduledTime: 1700000000000,
+      noRetry: () => {},
+    } as unknown as ScheduledController;
+    return { ctx, controller, drain: () => Promise.all(pending) };
+  };
+
+  it("decrypts postgres_sync.auth_token from encrypted_secrets and attaches Authorization Bearer header", async () => {
+    const encrypted = await encryptWithAad(
+      "secret-wal-token-from-db",
+      TEST_ENC_KEY,
+      "postgres_sync.auth_token",
+    );
+    const state: MockScheduledDbState = {
+      settings: new Map<string, string>([
+        ["postgres_sync.mode", JSON.stringify("http")],
+        ["postgres_sync.http_endpoint", JSON.stringify("https://archive.example.com/wal")],
+      ]),
+      secrets: new Map([["postgres_sync.auth_token", encrypted]]),
+      walOutbox: [
+        {
+          seq: 10,
+          table_name: "audit_logs",
+          row_pk: "aud_10",
+          op: "UPSERT",
+          payload_json: '{"id":"aud_10"}',
+          created_at: 1700000000000,
+          synced_at: null,
+          sync_attempts: 0,
+          last_error: null,
+        },
+      ],
+      syncState: { last_synced_seq: 0, last_success_at: null, last_attempt_at: null, last_error: null },
+    };
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      expect(String(url)).toBe("https://archive.example.com/wal");
+      const headers = new Headers(init?.headers);
+      expect(headers.get("Authorization")).toBe("Bearer secret-wal-token-from-db");
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const { ctx, controller, drain } = makeScheduledContext();
+    await worker.scheduled(
+      controller,
+      { DB: createScheduledMockDb(state), CREDENTIAL_ENCRYPTION_KEY: TEST_ENC_KEY },
+      ctx,
+    );
+    await drain();
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(state.walOutbox[0]?.synced_at).not.toBeNull();
+    expect(state.syncState.last_synced_seq).toBe(10);
+  });
+
+  it("falls back to env.POSTGRES_SYNC_AUTH_TOKEN when encrypted_secrets has no token", async () => {
+    const state: MockScheduledDbState = {
+      settings: new Map<string, string>([
+        ["postgres_sync.mode", JSON.stringify("http")],
+        ["postgres_sync.http_endpoint", JSON.stringify("https://archive.example.com/wal")],
+      ]),
+      secrets: new Map(),
+      walOutbox: [
+        {
+          seq: 11,
+          table_name: "audit_logs",
+          row_pk: "aud_11",
+          op: "UPSERT",
+          payload_json: '{"id":"aud_11"}',
+          created_at: 1700000000000,
+          synced_at: null,
+          sync_attempts: 0,
+          last_error: null,
+        },
+      ],
+      syncState: { last_synced_seq: 0, last_success_at: null, last_attempt_at: null, last_error: null },
+    };
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get("Authorization")).toBe("Bearer verify-wal-sync-marker-token");
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const { ctx, controller, drain } = makeScheduledContext();
+    await worker.scheduled(
+      controller,
+      {
+        DB: createScheduledMockDb(state),
+        CREDENTIAL_ENCRYPTION_KEY: TEST_ENC_KEY,
+        POSTGRES_SYNC_AUTH_TOKEN: "verify-wal-sync-marker-token",
+      },
+      ctx,
+    );
+    await drain();
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(state.walOutbox[0]?.synced_at).not.toBeNull();
+  });
+
+  it("fails closed without calling fetch when HTTP mode has no auth token configured", async () => {
+    const state: MockScheduledDbState = {
+      settings: new Map<string, string>([
+        ["postgres_sync.mode", JSON.stringify("http")],
+        ["postgres_sync.http_endpoint", JSON.stringify("https://archive.example.com/wal")],
+      ]),
+      secrets: new Map(),
+      walOutbox: [
+        {
+          seq: 12,
+          table_name: "audit_logs",
+          row_pk: "aud_12",
+          op: "UPSERT",
+          payload_json: '{"id":"aud_12"}',
+          created_at: 1700000000000,
+          synced_at: null,
+          sync_attempts: 0,
+          last_error: null,
+        },
+      ],
+      syncState: { last_synced_seq: 0, last_success_at: null, last_attempt_at: null, last_error: null },
+    };
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    const { ctx, controller, drain } = makeScheduledContext();
+    await worker.scheduled(
+      controller,
+      { DB: createScheduledMockDb(state), CREDENTIAL_ENCRYPTION_KEY: TEST_ENC_KEY },
+      ctx,
+    );
+    await drain();
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(state.walOutbox[0]?.synced_at).toBeNull();
+    expect(state.walOutbox[0]?.sync_attempts).toBe(1);
+    expect(state.syncState.last_error).toContain("auth token");
   });
 });

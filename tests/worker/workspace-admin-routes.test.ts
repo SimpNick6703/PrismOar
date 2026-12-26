@@ -1,6 +1,80 @@
 import { describe, expect, it } from "vitest";
 import { parseApiEnvelope, parseArray, parseFiniteNumber, parseRecord, parseString, isNullableString } from "../../src/shared/runtime-guards.js";
+import type { ApiEnvelope } from "../../src/shared/api-envelope.js";
+import { sha256Hex } from "../../src/worker/crypto.js";
 import worker from "../../src/worker/index.js";
+import { createSqliteD1Harness } from "./helpers/sqlite-d1.js";
+
+const TEST_ORIGIN = "https://prismoar.example.com";
+
+interface AuthTestFixture {
+  readonly sessionToken: string;
+  readonly csrfToken: string;
+}
+
+async function seedAuthenticatedUser(
+  db: D1Database,
+  userId: string,
+  identities: readonly { readonly provider: string; readonly providerUserId: string }[],
+  admins: readonly { readonly provider: string; readonly providerUserId: string }[] = [],
+): Promise<AuthTestFixture> {
+  const now = Date.now();
+  const sessionToken = `session_token_${userId}_0123456789`;
+  const csrfToken = `csrf_token_${userId}_0123456789`;
+  const [sessionHash, csrfHash] = await Promise.all([
+    sha256Hex(sessionToken),
+    sha256Hex(csrfToken),
+  ]);
+
+  await db
+    .prepare(
+      `INSERT INTO users (id, display_name, avatar_url, created_at, updated_at)
+       VALUES (?1, ?2, NULL, ?3, ?3)`,
+    )
+    .bind(userId, `User ${userId}`, now)
+    .run();
+
+  for (const ident of identities) {
+    await db
+      .prepare(
+        `INSERT INTO user_identities (provider, provider_user_id, user_id, created_at)
+         VALUES (?1, ?2, ?3, ?4)`,
+      )
+      .bind(ident.provider, ident.providerUserId, userId, now)
+      .run();
+  }
+
+  for (const admin of admins) {
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO admin_allowlist (provider, provider_user_id, note, added_by, created_at)
+         VALUES (?1, ?2, 'test', 'test', ?3)`,
+      )
+      .bind(admin.provider, admin.providerUserId, now)
+      .run();
+  }
+
+  await db
+    .prepare(
+      `INSERT INTO sessions (token_hash, user_id, csrf_hash, expires_at, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5)`,
+    )
+    .bind(sessionHash, userId, csrfHash, now + 3_600_000, now)
+    .run();
+
+  return { sessionToken, csrfToken };
+}
+
+function buildDeleteRequest(path: string, creds: AuthTestFixture): Request {
+  return new Request(`${TEST_ORIGIN}${path}`, {
+    method: "DELETE",
+    headers: {
+      Origin: TEST_ORIGIN,
+      Cookie: `__Host-session=${creds.sessionToken}; __Host-csrf=${creds.csrfToken}`,
+      "X-CSRF-Token": creds.csrfToken,
+    },
+  });
+}
 
 function createAdminMockDb(): D1Database {
   const prepare = (sql: string): D1PreparedStatement => {
@@ -207,5 +281,226 @@ describe("workspace & admin route protection", () => {
     expect(adminsEnv?.success).toBe(true);
     expect(adminsEnv?.data?.[0]?.provider).toBe("discord");
     expect(adminsEnv?.data?.[0]?.provider_user_id).toBe("12345");
+  });
+});
+
+describe("atomic last-admin and last-identity delete guards", () => {
+  it("prevents concurrent DELETE /api/admin/admins requests from removing the last admin", async () => {
+    const harness = createSqliteD1Harness({ statementDelayMs: 15 });
+    try {
+      const creds = await seedAuthenticatedUser(
+        harness.db,
+        "usr_admin_race",
+        [{ provider: "github", providerUserId: "admin1" }],
+        [
+          { provider: "github", providerUserId: "admin1" },
+          { provider: "github", providerUserId: "admin2" },
+        ],
+      );
+      const env = {
+        DB: harness.db,
+        APP_ORIGIN: TEST_ORIGIN,
+        ENVIRONMENT: "production",
+      };
+
+      const [res1, res2] = await Promise.all([
+        worker.fetch(buildDeleteRequest("/api/admin/admins/github/admin1", creds), env),
+        worker.fetch(buildDeleteRequest("/api/admin/admins/github/admin2", creds), env),
+      ]);
+
+      const statuses = [res1.status, res2.status].sort((a, b) => a - b);
+      expect(statuses).toEqual([200, 400]);
+
+      const failedRes = res1.status === 400 ? res1 : res2;
+      const failedBody = (await failedRes.json()) as ApiEnvelope<null>;
+      expect(failedBody.responseCode).toBe("CANNOT_REMOVE_LAST_ADMIN");
+
+      const remaining = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM admin_allowlist")
+        .get() as { cnt: number };
+      expect(remaining.cnt).toBe(1);
+
+      const auditRows = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'admin.remove'")
+        .get() as { cnt: number };
+      expect(auditRows.cnt).toBe(1);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("returns 404 ADMIN_NOT_FOUND without audit log when deleting a nonexistent admin", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      const creds = await seedAuthenticatedUser(
+        harness.db,
+        "usr_admin_missing",
+        [{ provider: "github", providerUserId: "admin1" }],
+        [
+          { provider: "github", providerUserId: "admin1" },
+          { provider: "github", providerUserId: "admin2" },
+        ],
+      );
+      const env = {
+        DB: harness.db,
+        APP_ORIGIN: TEST_ORIGIN,
+        ENVIRONMENT: "production",
+      };
+
+      const res = await worker.fetch(
+        buildDeleteRequest("/api/admin/admins/github/nonexistent", creds),
+        env,
+      );
+      expect(res.status).toBe(404);
+      const body = (await res.json()) as ApiEnvelope<null>;
+      expect(body.responseCode).toBe("ADMIN_NOT_FOUND");
+
+      const auditRows = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'admin.remove'")
+        .get() as { cnt: number };
+      expect(auditRows.cnt).toBe(0);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("returns 404 ADMIN_NOT_FOUND when deleting a nonexistent admin even if only 1 admin exists", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      const creds = await seedAuthenticatedUser(
+        harness.db,
+        "usr_admin_single_missing",
+        [{ provider: "github", providerUserId: "only_admin" }],
+        [{ provider: "github", providerUserId: "only_admin" }],
+      );
+      const env = {
+        DB: harness.db,
+        APP_ORIGIN: TEST_ORIGIN,
+        ENVIRONMENT: "production",
+      };
+
+      const res = await worker.fetch(
+        buildDeleteRequest("/api/admin/admins/github/nonexistent", creds),
+        env,
+      );
+      expect(res.status).toBe(404);
+      const body = (await res.json()) as ApiEnvelope<null>;
+      expect(body.responseCode).toBe("ADMIN_NOT_FOUND");
+
+      const remaining = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM admin_allowlist")
+        .get() as { cnt: number };
+      expect(remaining.cnt).toBe(1);
+
+      const auditRows = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'admin.remove'")
+        .get() as { cnt: number };
+      expect(auditRows.cnt).toBe(0);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("prevents concurrent DELETE /api/me/identities requests from unlinking the last identity", async () => {
+    const harness = createSqliteD1Harness({ statementDelayMs: 15 });
+    try {
+      const creds = await seedAuthenticatedUser(harness.db, "usr_ident_race", [
+        { provider: "github", providerUserId: "gh_1" },
+        { provider: "discord", providerUserId: "dc_1" },
+      ]);
+      const env = {
+        DB: harness.db,
+        APP_ORIGIN: TEST_ORIGIN,
+        ENVIRONMENT: "production",
+      };
+
+      const [res1, res2] = await Promise.all([
+        worker.fetch(buildDeleteRequest("/api/me/identities/github", creds), env),
+        worker.fetch(buildDeleteRequest("/api/me/identities/discord", creds), env),
+      ]);
+
+      const statuses = [res1.status, res2.status].sort((a, b) => a - b);
+      expect(statuses).toEqual([200, 400]);
+
+      const failedRes = res1.status === 400 ? res1 : res2;
+      const failedBody = (await failedRes.json()) as ApiEnvelope<null>;
+      expect(failedBody.responseCode).toBe("CANNOT_UNLINK_LAST_IDENTITY");
+
+      const remaining = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM user_identities WHERE user_id = 'usr_ident_race'")
+        .get() as { cnt: number };
+      expect(remaining.cnt).toBe(1);
+
+      const auditRows = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'identity.unlink'")
+        .get() as { cnt: number };
+      expect(auditRows.cnt).toBe(1);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("returns 404 IDENTITY_NOT_FOUND without audit log when unlinking a provider not linked", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      const creds = await seedAuthenticatedUser(harness.db, "usr_ident_missing", [
+        { provider: "github", providerUserId: "gh_1" },
+        { provider: "discord", providerUserId: "dc_1" },
+      ]);
+      const env = {
+        DB: harness.db,
+        APP_ORIGIN: TEST_ORIGIN,
+        ENVIRONMENT: "production",
+      };
+
+      const res = await worker.fetch(
+        buildDeleteRequest("/api/me/identities/google", creds),
+        env,
+      );
+      expect(res.status).toBe(404);
+      const body = (await res.json()) as ApiEnvelope<null>;
+      expect(body.responseCode).toBe("IDENTITY_NOT_FOUND");
+
+      const auditRows = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'identity.unlink'")
+        .get() as { cnt: number };
+      expect(auditRows.cnt).toBe(0);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("returns 404 IDENTITY_NOT_FOUND when unlinking a provider not linked even if only 1 identity exists", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      const creds = await seedAuthenticatedUser(harness.db, "usr_ident_single_missing", [
+        { provider: "github", providerUserId: "gh_only" },
+      ]);
+      const env = {
+        DB: harness.db,
+        APP_ORIGIN: TEST_ORIGIN,
+        ENVIRONMENT: "production",
+      };
+
+      const res = await worker.fetch(
+        buildDeleteRequest("/api/me/identities/google", creds),
+        env,
+      );
+      expect(res.status).toBe(404);
+      const body = (await res.json()) as ApiEnvelope<null>;
+      expect(body.responseCode).toBe("IDENTITY_NOT_FOUND");
+
+      const remaining = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM user_identities WHERE user_id = 'usr_ident_single_missing'")
+        .get() as { cnt: number };
+      expect(remaining.cnt).toBe(1);
+
+      const auditRows = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'identity.unlink'")
+        .get() as { cnt: number };
+      expect(auditRows.cnt).toBe(0);
+    } finally {
+      harness.close();
+    }
   });
 });

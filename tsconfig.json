@@ -17,5 +17,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["src/client", "src/shared", "tests", "worker-configuration.d.ts"]
+  "include": ["src/client", "src/shared"]
 }

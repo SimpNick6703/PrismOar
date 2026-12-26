@@ -6,10 +6,12 @@ import {
   parseCookieHeader,
   parseInitialAdminIdentities,
   readOAuthConfigsFromEnv,
+  seedInitialAdmins,
 } from "../../src/worker/auth.js";
 import { discordAuthProvider } from "../../src/worker/providers/auth/discord.js";
 import type { ApiEnvelope } from "../../src/shared/api-envelope.js";
 import worker from "../../src/worker/index.js";
+import { createSqliteD1Harness } from "./helpers/sqlite-d1.js";
 
 const BASE_ENV = {
   APP_ORIGIN: "https://prismoar.simpnick6703.dpdns.org",
@@ -127,6 +129,7 @@ describe("exchangeOAuthCode runtime JSON validation", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it("throws a descriptive error when token endpoint returns non-object JSON", async () => {
@@ -167,5 +170,264 @@ describe("exchangeOAuthCode runtime JSON validation", () => {
     await expect(
       exchangeOAuthCode(discordAuthProvider, oauthConfig, "code-123", "verifier-123"),
     ).rejects.toThrow("OAuth provider returned a non-object profile response.");
+  });
+});
+
+interface SessionCreds {
+  readonly session: string;
+  readonly csrf: string;
+}
+
+function extractSetCookies(res: Response): Map<string, string> {
+  const result = new Map<string, string>();
+  const getSetCookie = (res.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
+  const rawCookies = typeof getSetCookie === "function" ? getSetCookie.call(res.headers) : [];
+  for (const raw of rawCookies) {
+    const firstPart = raw.split(";")[0] ?? "";
+    const eq = firstPart.indexOf("=");
+    if (eq > 0) {
+      result.set(firstPart.slice(0, eq).trim(), firstPart.slice(eq + 1).trim());
+    }
+  }
+  return result;
+}
+
+async function performGitHubOAuthLogin(
+  env: typeof BASE_ENV & { readonly DB: D1Database },
+  code: string,
+): Promise<{ readonly callbackRes: Response; readonly creds: SessionCreds | null }> {
+  const loginRes = await worker.fetch(
+    new Request(`${env.APP_ORIGIN}/auth/github/login`),
+    env,
+  );
+  expect(loginRes.status).toBe(302);
+  const location = loginRes.headers.get("Location") ?? "";
+  const authorizeUrl = new URL(location);
+  const state = authorizeUrl.searchParams.get("state") ?? "";
+  expect(state.length).toBeGreaterThan(0);
+
+  const loginCookies = extractSetCookies(loginRes);
+  const stateCookie = loginCookies.get("__Host-oauth-state") ?? "";
+  expect(stateCookie).toBe(state);
+
+  const callbackRes = await worker.fetch(
+    new Request(
+      `${env.APP_ORIGIN}/auth/github/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+      {
+        headers: {
+          Cookie: `__Host-oauth-state=${stateCookie}`,
+        },
+      },
+    ),
+    env,
+  );
+
+  const callbackCookies = extractSetCookies(callbackRes);
+  const session = callbackCookies.get("__Host-session");
+  const csrf = callbackCookies.get("__Host-csrf");
+  const creds =
+    session !== undefined && csrf !== undefined ? { session, csrf } : null;
+  return { callbackRes, creds };
+}
+
+describe("one-time bootstrap admin seeding", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("does not re-insert a revoked bootstrap admin on subsequent OAuth logins", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      const env = {
+        ...BASE_ENV,
+        DB: harness.db,
+        INITIAL_ADMIN_IDENTITIES: "github:1001,github:1002",
+      };
+
+      const usersByCode = new Map<string, { readonly id: number; readonly login: string }>([
+        ["code-1001", { id: 1001, login: "admin1001" }],
+        ["code-1002", { id: 1002, login: "admin1002" }],
+        ["code-9999", { id: 9999, login: "user9999" }],
+      ]);
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+          const url = String(input);
+          if (url.includes("github.com/login/oauth/access_token")) {
+            const params = new URLSearchParams(String(init?.body ?? ""));
+            const code = params.get("code") ?? "";
+            return new Response(JSON.stringify({ access_token: `tok_${code}` }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          if (url.includes("api.github.com/user")) {
+            const headers = new Headers(init?.headers);
+            const authHeader = headers.get("Authorization") ?? "";
+            const code = authHeader.replace(/^Bearer tok_/, "");
+            const profile = usersByCode.get(code);
+            if (profile === undefined) {
+              return new Response("not found", { status: 404 });
+            }
+            return new Response(
+              JSON.stringify({ id: profile.id, login: profile.login, name: profile.login }),
+              {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              },
+            );
+          }
+          return new Response("unexpected fetch", { status: 500 });
+        }),
+      );
+
+      const login1001 = await performGitHubOAuthLogin(env, "code-1001");
+      expect(login1001.callbackRes.status).toBe(302);
+      expect(login1001.creds).not.toBeNull();
+
+      const login1002 = await performGitHubOAuthLogin(env, "code-1002");
+      expect(login1002.callbackRes.status).toBe(302);
+      expect(login1002.creds).not.toBeNull();
+
+      const creds1001 = login1001.creds as SessionCreds;
+      const creds1002 = login1002.creds as SessionCreds;
+
+      const revokeRes = await worker.fetch(
+        new Request(`${env.APP_ORIGIN}/api/admin/admins/github/1001`, {
+          method: "DELETE",
+          headers: {
+            Origin: env.APP_ORIGIN,
+            Cookie: `__Host-session=${creds1002.session}; __Host-csrf=${creds1002.csrf}`,
+            "X-CSRF-Token": creds1002.csrf,
+          },
+        }),
+        env,
+      );
+      expect(revokeRes.status).toBe(200);
+      const revokeBody = (await revokeRes.json()) as ApiEnvelope<{ removed: boolean }>;
+      expect(revokeBody.data?.removed).toBe(true);
+
+      const adminsCheckBefore = await worker.fetch(
+        new Request(`${env.APP_ORIGIN}/api/admin/admins`, {
+          headers: {
+            Cookie: `__Host-session=${creds1001.session}`,
+          },
+        }),
+        env,
+      );
+      expect(adminsCheckBefore.status).toBe(403);
+
+      const login9999 = await performGitHubOAuthLogin(env, "code-9999");
+      expect(login9999.callbackRes.status).toBe(302);
+
+      const allowlistRow = harness.sqlite
+        .prepare(
+          "SELECT provider, provider_user_id FROM admin_allowlist WHERE provider = ? AND provider_user_id = ?",
+        )
+        .get("github", "1001");
+      expect(allowlistRow).toBeUndefined();
+
+      const adminsCheckAfter = await worker.fetch(
+        new Request(`${env.APP_ORIGIN}/api/admin/admins`, {
+          headers: {
+            Cookie: `__Host-session=${creds1001.session}`,
+          },
+        }),
+        env,
+      );
+      expect(adminsCheckAfter.status).toBe(403);
+
+      const viewAsAfter = await worker.fetch(
+        new Request(`${env.APP_ORIGIN}/api/admin/view-as`, {
+          method: "POST",
+          headers: {
+            Origin: env.APP_ORIGIN,
+            "Content-Type": "application/json",
+            Cookie: `__Host-session=${creds1001.session}; __Host-csrf=${creds1001.csrf}`,
+            "X-CSRF-Token": creds1001.csrf,
+          },
+          body: JSON.stringify({ role: "user" }),
+        }),
+        env,
+      );
+      expect(viewAsAfter.status).toBe(403);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("defers bootstrap seeding until OAuth code exchange succeeds", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      const env = {
+        ...BASE_ENV,
+        DB: harness.db,
+        INITIAL_ADMIN_IDENTITIES: "github:1001",
+      };
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn<typeof fetch>().mockResolvedValue(new Response("upstream error", { status: 500 })),
+      );
+
+      const failed = await performGitHubOAuthLogin(env, "bad-code");
+      expect(failed.callbackRes.status).toBe(502);
+
+      const adminCount = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM admin_allowlist")
+        .get() as { cnt: number };
+      expect(adminCount.cnt).toBe(0);
+
+      const sentinel = harness.sqlite
+        .prepare("SELECT key FROM app_settings WHERE key = 'auth.initial_admins_seeded'")
+        .get();
+      expect(sentinel).toBeUndefined();
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("does not mark bootstrap seeded when INITIAL_ADMIN_IDENTITIES is empty", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      await seedInitialAdmins(harness.db, undefined);
+      await seedInitialAdmins(harness.db, "   ");
+
+      const sentinel = harness.sqlite
+        .prepare("SELECT key FROM app_settings WHERE key = 'auth.initial_admins_seeded'")
+        .get();
+      expect(sentinel).toBeUndefined();
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("marks sentinel without re-inserting bootstrap admins when admin_allowlist already has rows", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      harness.sqlite
+        .prepare(
+          `INSERT INTO admin_allowlist (provider, provider_user_id, note, added_by, created_at)
+           VALUES ('github', '1002', 'existing', 'admin', 1700000000000)`,
+        )
+        .run();
+
+      await seedInitialAdmins(harness.db, "github:1001,github:1002");
+
+      const revokedRow = harness.sqlite
+        .prepare(
+          "SELECT provider, provider_user_id FROM admin_allowlist WHERE provider = 'github' AND provider_user_id = '1001'",
+        )
+        .get();
+      expect(revokedRow).toBeUndefined();
+
+      const sentinel = harness.sqlite
+        .prepare("SELECT value_json FROM app_settings WHERE key = 'auth.initial_admins_seeded'")
+        .get() as { value_json: string } | undefined;
+      expect(sentinel?.value_json).toBe("true");
+    } finally {
+      harness.close();
+    }
   });
 });

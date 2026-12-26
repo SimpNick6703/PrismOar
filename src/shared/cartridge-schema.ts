@@ -37,6 +37,12 @@ export interface ValidationResult {
   readonly message?: string;
 }
 
+export const ALLOWED_LEARNING_MODES: readonly LearningModeId[] = [
+  "diagnose",
+  "guided_chat",
+  "quest",
+];
+
 export const ALLOWED_DOC_EXTENSIONS: readonly string[] = [
   ".md",
   ".json",
@@ -55,7 +61,17 @@ export const LIMITS = {
 } as const;
 
 const SAFE_SEGMENT_PATTERN = /^[A-Za-z0-9._-]+$/;
+const BLANK_ONLY_PATTERN = /^[\s\ufeff]*$/;
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 const UTF8_ENCODER = new TextEncoder();
+
+function isBlankText(value: string): boolean {
+  return BLANK_ONLY_PATTERN.test(value);
+}
+
+function hasControlChar(value: string): boolean {
+  return CONTROL_CHAR_PATTERN.test(value);
+}
 
 function ok(): ValidationResult {
   return { valid: true };
@@ -107,11 +123,11 @@ export function countLines(text: string): number {
  * ```
  */
 export function validateSafeDocPath(filePath: string): ValidationResult {
-  if (filePath.trim().length === 0) {
+  if (isBlankText(filePath)) {
     return fail("INVALID_PATH", "File path cannot be empty.");
   }
-  if (filePath.includes("\0")) {
-    return fail("PATH_TRAVERSAL", "Null bytes are forbidden in file paths.");
+  if (filePath.includes("\0") || hasControlChar(filePath)) {
+    return fail("PATH_TRAVERSAL", "Control characters are forbidden in file paths.");
   }
   if (filePath.startsWith("/") || filePath.startsWith("\\") || /^[A-Za-z]:/.test(filePath)) {
     return fail("PATH_TRAVERSAL", "Absolute paths are forbidden.");
@@ -181,7 +197,7 @@ export function validateGraph(graph: GraphDefinition): ValidationResult {
   const nodeIds = new Set<string>();
   const adjacency = new Map<string, string[]>();
   for (const node of graph.nodes) {
-    if (node.id.trim().length === 0 || nodeIds.has(node.id)) {
+    if (isBlankText(node.id) || hasControlChar(node.id) || nodeIds.has(node.id)) {
       return fail("INVALID_NODE_ID", `Invalid or duplicate node ID "${node.id}".`);
     }
     nodeIds.add(node.id);
@@ -250,8 +266,16 @@ export function validateGraph(graph: GraphDefinition): ValidationResult {
  * ```
  */
 export function validateBundle(bundle: CartridgeBundle): ValidationResult {
-  if (bundle.id.trim().length === 0 || bundle.title.trim().length === 0) {
+  if (
+    isBlankText(bundle.id) ||
+    hasControlChar(bundle.id) ||
+    isBlankText(bundle.title) ||
+    hasControlChar(bundle.title)
+  ) {
     return fail("INVALID_METADATA", "Bundle id and title are required.");
+  }
+  if (!ALLOWED_LEARNING_MODES.includes(bundle.mode)) {
+    return fail("INVALID_MODE", `Unsupported learning mode "${String(bundle.mode)}".`);
   }
   const graphResult = validateGraph(bundle.graph);
   if (!graphResult.valid) {
