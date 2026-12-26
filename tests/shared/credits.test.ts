@@ -103,4 +103,48 @@ describe("daily INR credit ledger and fail-closed expiry", () => {
       expect(res.exempt).toBe(true);
     }
   });
+
+  it("rejects NaN, Infinity, and negative amounts without poisoning balances or bypassing daily limits", () => {
+    const ledger = new InMemoryCreditLedger();
+    const policy = {
+      dailyLimitInr: 100,
+      expiresAtIso: "2026-12-31T23:59:00Z",
+      nowMs: Date.parse("2026-12-26T10:00:00Z"),
+    };
+
+    for (const badAmount of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -5]) {
+      const badReserve = ledger.reserve({ userId: "u_reserve", estimatedInr: badAmount, policy });
+      expect(badReserve.ok).toBe(false);
+      if (!badReserve.ok) {
+        expect(badReserve.statusCode).toBe(400);
+        expect(badReserve.responseCode).toBe("INVALID_CREDIT_AMOUNT");
+      }
+    }
+
+    const afterReserveNan = ledger.reserve({ userId: "u_reserve", estimatedInr: 10_000, policy });
+    expect(afterReserveNan.ok).toBe(false);
+    if (!afterReserveNan.ok) {
+      expect(afterReserveNan.statusCode).toBe(429);
+      expect(afterReserveNan.responseCode).toBe("DAILY_CREDIT_LIMIT_REACHED");
+    }
+    expect(Number.isFinite(ledger.getPercentUsed("u_reserve", policy).percentUsed)).toBe(true);
+
+    const validRes = ledger.reserve({ userId: "u_settle", estimatedInr: 10, policy });
+    expect(validRes.ok).toBe(true);
+    if (validRes.ok) {
+      for (const badActual of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -1]) {
+        expect(ledger.settle(validRes.reservationId, badActual)).toBe(false);
+      }
+      // Reservation remains reserved and retryable after invalid settle attempts.
+      expect(ledger.settle(validRes.reservationId, 12)).toBe(true);
+    }
+
+    const afterSettleNan = ledger.reserve({ userId: "u_settle", estimatedInr: 10_000, policy });
+    expect(afterSettleNan.ok).toBe(false);
+    if (!afterSettleNan.ok) {
+      expect(afterSettleNan.statusCode).toBe(429);
+      expect(afterSettleNan.responseCode).toBe("DAILY_CREDIT_LIMIT_REACHED");
+    }
+    expect(ledger.getPercentUsed("u_settle", policy).percentUsed).toBeCloseTo(12, 5);
+  });
 });

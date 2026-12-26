@@ -14,7 +14,7 @@ import {
   buildStarterLearningMap,
   type LearningNode,
 } from "../../shared/learning-map.js";
-import { apiFetch } from "../api.js";
+import { apiFetch, getSessionByokKey } from "../api.js";
 import {
   clampZoom,
   formatSubmitError,
@@ -420,6 +420,13 @@ export function WorkspaceView({
     ]);
   }
 
+  async function refreshCredits(): Promise<void> {
+    const credRes = await apiFetch<CreditsSummary>("/api/me/credits");
+    if (credRes.ok && credRes.envelope?.data) {
+      setCredits(credRes.envelope.data);
+    }
+  }
+
   async function handleSubmit(e: FormEvent): Promise<void> {
     e.preventDefault();
     const trimmed = input.trim();
@@ -442,6 +449,7 @@ export function WorkspaceView({
       return;
     }
 
+    setExportStatus(null);
     setSending(true);
     setWorkspaceError(null);
     let optimisticId: string | null = null;
@@ -498,6 +506,7 @@ export function WorkspaceView({
         setInput(trimmed);
         setWorkspaceError(turnRes.envelope?.message ?? "Turn failed. Please try again.");
       }
+      await refreshCredits();
     } catch (err: unknown) {
       if (optimisticId !== null) {
         const failedId = optimisticId;
@@ -615,7 +624,9 @@ export function WorkspaceView({
           )}
           {signedIn && credits !== null && (
             <span className="tile-tag">
-              {credits.byokSaved ? "BYOK active" : `credits: ${credits.percentUsed}% used`}
+              {credits.byokSaved || getSessionByokKey().length > 0
+                ? "BYOK active"
+                : `credits: ${credits.percentUsed}% used`}
             </span>
           )}
           <button type="button" className="btn btn-sm btn-primary" onClick={handleExportJson}>

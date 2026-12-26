@@ -5,7 +5,8 @@ import {
 } from "../../src/worker/archive/archive-sink.js";
 import { encryptWithAad } from "../../src/worker/crypto.js";
 import worker from "../../src/worker/index.js";
-import { computeBackoffMs } from "../../src/worker/maintenance.js";
+import { computeBackoffMs, expireTransientRecords } from "../../src/worker/maintenance.js";
+import { createSqliteD1Harness } from "./helpers/sqlite-d1.js";
 
 const TEST_ENC_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
@@ -384,5 +385,65 @@ describe("worker.scheduled WAL archive authentication", () => {
     expect(state.walOutbox[0]?.synced_at).toBeNull();
     expect(state.walOutbox[0]?.sync_attempts).toBe(1);
     expect(state.syncState.last_error).toContain("auth token");
+  });
+});
+
+describe("expireTransientRecords", () => {
+  it("releases expired reservations and decrements credit_balances.reserved_inr idempotently", async () => {
+    const harness = createSqliteD1Harness();
+    const { sqlite, db } = harness;
+
+    try {
+      const now = Date.parse("2026-12-26T12:00:00Z");
+    const usageDate = "2026-12-26";
+    sqlite
+      .prepare(`INSERT INTO users (id, display_name, created_at, updated_at) VALUES (?, ?, ?, ?)`)
+      .run("usr_exp_1", "Expiry User", now, now);
+    sqlite
+      .prepare(
+        `INSERT INTO credit_balances (user_id, usage_date, spent_inr, reserved_inr, updated_at)
+         VALUES (?, ?, 0.2, 1.0, ?)`,
+      )
+      .run("usr_exp_1", usageDate, now);
+    // One expired reservation (0.5) and one still-active reservation (0.5).
+    sqlite
+      .prepare(
+        `INSERT INTO credit_reservations (id, user_id, usage_date, estimated_inr, status, expires_at, created_at)
+         VALUES (?, ?, ?, ?, 'reserved', ?, ?)`,
+      )
+      .run("res_expired", "usr_exp_1", usageDate, 0.5, now - 1_000, now - 120_000);
+    sqlite
+      .prepare(
+        `INSERT INTO credit_reservations (id, user_id, usage_date, estimated_inr, status, expires_at, created_at)
+         VALUES (?, ?, ?, ?, 'reserved', ?, ?)`,
+      )
+      .run("res_active", "usr_exp_1", usageDate, 0.5, now + 60_000, now);
+
+    await expireTransientRecords(db, now);
+
+    const expRow = sqlite
+      .prepare(`SELECT status FROM credit_reservations WHERE id = 'res_expired'`)
+      .get() as { status: string };
+    const actRow = sqlite
+      .prepare(`SELECT status FROM credit_reservations WHERE id = 'res_active'`)
+      .get() as { status: string };
+    const balRow = sqlite
+      .prepare(`SELECT spent_inr, reserved_inr FROM credit_balances WHERE user_id = 'usr_exp_1'`)
+      .get() as { spent_inr: number; reserved_inr: number };
+
+    expect(expRow.status).toBe("released");
+    expect(actRow.status).toBe("reserved");
+    expect(balRow.spent_inr).toBeCloseTo(0.2, 4);
+    expect(balRow.reserved_inr).toBeCloseTo(0.5, 4);
+
+    // Re-running expireTransientRecords is idempotent and does not double-decrement.
+    await expireTransientRecords(db, now);
+      const balRowAfter = sqlite
+        .prepare(`SELECT reserved_inr FROM credit_balances WHERE user_id = 'usr_exp_1'`)
+        .get() as { reserved_inr: number };
+      expect(balRowAfter.reserved_inr).toBeCloseTo(0.5, 4);
+    } finally {
+      harness.close();
+    }
   });
 });
