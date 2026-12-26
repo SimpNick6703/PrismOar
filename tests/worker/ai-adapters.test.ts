@@ -1,0 +1,163 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  buildEndpointUrl,
+  createChatCompletion,
+  fetchModels,
+  parseModelsResponse,
+} from "../../src/worker/providers/ai/openai-compat.js";
+import { routeDecision } from "../../src/worker/providers/ai/sarvam-prism.js";
+import { synthesizeSpeech } from "../../src/worker/providers/ai/bulbul.js";
+
+describe("openai-compat adapter", () => {
+  it("builds base-URL-clean endpoints without forcing /v2", () => {
+    expect(buildEndpointUrl("https://ai.example.com/", "/models")).toBe(
+      "https://ai.example.com/models",
+    );
+    expect(buildEndpointUrl("https://api.sarvam.ai/v2", "/chat/completions")).toBe(
+      "https://api.sarvam.ai/v2/chat/completions",
+    );
+    expect(() => buildEndpointUrl("http://127.0.0.1:8080", "/models")).toThrow();
+  });
+
+  it("parses real /models metadata including context_length and capabilities", () => {
+    const models = parseModelsResponse({
+      data: [
+        {
+          id: "sarvam-105b",
+          context_length: 131072,
+          pricing: { prompt: 0.0001, completion: 0.0002 },
+          reasoning: true,
+          supports_tools: true,
+          supports_image_input: false,
+          supports_audio_input: false,
+          endpoints: ["/chat/completions"],
+          status: "active",
+          whitelisted: true,
+        },
+        { id: "" },
+      ],
+    });
+    expect(models).toHaveLength(1);
+    expect(models[0]?.id).toBe("sarvam-105b");
+    expect(models[0]?.contextLength).toBe(131072);
+    expect(models[0]?.reasoning).toBe(true);
+    expect(models[0]?.supportsTools).toBe(true);
+  });
+
+  it("sends User-Agent and redirect: manual on fetchModels and createChatCompletion", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (url, init) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get("User-Agent")).toBe("PrismOar/1.0");
+      expect(headers.get("Authorization")).toBe("Bearer test-key");
+      expect(init?.redirect).toBe("manual");
+
+      if (String(url).endsWith("/models")) {
+        return new Response(
+          JSON.stringify({ data: [{ id: "sarvam-105b", context_length: 128000 }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          model: "sarvam-105b",
+          choices: [
+            {
+              message: { role: "assistant", content: "Hello learner." },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 12, completion_tokens: 5, total_tokens: 17 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const models = await fetchModels(
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "test-key" },
+      fetchMock,
+    );
+    expect(models[0]?.id).toBe("sarvam-105b");
+
+    const completion = await createChatCompletion(
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "test-key" },
+      {
+        model: "sarvam-105b",
+        messages: [
+          {
+            role: "user",
+            content: "Explain CAP theorem",
+            thought_signature: "strip-me",
+          },
+        ],
+        reasoningEffort: "low",
+      },
+      fetchMock,
+    );
+    expect(completion.content).toBe("Hello learner.");
+    expect(completion.usage.totalTokens).toBe(17);
+
+    const chatCallBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)) as {
+      messages: Array<Record<string, unknown>>;
+      reasoning_effort?: string;
+    };
+    expect(chatCallBody.reasoning_effort).toBe("low");
+    expect("thought_signature" in (chatCallBody.messages[0] ?? {})).toBe(false);
+  });
+});
+
+describe("sarvam-prism adapter", () => {
+  it("routes a decision with User-Agent and strict parsing", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get("User-Agent")).toBe("PrismOar/1.0");
+      expect(init?.redirect).toBe("manual");
+      return new Response(
+        JSON.stringify({
+          route: "diagnose",
+          confidence: 0.91,
+          reasoning: "User shared a stack trace.",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const result = await routeDecision(
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "test-key" },
+      { input: "Why is my worker throwing 1102?", candidates: ["diagnose", "guided_chat", "quest"] },
+      fetchMock,
+    );
+    expect(result.route).toBe("diagnose");
+    expect(result.confidence).toBeCloseTo(0.91);
+  });
+});
+
+describe("bulbul TTS adapter", () => {
+  it("allows only safe audio Content-Types and sets nosniff + no-store", async () => {
+    const audioBytes = new Uint8Array([1, 2, 3, 4]);
+    const okFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(audioBytes, { status: 200, headers: { "Content-Type": "audio/mpeg" } }),
+    );
+    const audio = await synthesizeSpeech(
+      { baseUrl: "https://api.sarvam.ai", apiKey: "test-key" },
+      { text: "Hello" },
+      okFetch,
+    );
+    expect(audio.contentType).toBe("audio/mpeg");
+    expect(audio.headers["X-Content-Type-Options"]).toBe("nosniff");
+    expect(audio.headers["Cache-Control"]).toBe("no-store");
+
+    const badFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response("<script>alert(1)</script>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      }),
+    );
+    await expect(
+      synthesizeSpeech(
+        { baseUrl: "https://api.sarvam.ai", apiKey: "test-key" },
+        { text: "Hello" },
+        badFetch,
+      ),
+    ).rejects.toThrow("Unsupported audio content type");
+  });
+});
