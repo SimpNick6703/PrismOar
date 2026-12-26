@@ -11,13 +11,64 @@ import {
   parseString,
 } from "../../shared/runtime-guards.js";
 import { apiFetch, getSessionByokKey, setSessionByokKey } from "../api.js";
+import { FormField } from "./FormField.js";
 
-interface CreditsData {
+export interface CreditsData {
   readonly percentUsed: number;
   readonly dailyLimitInr: number;
   readonly expiresAt: string;
   readonly byokSaved: boolean;
   readonly byokExpiresAt: number | null;
+}
+
+export interface CreditMeterAriaProps {
+  readonly valueNow: number;
+  readonly valueText: string;
+}
+
+/**
+ * Computes clamped 0..100 numeric value and spoken value text for the hosted
+ * credit meter.
+ */
+export function buildCreditMeterProps(
+  credits: CreditsData | null,
+  sessionByokActive = false,
+): CreditMeterAriaProps {
+  const raw = credits?.percentUsed ?? 0;
+  const safe = Number.isFinite(raw) ? raw : 0;
+  const valueNow = Math.max(0, Math.min(100, Math.round(safe)));
+  const valueText =
+    credits?.byokSaved || sessionByokActive ? "BYOK active" : `${valueNow}% used`;
+  return { valueNow, valueText };
+}
+
+/**
+ * Accessible hosted credit usage meter exposing WCAG 4.1.2 meter semantics.
+ */
+export function CreditMeter({
+  credits,
+  sessionByokActive = false,
+}: {
+  readonly credits: CreditsData | null;
+  readonly sessionByokActive?: boolean;
+}): ReactElement {
+  const { valueNow, valueText } = buildCreditMeterProps(credits, sessionByokActive);
+  return (
+    <meter
+      className="credit-meter"
+      role="meter"
+      min={0}
+      max={100}
+      value={valueNow}
+      aria-label="Hosted credits used"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={valueNow}
+      aria-valuetext={valueText}
+    >
+      {valueText}
+    </meter>
+  );
 }
 
 interface PreferencesData {
@@ -252,16 +303,18 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
   return (
     <section>
       <div className="section-title">
-        <h2>Settings &amp; Credentials</h2>
-        {statusMsg !== null && <span className="starter-meta">{statusMsg}</span>}
+        <h1>Settings &amp; Credentials</h1>
+        <span className="starter-meta" role="status" aria-live="polite">
+          {statusMsg ?? ""}
+        </span>
       </div>
 
-      <div className="tile-grid settings-grid">
+      <div className="settings-grid">
         <div className="panel">
           <div className="panel-head">
             <strong>Hosted Credits</strong>
             <span className="tile-tag">
-              {credits?.byokSaved || sessionByokActive ? "BYOK active" : `${credits?.percentUsed ?? 0}% used`}
+              {buildCreditMeterProps(credits, sessionByokActive).valueText}
             </span>
           </div>
           <div className="panel-body">
@@ -273,12 +326,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
                 Expires: {formatLocalDateTime(credits.expiresAt)}
               </div>
             )}
-            <progress
-              className="credit-progress"
-              value={Math.min(100, Math.max(0, credits?.percentUsed ?? 0))}
-              max={100}
-              aria-label="Hosted credits used"
-            />
+            <CreditMeter credits={credits} sessionByokActive={sessionByokActive} />
             {credits?.byokSaved && (
               <button
                 type="button"
@@ -297,14 +345,19 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
             <span className="tile-tag">session-only default</span>
           </div>
           <form className="panel-body" onSubmit={(e) => void handleSaveByok(e)}>
-            <input
-              type="password"
-              className="text-input"
-              value={byokInput}
-              onChange={(e) => setByokInput(e.target.value)}
-              placeholder="Paste provider API key..."
-              autoComplete="off"
-            />
+            <FormField id="byok-api-key-input" label="Provider API key">
+              {({ id }) => (
+                <input
+                  id={id}
+                  type="password"
+                  className="text-input"
+                  value={byokInput}
+                  onChange={(e) => setByokInput(e.target.value)}
+                  placeholder="Paste provider API key..."
+                  autoComplete="off"
+                />
+              )}
+            </FormField>
             <label className="check-row">
               <input
                 type="checkbox"

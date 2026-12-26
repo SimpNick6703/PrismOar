@@ -41,6 +41,27 @@ function createSqliteD1(): InlineSqliteD1 {
         return row as unknown as T;
       },
       async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+        const trimmed = sql.trimStart().toUpperCase();
+        const returnsRows =
+          trimmed.startsWith("SELECT") ||
+          trimmed.startsWith("PRAGMA") ||
+          /\bRETURNING\b/i.test(sql);
+        if (returnsRows) {
+          const rows = sqlite.prepare(sql).all(...bound) as unknown as T[];
+          return {
+            results: rows,
+            success: true,
+            meta: {
+              duration: 0,
+              size_after: 0,
+              rows_read: rows.length,
+              rows_written: 0,
+              last_row_id: 0,
+              changed_db: false,
+              changes: 0,
+            },
+          };
+        }
         const res = sqlite.prepare(sql).run(...bound);
         return {
           results: [],

@@ -91,6 +91,7 @@ function createAdminMockDb(): D1Database {
             expires_at: Date.now() + 60_000,
             display_name: "Admin User",
             avatar_url: null,
+            is_admin: 1,
           };
         }
         if (normalized.includes("SELECT 1 AS is_admin")) {
@@ -193,6 +194,7 @@ function createAdminSessionDb(sessionTokenHash: string, csrfHash: string): D1Dat
                   expires_at: futureExpiry,
                   display_name: "Admin",
                   avatar_url: null,
+                  is_admin: 1,
                 } as T;
               }
               if (query.includes("admin_allowlist")) {

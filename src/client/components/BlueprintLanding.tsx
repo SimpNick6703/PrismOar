@@ -161,6 +161,7 @@ export function BlueprintLanding({
             key={modeId}
             type="button"
             className={`mode-pill${customMode === modeId ? " active" : ""}`}
+            aria-pressed={customMode === modeId}
             onClick={() => setCustomMode(modeId)}
           >
             {modeLabel}
@@ -168,7 +169,7 @@ export function BlueprintLanding({
         ))}
       </div>
 
-      <div className="suggestion-list" aria-label="Suggested starting prompts">
+      <div className="suggestion-list" role="group" aria-label="Suggested starting prompts">
         {suggestions.map((item) => (
           <button
             key={item.key}

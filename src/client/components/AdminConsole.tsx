@@ -10,6 +10,7 @@ import {
   parseString,
 } from "../../shared/runtime-guards.js";
 import { apiFetch } from "../api.js";
+import { FormField } from "./FormField.js";
 
 type AdminTab = "prompts" | "settings" | "secrets" | "otlp" | "audit" | "debug" | "admins";
 
@@ -423,8 +424,10 @@ export function AdminConsole(): ReactElement {
   return (
     <section>
       <div className="section-title">
-        <h2>Admin Console</h2>
-        {status !== null && <span className="starter-meta">{status}</span>}
+        <h1>Admin Console</h1>
+        <span className="starter-meta" role="status" aria-live="polite">
+          {status ?? ""}
+        </span>
       </div>
 
       <div className="hero-actions admin-tab-bar">
@@ -443,6 +446,7 @@ export function AdminConsole(): ReactElement {
             key={id}
             type="button"
             className={`btn btn-sm${tab === id ? " btn-primary" : ""}`}
+            aria-pressed={tab === id}
             onClick={() => setTab(id)}
           >
             {label}
@@ -462,6 +466,7 @@ export function AdminConsole(): ReactElement {
                   key={p.slug}
                   type="button"
                   className={`file-tab${selectedSlug === p.slug ? " active" : ""}`}
+                  aria-current={selectedSlug === p.slug ? "true" : undefined}
                   onClick={() => void loadPromptDetail(p.slug)}
                 >
                   <span>{p.slug}</span>
@@ -476,19 +481,29 @@ export function AdminConsole(): ReactElement {
               <span className="tile-tag">v{versions[0]?.version_number ?? 0}</span>
             </div>
             <div className="panel-body">
-              <textarea
-                className="text-area"
-                value={draftMd}
-                onChange={(e) => setDraftMd(e.target.value)}
-                rows={8}
-              />
-              <input
-                type="text"
-                className="text-input"
-                value={changeSummary}
-                onChange={(e) => setChangeSummary(e.target.value)}
-                placeholder="Change summary..."
-              />
+              <FormField label="Prompt template markdown">
+                {({ id }) => (
+                  <textarea
+                    id={id}
+                    className="text-area"
+                    value={draftMd}
+                    onChange={(e) => setDraftMd(e.target.value)}
+                    rows={8}
+                  />
+                )}
+              </FormField>
+              <FormField label="Change summary">
+                {({ id }) => (
+                  <input
+                    id={id}
+                    type="text"
+                    className="text-input"
+                    value={changeSummary}
+                    onChange={(e) => setChangeSummary(e.target.value)}
+                    placeholder="Change summary..."
+                  />
+                )}
+              </FormField>
               <button type="submit" className="btn btn-sm btn-primary">
                 Publish New Version
               </button>
@@ -541,20 +556,30 @@ export function AdminConsole(): ReactElement {
         <div className="panel">
           <form className="panel-body" onSubmit={(e) => void handleUpsertSecret(e)}>
             <div className="compose-row">
-              <input
-                type="text"
-                className="text-input"
-                placeholder="Secret key"
-                value={secretKey}
-                onChange={(e) => setSecretKey(e.target.value)}
-              />
-              <input
-                type="password"
-                className="text-input"
-                placeholder="Secret value (write-only)"
-                value={secretVal}
-                onChange={(e) => setSecretVal(e.target.value)}
-              />
+              <FormField label="Secret key">
+                {({ id }) => (
+                  <input
+                    id={id}
+                    type="text"
+                    className="text-input"
+                    placeholder="Secret key"
+                    value={secretKey}
+                    onChange={(e) => setSecretKey(e.target.value)}
+                  />
+                )}
+              </FormField>
+              <FormField label="Secret value">
+                {({ id }) => (
+                  <input
+                    id={id}
+                    type="password"
+                    className="text-input"
+                    placeholder="Secret value (write-only)"
+                    value={secretVal}
+                    onChange={(e) => setSecretVal(e.target.value)}
+                  />
+                )}
+              </FormField>
               <button type="submit" className="btn btn-sm btn-primary">
                 Save
               </button>
@@ -574,27 +599,42 @@ export function AdminConsole(): ReactElement {
       {tab === "otlp" && (
         <div className="panel">
           <form className="panel-body" onSubmit={(e) => void handleAddOtlp(e)}>
-            <input
-              type="text"
-              className="text-input"
-              placeholder="Destination name"
-              value={otlpName}
-              onChange={(e) => setOtlpName(e.target.value)}
-            />
-            <input
-              type="url"
-              className="text-input"
-              placeholder="https://otlp.example.com/v1/traces"
-              value={otlpUrl}
-              onChange={(e) => setOtlpUrl(e.target.value)}
-            />
-            <input
-              type="password"
-              className="text-input"
-              placeholder="Authorization header value (write-only)"
-              value={otlpAuth}
-              onChange={(e) => setOtlpAuth(e.target.value)}
-            />
+            <FormField label="Destination name">
+              {({ id }) => (
+                <input
+                  id={id}
+                  type="text"
+                  className="text-input"
+                  placeholder="Destination name"
+                  value={otlpName}
+                  onChange={(e) => setOtlpName(e.target.value)}
+                />
+              )}
+            </FormField>
+            <FormField label="OTLP endpoint URL">
+              {({ id }) => (
+                <input
+                  id={id}
+                  type="url"
+                  className="text-input"
+                  placeholder="https://otlp.example.com/v1/traces"
+                  value={otlpUrl}
+                  onChange={(e) => setOtlpUrl(e.target.value)}
+                />
+              )}
+            </FormField>
+            <FormField label="Authorization header">
+              {({ id }) => (
+                <input
+                  id={id}
+                  type="password"
+                  className="text-input"
+                  placeholder="Authorization header value (write-only)"
+                  value={otlpAuth}
+                  onChange={(e) => setOtlpAuth(e.target.value)}
+                />
+              )}
+            </FormField>
             <button type="submit" className="btn btn-sm btn-primary">
               Add OTLP Destination
             </button>
@@ -636,13 +676,18 @@ export function AdminConsole(): ReactElement {
         <div className="panel">
           <form className="panel-body" onSubmit={(e) => void handleLookupDebug(e)}>
             <div className="compose-row">
-              <input
-                type="text"
-                className="text-input"
-                placeholder="Paste Request ID..."
-                value={debugId}
-                onChange={(e) => setDebugId(e.target.value)}
-              />
+              <FormField label="Request ID">
+                {({ id }) => (
+                  <input
+                    id={id}
+                    type="text"
+                    className="text-input"
+                    placeholder="Paste Request ID..."
+                    value={debugId}
+                    onChange={(e) => setDebugId(e.target.value)}
+                  />
+                )}
+              </FormField>
               <button type="submit" className="btn btn-sm btn-primary">
                 Lookup
               </button>
@@ -656,20 +701,30 @@ export function AdminConsole(): ReactElement {
         <div className="panel">
           <form className="panel-body" onSubmit={(e) => void handleAddAdmin(e)}>
             <div className="compose-row">
-              <input
-                type="text"
-                className="text-input"
-                value={newAdminProv}
-                onChange={(e) => setNewAdminProv(e.target.value)}
-                placeholder="provider"
-              />
-              <input
-                type="text"
-                className="text-input"
-                value={newAdminId}
-                onChange={(e) => setNewAdminId(e.target.value)}
-                placeholder="provider_user_id"
-              />
+              <FormField label="OAuth provider">
+                {({ id }) => (
+                  <input
+                    id={id}
+                    type="text"
+                    className="text-input"
+                    value={newAdminProv}
+                    onChange={(e) => setNewAdminProv(e.target.value)}
+                    placeholder="provider"
+                  />
+                )}
+              </FormField>
+              <FormField label="Provider user ID">
+                {({ id }) => (
+                  <input
+                    id={id}
+                    type="text"
+                    className="text-input"
+                    value={newAdminId}
+                    onChange={(e) => setNewAdminId(e.target.value)}
+                    placeholder="provider_user_id"
+                  />
+                )}
+              </FormField>
               <button type="submit" className="btn btn-sm btn-primary">
                 Add Admin
               </button>
