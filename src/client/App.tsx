@@ -158,6 +158,19 @@ export function App(): ReactElement {
     void loadAuth();
   }, []);
 
+  useEffect(() => {
+    if (!authMenuOpen) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === "Escape") {
+        setAuthMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [authMenuOpen]);
+
   async function handleLogout(): Promise<void> {
     const csrf = readCookie("__Host-csrf");
     await fetch("/auth/logout", {
