@@ -4,6 +4,7 @@ import { queryAuditLogs, writeAuditLog } from "../audit.js";
 import { decryptWithAad, encryptWithAad, sha256Hex } from "../crypto.js";
 import type { AppEnv } from "../env.js";
 import {
+  isReservedOutboundHeader,
   jsonResponse,
   requireAdmin,
   requireCsrf,
@@ -543,6 +544,18 @@ export function registerAdminRoutes(
           statusCode: 400,
           responseCode: "INVALID_DESTINATION",
           message: "name and endpointUrl are required.",
+          retryable: false,
+        }),
+      );
+    }
+    if (isReservedOutboundHeader(authHeaderName)) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 400,
+          responseCode: "INVALID_DESTINATION",
+          message: "authHeaderName cannot be a reserved header (User-Agent, Content-Type, Host).",
           retryable: false,
         }),
       );
