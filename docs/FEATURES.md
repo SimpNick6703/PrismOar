@@ -1,0 +1,58 @@
+# PrismOar — Feature Catalog & Modular Slices
+
+**Status:** Draft  
+**Last Updated:** 2026-12-26  
+**Companion Docs:** [DESIGN.md](DESIGN.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)
+
+---
+
+## Slice 0 — Foundation, Spikes, Parity Tooling & CI/CD
+
+| ID | Feature | Acceptance Criteria |
+| :--- | :--- | :--- |
+| **F-00** | **Artifacts, Durable Object 5s Alarm & OTLP Spike** | Verify `env.ARTIFACTS` create/token/delete/CORS, SQLite-backed DO alarm firing at `~5s` on Workers Free, and generic OTLP/HTTP JSON trace ingestion (tested against an OTLP collector such as Langfuse). |
+| **F-01** | **Upstream API & Hosted Moderation Smoke Check** | Confirm live wire shapes for `<BASE>/models`, `/chat/completions`, `<PRISM>/systemone`, `<TTS>/text-to-speech`, and hosted `<MODERATION>/moderations` (`omni-moderation-latest`), plus exact TTS pricing. |
+| **F-02** | **TS + Python/Docker Mirror (SQLite + Optional Postgres)** | Mirror validator, credits, moderation, decision router, title sanitizer, compaction, API envelope, prompt templating, and WAL sync logic in Python (`tools/prism_tools/`, zero `Any`) against shared `migrations/0001_init.sql`. |
+| **F-03** | **PR CI + Manual-Only CD + `.env.example`** | `.env.example` created (checked in, zero real secrets). `ci.yml` triggers on PRs to `main`; `deploy.yml` triggers **strictly via `workflow_dispatch`**. |
+
+---
+
+## Slice 1 — MVP Core
+
+### Public & Learner Experience
+* **F-04** Low-glare blueprint landing page (`Stitch MCP + Figma` first, `Juice` later) with playful differentiated route micro-worlds (isometric stacked-tower probability ramp, fanned file-stack deck, tactile `play` commit scrubber, hatched hero type) + optional corner straight-line board mini-game (0 ms Worker CPU).
+* **F-05** 3 first-interaction dev/system-designer starters + 3–5 personalized returning suggestions.
+* **F-06** MIT license + static `/privacy`, `/terms`, `/llms.md`, `/robots.txt` (0 ms Worker CPU).
+* **F-07** Toggleable/split **Chat + Graph** workspace with `Sarvam Prism` calibrated routing, model-agnostic `/models` picker, click-to-play `Bulbul` TTS.
+* **F-08** One-time `sarvam-105b` low-effort thread title (`<= 5` words, zero emojis, deterministic fallback).
+* **F-09** Automatic conversation compaction (`>= 90%` active model ctx OR `>= 600K` tokens) using the thread's currently selected model; triggers **only when the user sends a prompt** (never on model switch alone), completes first, then continues responding in the same turn, with non-destructive searchable archive.
+* **F-10** 30-day sliding history (from `last_activity_at`), idempotent JSON export + deduplicated import, and on-demand 24h fixed-TTL Artifacts Git export (text/docs only, anti-abuse caps, **canonical hash no-op guard** returning `NO_CHANGES_TO_EXPORT` when unchanged).
+
+### Auth, RBAC, Credits, Moderation & BYOK
+* **F-11** Plug-in OAuth2/OIDC authentication (`AuthProvider` registry: `/auth/providers`, `/auth/:provider/login`, `/auth/:provider/link`, `/auth/:provider/callback`; **Discord + GitHub built-in**, `read:user` scope on GitHub, immutable numeric IDs, no email auto-linking, **Connected Accounts Link/Unlink** preserving profile/threads/credits under internal `users.id`) + `__Host-session` / `__Host-csrf` + `API_AUTH_SECRET` bearer auth.
+* **F-12** Two roles (`admin` / `user`) backed by D1 `admin_allowlist(provider, provider_user_id)` + server-enforced **"View As User"** toggle for admins.
+* **F-13** Daily INR credit `%` ledger (`100` INR/day default & expiry `2026-12-31T23:59:00+05:30` stored in D1 `app_settings`, fetched dynamically, hot-configurable in Admin UI, BYOK exempt, fail-closed).
+* **F-14** Per-tab `sessionStorage` BYOK default + opt-in 15d AES-256-GCM encrypted save in D1 (`TODO(security)` XSS note).
+* **F-15** Operator-hosted input moderation (`omni-moderation-latest`), default opted in with settings opt-out toggle.
+
+### Admin Console, Prompts, Debugging, Observability & WAL Sync
+* **F-16** **Schema-Driven Hot-Swappable Admin Console:** Forms rendered dynamically from module `ConfigFieldSchema[]` + `healthCheck()` status indicators; live editing of `app_settings`, `oauth_providers`, write-only `encrypted_secrets`, `admin_allowlist`, `MaintenanceJob` manual triggers, and `"Reset to env default"`. See [MODULARITY.md](MODULARITY.md).
+* **F-17** **D1-Backed Prompts CRUD & Split Diff Viewer:** Markdown + XML-like role tags, immutable versioning (`draft` / `published` / `archived`), instant publish/rollback, **GitHub-style split diff viewer** with **hide-unchanged-lines** toggle (client-side, 0 ms Worker CPU), safe preview.
+* **F-18** **Standardized API Response Envelope & `requestId` Debug Store:** Every JSON response returns `{ success, statusCode, responseCode, message, requestId, timestamp, data, error }`; redacted debug context stored in D1 `request_logs` searchable by `requestId` in Admin Console.
+* **F-19** **Hot-Pluggable Multi-Destination OTLP Tracing:** Lightweight `waitUntil` exporter (`OtlpMultiExporter`) configured from Admin Console (`otlp_destinations`, max `3` active by default) accepting any OTLP/HTTP JSON endpoint (e.g., Langfuse, Grafana Cloud, Honeycomb, Axiom) + optional non-secret headers/resource metadata + **strictly write-only** encrypted `Authorization` header (replaceable/clearable only, never viewable after save). Graceful no-op when none enabled.
+* **F-20** **WAL Sync to Hosted Postgres (~5s Debounce + Outage Catch-Up + Conditional Flush):** `postgres_sync.mode` (`disabled | http | hyperdrive`) toggled in Admin Console (`app_settings`); D1 `wal_outbox` + SQLite Durable Object alarm (`5s` debounce, exponential retry backoff on outage) + Cron safety net + manual Admin `"Sync Now"` + safe age flush (`d1_flush_after_days`, configurable 15–30d+) purging **only synced rows**.
+* **F-21** **Dual-Scope Audit Logs:** Append-only, redacted `audit_logs` capturing every state/config CUD mutation. Admins view **all admins' actions**; users view **only their own behavior/account/data changes** in Settings -> Activity/Audit Log, gated by the modular `audit.user_log_enabled` Admin toggle.
+
+---
+
+## Slice 2 — Extended Plug-In Modules
+* `TranslationProvider` (`Mayura`), `SttProvider` (`Saaras`), `DocumentIngestAdapter` (pluggable per-user `user_preferences.doc_intel_provider`: **Sarvam Document AI** + **Azure Foundry Document Intelligence BYOK plugin** — endpoint + key only; PDF/scan to Markdown/JSON only, discard raw binary, `TODO(security)` AV/CDR note).
+
+## Slice 3 — Platform Extensions
+* Public GitHub repo import (SSRF allow-list, text/line caps), `WITH RECURSIVE` cross-graph analytics, per-thread cost/latency charts, extra `ExportAdapter` / `ArchiveSink` plugins, `/openapi.json`.
+
+## Explicitly Out of Scope
+* Hardcoded prompts, hardcoded `/v2` prefixes, hardcoded secrets/OAuth IDs/credit caps.
+* Automatic Git commits per chat turn; binary media in D1/Artifacts; coding-agent shell/execution loops.
+* Flushing unsynced D1 rows when Postgres is offline.
+* `any` (TS) or `Any` (Python) type annotations; automatic deployment triggers.
