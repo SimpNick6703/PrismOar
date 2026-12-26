@@ -1,12 +1,18 @@
 import {
   createChatCompletion,
+  type ChatUsage,
   type OpenAiCompatConfig,
 } from "./providers/ai/openai-compat.js";
 import { renderPromptTemplate } from "./prompts.js";
 
 const MAX_TITLE_WORDS = 5;
-const EMOJI_RE = /[\p{Extended_Pictographic}\u{FE0F}\u{200D}]/gu;
+const DEFAULT_MANUAL_TITLE_MAX_LENGTH = 80;
+const EMOJI_RE =
+  /[#*0-9]\u{FE0F}?\u{20E3}|[\p{Extended_Pictographic}\p{Emoji_Modifier}\u{1F1E6}-\u{1F1FF}\u{FE0E}\u{FE0F}\u{200D}\u{20E3}\u{E0020}-\u{E007F}]/gu;
 const EDGE_PUNCT_RE = /^["'`\s]+|["'`.,!?;:\s]+$/g;
+
+export const DEFAULT_TITLE_PROMPT_MD =
+  "<role>\nReturn a short plain-text thread title of at most 5 words with no emojis, quotes, or trailing period.\n</role>\n<context>\n{{first_message}}\n</context>";
 
 export interface TitleGenerationConfig extends OpenAiCompatConfig {
   readonly model: string;
@@ -15,6 +21,7 @@ export interface TitleGenerationConfig extends OpenAiCompatConfig {
 export interface GeneratedTitle {
   readonly title: string;
   readonly source: "auto" | "fallback";
+  readonly usage?: ChatUsage | undefined;
 }
 
 /**
@@ -36,6 +43,27 @@ export function sanitizeTitle(raw: string): string {
   }
   const words = cleaned.split(" ").filter((word) => word.length > 0);
   return words.slice(0, MAX_TITLE_WORDS).join(" ").replace(EDGE_PUNCT_RE, "");
+}
+
+/**
+ * Strips all emoji sequences and normalizes whitespace for manual or imported thread titles,
+ * bounded to maxLength characters (default 80).
+ */
+export function sanitizeManualTitle(
+  raw: string,
+  maxLength = DEFAULT_MANUAL_TITLE_MAX_LENGTH,
+): string {
+  const cleaned = raw
+    .replace(EMOJI_RE, "")
+    .replace(/\s+/g, " ")
+    .replace(EDGE_PUNCT_RE, "")
+    .trim();
+
+  if (cleaned.length === 0) {
+    return "";
+  }
+  const safeMax = Number.isFinite(maxLength) && maxLength > 0 ? Math.floor(maxLength) : DEFAULT_MANUAL_TITLE_MAX_LENGTH;
+  return cleaned.slice(0, safeMax).trim();
 }
 
 /**
@@ -65,6 +93,7 @@ export async function generateThreadTitle(
   promptTemplateMd: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<GeneratedTitle> {
+  let usage: ChatUsage | undefined;
   try {
     const promptText = renderPromptTemplate(
       promptTemplateMd,
@@ -82,12 +111,13 @@ export async function generateThreadTitle(
       },
       fetchImpl,
     );
+    usage = completion.usage;
     const title = sanitizeTitle(completion.content);
     if (title.length > 0) {
-      return { title, source: "auto" };
+      return { title, source: "auto", usage };
     }
   } catch {
     // Deterministic fallback handles upstream timeouts or errors cleanly.
   }
-  return { title: buildFallbackTitle(firstMessage), source: "fallback" };
+  return { title: buildFallbackTitle(firstMessage), source: "fallback", usage };
 }

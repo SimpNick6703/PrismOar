@@ -1,7 +1,14 @@
 import type { Hono } from "hono";
-import { errorEnvelope, okEnvelope } from "../../shared/api-envelope.js";
+import { errorEnvelope, okEnvelope, type ApiEnvelope } from "../../shared/api-envelope.js";
+import { parseRecord } from "../../shared/runtime-guards.js";
 import { writeAuditLog, queryAuditLogs } from "../audit.js";
-import { estimateTokens, runCompactionIfNeeded, searchTranscriptFts } from "../compaction.js";
+import {
+  estimateTokens,
+  MAX_CONTEXT_LENGTH,
+  MIN_CONTEXT_LENGTH,
+  runCompactionIfNeeded,
+  searchTranscriptFts,
+} from "../compaction.js";
 import { evaluateCreditPolicy } from "../credits.js";
 import { decryptWithAad, encryptWithAad, sha256Hex } from "../crypto.js";
 import type { AppEnv } from "../env.js";
@@ -18,17 +25,86 @@ import {
   type AppContext,
   type AppVariables,
 } from "../http-utils.js";
+import { D1IdempotencyStore, withIdempotency } from "../idempotency.js";
 import { fetchActivePrompt, renderPromptTemplate } from "../prompts.js";
 import { createChatCompletion, fetchModels, filterChatModels } from "../providers/ai/openai-compat.js";
 import { moderateInput } from "../providers/moderation/openai-moderation.js";
 import { getAppSetting, getCreditPolicy, maskSecretHint } from "../settings-store.js";
-import { generateThreadTitle } from "../titles.js";
+import {
+  DEFAULT_TITLE_PROMPT_MD,
+  generateThreadTitle,
+  sanitizeManualTitle,
+} from "../titles.js";
 
 const THIRTY_DAYS_MS = 30 * 86_400_000;
 const FIFTEEN_DAYS_MS = 15 * 86_400_000;
 const TWENTY_FOUR_HOURS_MS = 86_400_000;
 const VALID_MODES = new Set<string>(["diagnose", "guided_chat", "quest"]);
 const VALID_PLAN_TIERS = new Set<string>(["payg", "pro", "growth", "business", "custom"]);
+const MAX_ACTIVE_NODE_CONTEXT_CHARS = 500;
+const MAX_MODEL_ID_LENGTH = 128;
+const MODEL_ID_RE = /^[A-Za-z0-9._:/-]+$/;
+const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]+/g;
+const HOSTED_MODELS_CACHE_TTL_MS = 5 * 60_000;
+const MAX_HOSTED_MODELS_CACHE_ENTRIES = 16;
+
+interface HostedModelsCacheEntry {
+  readonly modelIds: ReadonlySet<string>;
+  readonly expiresAt: number;
+}
+
+const hostedModelsCache = new Map<string, HostedModelsCacheEntry>();
+
+/**
+ * Clears the in-memory hosted model allowlist cache (intended for deterministic tests).
+ */
+export function clearHostedModelsCache(): void {
+  hostedModelsCache.clear();
+}
+
+function getCachedHostedModelIds(baseUrl: string, nowMs: number): ReadonlySet<string> | null {
+  const entry = hostedModelsCache.get(baseUrl);
+  if (entry === undefined) {
+    return null;
+  }
+  if (entry.expiresAt <= nowMs) {
+    hostedModelsCache.delete(baseUrl);
+    return null;
+  }
+  return entry.modelIds;
+}
+
+function setCachedHostedModelIds(
+  baseUrl: string,
+  modelIds: readonly string[],
+  nowMs: number,
+): ReadonlySet<string> {
+  if (hostedModelsCache.size >= MAX_HOSTED_MODELS_CACHE_ENTRIES && !hostedModelsCache.has(baseUrl)) {
+    hostedModelsCache.clear();
+  }
+  const idSet = new Set<string>(modelIds);
+  hostedModelsCache.set(baseUrl, {
+    modelIds: idSet,
+    expiresAt: nowMs + HOSTED_MODELS_CACHE_TTL_MS,
+  });
+  return idSet;
+}
+
+function computeActualInr(totalTokens: number): number {
+  const safeTokens = Number.isFinite(totalTokens) && totalTokens > 0 ? totalTokens : 0;
+  return Math.max(0.01, Number(((safeTokens / 1000) * 0.05).toFixed(4)));
+}
+
+async function getHostedAllowedModels(db: D1Database): Promise<readonly string[] | null> {
+  const raw = await getAppSetting(db, "ai.hosted_allowed_models");
+  if (!Array.isArray(raw)) {
+    return null;
+  }
+  return raw
+    .filter((item): item is string => typeof item === "string")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
 
 interface ResolvedAiCreds {
   readonly baseUrl: string;
@@ -49,6 +125,45 @@ function asString(value: unknown): string {
 
 function utcDateKey(nowMs: number): string {
   return new Date(nowMs).toISOString().slice(0, 10);
+}
+
+function parseJsonRecord(rawText: string): Record<string, unknown> | null {
+  if (rawText.trim().length === 0) {
+    return null;
+  }
+  try {
+    return asRecord(JSON.parse(rawText));
+  } catch {
+    return null;
+  }
+}
+
+async function runWithOptionalIdempotency(
+  c: AppContext,
+  db: D1Database,
+  userId: string,
+  scope: string,
+  payloadJson: string,
+  handler: () => Promise<ApiEnvelope<unknown>>,
+): Promise<Response> {
+  const rawKey = (c.req.header("Idempotency-Key") ?? "").trim();
+  if (rawKey.length === 0) {
+    const envelope = await handler();
+    return jsonResponse(envelope.requestId, envelope);
+  }
+  const store = new D1IdempotencyStore(db);
+  const result = await withIdempotency<unknown>(
+    store,
+    {
+      scope,
+      userId,
+      key: rawKey,
+      payloadJson,
+    },
+    parseRecord,
+    handler,
+  );
+  return jsonResponse(result.envelope.requestId, result.envelope);
 }
 
 async function resolveAiCredentials(
@@ -132,9 +247,22 @@ export function registerWorkspaceRoutes(
       );
     }
     try {
-      const includeProvisioned = c.req.query("includeProvisioned") === "true";
+      const includeProvisioned =
+        creds.source !== "hosted" && c.req.query("includeProvisioned") === "true";
       const allModels = await fetchModels({ baseUrl: creds.baseUrl, apiKey: creds.apiKey });
-      const models = filterChatModels(allModels, includeProvisioned);
+      let models = filterChatModels(allModels, includeProvisioned);
+      if (creds.source === "hosted") {
+        setCachedHostedModelIds(
+          creds.baseUrl,
+          models.map((model) => model.id),
+          Date.now(),
+        );
+        const hostedAllowed = await getHostedAllowedModels(auth.db);
+        if (hostedAllowed !== null) {
+          const allowSet = new Set<string>(hostedAllowed);
+          models = models.filter((model) => allowSet.has(model.id));
+        }
+      }
       return jsonResponse(
         requestId,
         okEnvelope({
@@ -214,46 +342,45 @@ export function registerWorkspaceRoutes(
     if (csrfErr !== null) {
       return csrfErr;
     }
-    let body: Record<string, unknown> | null = null;
-    try {
-      body = asRecord(await c.req.json());
-    } catch {
-      body = null;
-    }
-    const mode = asString(body?.["mode"]) || "guided_chat";
-    if (!VALID_MODES.has(mode)) {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
+    const rawText = await c.req.text();
+    const body = parseJsonRecord(rawText);
+    return runWithOptionalIdempotency(
+      c,
+      auth.db,
+      auth.session.userId,
+      "thread.create",
+      rawText,
+      async (): Promise<ApiEnvelope<unknown>> => {
+        const mode = asString(body?.["mode"]) || "guided_chat";
+        if (!VALID_MODES.has(mode)) {
+          return errorEnvelope({
+            requestId,
+            statusCode: 400,
+            responseCode: "INVALID_MODE",
+            message: "Mode must be diagnose, guided_chat, or quest.",
+            retryable: false,
+          });
+        }
+        const starterId = asString(body?.["starterId"]) || null;
+        const id = `thr_${crypto.randomUUID()}`;
+        const now = Date.now();
+        const expiresAt = now + THIRTY_DAYS_MS;
+
+        await auth.db
+          .prepare(
+            `INSERT INTO threads (id, user_id, title, title_source, mode, starter_id, last_activity_at, expires_at, created_at)
+             VALUES (?1, ?2, 'New learning thread', 'pending', ?3, ?4, ?5, ?6, ?7)`,
+          )
+          .bind(id, auth.session.userId, mode, starterId, now, expiresAt, now)
+          .run();
+
+        return okEnvelope({
           requestId,
-          statusCode: 400,
-          responseCode: "INVALID_MODE",
-          message: "Mode must be diagnose, guided_chat, or quest.",
-          retryable: false,
-        }),
-      );
-    }
-    const starterId = asString(body?.["starterId"]) || null;
-    const id = `thr_${crypto.randomUUID()}`;
-    const now = Date.now();
-    const expiresAt = now + THIRTY_DAYS_MS;
-
-    await auth.db
-      .prepare(
-        `INSERT INTO threads (id, user_id, title, title_source, mode, starter_id, last_activity_at, expires_at, created_at)
-         VALUES (?1, ?2, 'New learning thread', 'pending', ?3, ?4, ?5, ?6, ?7)`,
-      )
-      .bind(id, auth.session.userId, mode, starterId, now, expiresAt, now)
-      .run();
-
-    return jsonResponse(
-      requestId,
-      okEnvelope({
-        requestId,
-        statusCode: 201,
-        data: { id, title: "New learning thread", titleSource: "pending", mode, starterId, lastActivityAt: now, expiresAt },
-        message: "Thread created.",
-      }),
+          statusCode: 201,
+          data: { id, title: "New learning thread", titleSource: "pending", mode, starterId, lastActivityAt: now, expiresAt },
+          message: "Thread created.",
+        });
+      },
     );
   });
 
@@ -375,7 +502,7 @@ export function registerWorkspaceRoutes(
     } catch {
       body = null;
     }
-    const title = asString(body?.["title"]);
+    const title = sanitizeManualTitle(asString(body?.["title"]), 80);
     const now = Date.now();
     const res = await auth.db
       .prepare(
@@ -386,7 +513,7 @@ export function registerWorkspaceRoutes(
              expires_at = ?3
          WHERE id = ?4 AND user_id = ?5`,
       )
-      .bind(title.slice(0, 80), now, now + THIRTY_DAYS_MS, threadId, auth.session.userId)
+      .bind(title, now, now + THIRTY_DAYS_MS, threadId, auth.session.userId)
       .run();
 
     if ((res.meta.changes ?? 0) === 0) {
@@ -506,327 +633,509 @@ export function registerWorkspaceRoutes(
       return csrfErr;
     }
     const threadId = c.req.param("id") ?? "";
-    const thread = await auth.db
-      .prepare(
-        `SELECT id, title, title_source, mode, active_compaction_id
-         FROM threads WHERE id = ?1 AND user_id = ?2`,
-      )
-      .bind(threadId, auth.session.userId)
-      .first<{
-        id: string;
-        title: string;
-        title_source: string;
-        mode: string;
-        active_compaction_id: string | null;
-      }>();
-    if (thread === null) {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 404,
-          responseCode: "THREAD_NOT_FOUND",
-          message: "Thread not found.",
-          retryable: false,
-        }),
-      );
-    }
+    const rawText = await c.req.text();
+    const body = parseJsonRecord(rawText);
 
-    let body: Record<string, unknown> | null = null;
-    try {
-      body = asRecord(await c.req.json());
-    } catch {
-      body = null;
-    }
-    const messageText = asString(body?.["message"]);
-    if (messageText.length === 0 || messageText.length > 16_000) {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 400,
-          responseCode: "INVALID_MESSAGE",
-          message: "Message must be between 1 and 16000 characters.",
-          retryable: false,
-        }),
-      );
-    }
-    const now = Date.now();
-    const prefs = await auth.db
-      .prepare(`SELECT moderation_opt_out FROM user_preferences WHERE user_id = ?1`)
-      .bind(auth.session.userId)
-      .first<{ moderation_opt_out: number }>();
-
-    if (
-      prefs?.moderation_opt_out !== 1 &&
-      c.env.MODERATION_API_KEY !== undefined &&
-      c.env.MODERATION_API_KEY.length > 0 &&
-      c.env.MODERATION_BASE_URL !== undefined &&
-      c.env.MODERATION_BASE_URL.length > 0
-    ) {
-      const verdict = await moderateInput(
-        {
-          baseUrl: c.env.MODERATION_BASE_URL,
-          apiKey: c.env.MODERATION_API_KEY,
-          model: c.env.MODERATION_MODEL_NAME ?? "omni-moderation-latest",
-          failMode: c.env.MODERATION_FAIL_MODE === "open" ? "open" : "closed",
-        },
-        messageText,
-      );
-      if (!verdict.allowed) {
-        return jsonResponse(
-          requestId,
-          errorEnvelope({
+    return runWithOptionalIdempotency(
+      c,
+      auth.db,
+      auth.session.userId,
+      `thread.turn:${threadId}`,
+      rawText,
+      async (): Promise<ApiEnvelope<unknown>> => {
+        const thread = await auth.db
+          .prepare(
+            `SELECT id, title, title_source, mode, active_compaction_id
+             FROM threads WHERE id = ?1 AND user_id = ?2`,
+          )
+          .bind(threadId, auth.session.userId)
+          .first<{
+            id: string;
+            title: string;
+            title_source: string;
+            mode: string;
+            active_compaction_id: string | null;
+          }>();
+        if (thread === null) {
+          return errorEnvelope({
             requestId,
-            statusCode: verdict.statusCode,
-            responseCode: verdict.responseCode,
-            message:
-              verdict.responseCode === "INPUT_FLAGGED"
-                ? "Input flagged by moderation."
-                : "Moderation service unavailable.",
-            retryable: verdict.statusCode === 503,
-            details: { categories: verdict.flaggedCategories.join(",") },
-          }),
-        );
-      }
-    }
-
-    const sessionKey = c.req.header("X-Sarvam-Key") ?? null;
-    const creds = await resolveAiCredentials(auth.db, c.env, auth.session.userId, sessionKey, now);
-    if (creds === null) {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 503,
-          responseCode: "AI_PROVIDER_UNCONFIGURED",
-          message: "No hosted or BYOK API key is configured.",
-          retryable: false,
-        }),
-      );
-    }
-
-    const selectedModel = asString(body?.["model"]) || creds.preferredModel;
-    const contextLengthRaw = Number(body?.["contextLength"] ?? "128000");
-    const contextLength = Number.isFinite(contextLengthRaw) && contextLengthRaw > 0 ? contextLengthRaw : 128_000;
-    const estimatedInr = 0.5;
-    let reservationId: string | null = null;
-    const usageDate = utcDateKey(now);
-
-    if (creds.source === "hosted") {
-      const policy = await getCreditPolicy(auth.db, now);
-      const check = evaluateCreditPolicy(policy);
-      if (!check.allowed) {
-        return jsonResponse<null>(
-          requestId,
-          errorEnvelope({
-            requestId,
-            statusCode: 402,
-            responseCode: check.responseCode ?? "HOSTED_CREDITS_DISABLED",
-            message: "Hosted credits unavailable.",
+            statusCode: 404,
+            responseCode: "THREAD_NOT_FOUND",
+            message: "Thread not found.",
             retryable: false,
-          }),
-        );
-      }
-      const bal = await auth.db
-        .prepare(`SELECT spent_inr, reserved_inr FROM credit_balances WHERE user_id = ?1 AND usage_date = ?2`)
-        .bind(auth.session.userId, usageDate)
-        .first<{ spent_inr: number; reserved_inr: number }>();
-      const currentUsed = (bal?.spent_inr ?? 0) + (bal?.reserved_inr ?? 0);
-      if (currentUsed + estimatedInr > policy.dailyLimitInr) {
-        return jsonResponse<null>(
-          requestId,
-          errorEnvelope({
+          });
+        }
+
+        const messageText = asString(body?.["message"]);
+        if (messageText.length === 0 || messageText.length > 16_000) {
+          return errorEnvelope({
             requestId,
-            statusCode: 429,
-            responseCode: "DAILY_CREDIT_LIMIT_REACHED",
-            message: "Daily hosted credit limit reached.",
+            statusCode: 400,
+            responseCode: "INVALID_MESSAGE",
+            message: "Message must be between 1 and 16000 characters.",
             retryable: false,
-          }),
-        );
-      }
-      reservationId = `res_${crypto.randomUUID()}`;
-      await auth.db.batch([
-        auth.db
-          .prepare(
-            `INSERT INTO credit_balances (user_id, usage_date, spent_inr, reserved_inr, updated_at)
-             VALUES (?1, ?2, 0, ?3, ?4)
-             ON CONFLICT(user_id, usage_date) DO UPDATE SET reserved_inr = reserved_inr + ?3, updated_at = ?4`,
-          )
-          .bind(auth.session.userId, usageDate, estimatedInr, now),
-        auth.db
-          .prepare(
-            `INSERT INTO credit_reservations (id, user_id, usage_date, estimated_inr, status, expires_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'reserved', ?5, ?6)`,
-          )
-          .bind(reservationId, auth.session.userId, usageDate, estimatedInr, now + 120_000, now),
-      ]);
-    }
+          });
+        }
+        const rawActiveNodeContext = asString(body?.["activeNodeContext"]);
+        if (rawActiveNodeContext.length > MAX_ACTIVE_NODE_CONTEXT_CHARS) {
+          return errorEnvelope({
+            requestId,
+            statusCode: 400,
+            responseCode: "INVALID_ACTIVE_NODE_CONTEXT",
+            message: `Active node context must be at most ${MAX_ACTIVE_NODE_CONTEXT_CHARS} characters.`,
+            retryable: false,
+          });
+        }
+        const activeNodeContext = rawActiveNodeContext
+          .replace(CONTROL_CHARS_RE, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+        const now = Date.now();
+        const prefs = await auth.db
+          .prepare(`SELECT moderation_opt_out FROM user_preferences WHERE user_id = ?1`)
+          .bind(auth.session.userId)
+          .first<{ moderation_opt_out: number }>();
 
-    const userMsgId = `msg_${crypto.randomUUID()}`;
-    await auth.db
-      .prepare(
-        `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
-         VALUES (?1, ?2, 'user', ?3, ?4, ?5)`,
-      )
-      .bind(userMsgId, threadId, messageText, estimateTokens(messageText), now)
-      .run();
-
-    try {
-      const compactPrompt = await fetchActivePrompt(auth.db, "compaction.summarize");
-      if (compactPrompt !== null) {
-        await runCompactionIfNeeded(
-          auth.db,
-          { baseUrl: creds.baseUrl, apiKey: creds.apiKey },
-          selectedModel,
-          contextLength,
-          threadId,
-          compactPrompt.contentMd,
-          now,
-        );
-      }
-
-      const systemPromptRec =
-        (await fetchActivePrompt(auth.db, `mode.${thread.mode}`)) ??
-        (await fetchActivePrompt(auth.db, "chat.system"));
-      const activeCompaction = await auth.db
-        .prepare(
-          `SELECT c.summary_markdown FROM threads t
-           JOIN compactions c ON c.id = t.active_compaction_id
-           WHERE t.id = ?1`,
-        )
-        .bind(threadId)
-        .first<{ summary_markdown: string }>();
-
-      const systemPrompt =
-        systemPromptRec !== null
-          ? renderPromptTemplate(
-              systemPromptRec.contentMd,
-              {
-                active_node_context: asString(body?.["activeNodeContext"]),
-                compaction_summary: activeCompaction?.summary_markdown ?? "",
-              },
-              systemPromptRec.allowedVars,
-            )
-          : "You are a concise technical mentor.";
-
-      const recentRes = await auth.db
-        .prepare(
-          `SELECT role, content_text FROM messages
-           WHERE thread_id = ?1 AND compaction_id IS NULL
-           ORDER BY created_at ASC LIMIT 40`,
-        )
-        .bind(threadId)
-        .all<{ role: string; content_text: string }>();
-
-      const completion = await createChatCompletion(
-        { baseUrl: creds.baseUrl, apiKey: creds.apiKey },
-        {
-          model: selectedModel,
-          messages: [
-            { role: "system", content: systemPrompt },
-            ...(recentRes.results ?? []).map((m) => ({
-              role: (m.role === "assistant" ? "assistant" : "user") as "user" | "assistant",
-              content: m.content_text,
-            })),
-          ],
-        },
-      );
-
-      const assistantMsgId = `msg_${crypto.randomUUID()}`;
-      let updatedTitle = thread.title;
-      let updatedTitleSource = thread.title_source;
-      if (thread.title_source === "pending") {
-        const titlePrompt = await fetchActivePrompt(auth.db, "title.generate");
-        const generated = await generateThreadTitle(
-          { baseUrl: creds.baseUrl, apiKey: creds.apiKey, model: selectedModel },
-          messageText,
-          titlePrompt?.contentMd ?? "Return a short title (<=5 words):\n{{first_message}}",
-        );
-        updatedTitle = generated.title;
-        updatedTitleSource = generated.source;
-      }
-
-      const endNow = Date.now();
-      const batchStmts: D1PreparedStatement[] = [
-        auth.db
-          .prepare(
-            `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
-             VALUES (?1, ?2, 'assistant', ?3, ?4, ?5)`,
-          )
-          .bind(assistantMsgId, threadId, completion.content, completion.usage.completionTokens || estimateTokens(completion.content), endNow),
-        auth.db
-          .prepare(
-            `UPDATE threads
-             SET title = ?1, title_source = ?2, last_activity_at = ?3, expires_at = ?4
-             WHERE id = ?5`,
-          )
-          .bind(updatedTitle, updatedTitleSource, endNow, endNow + THIRTY_DAYS_MS, threadId),
-      ];
-
-      if (reservationId !== null) {
-        const actualInr = Math.max(0.01, Number(((completion.usage.totalTokens / 1000) * 0.05).toFixed(4)));
-        batchStmts.push(
-          auth.db
-            .prepare(`UPDATE credit_reservations SET status = 'settled', actual_inr = ?1 WHERE id = ?2`)
-            .bind(actualInr, reservationId),
-          auth.db
-            .prepare(
-              `UPDATE credit_balances
-               SET reserved_inr = MAX(0, reserved_inr - ?1), spent_inr = spent_inr + ?2, updated_at = ?3
-               WHERE user_id = ?4 AND usage_date = ?5`,
-            )
-            .bind(estimatedInr, actualInr, endNow, auth.session.userId, usageDate),
-        );
-      }
-
-      await auth.db.batch(batchStmts);
-
-      return jsonResponse(
-        requestId,
-        okEnvelope({
-          requestId,
-          data: {
-            threadId,
-            title: updatedTitle,
-            titleSource: updatedTitleSource,
-            userMessageId: userMsgId,
-            assistantMessage: {
-              id: assistantMsgId,
-              role: "assistant",
-              contentText: completion.content,
-              createdAt: endNow,
+        if (
+          prefs?.moderation_opt_out !== 1 &&
+          c.env.MODERATION_API_KEY !== undefined &&
+          c.env.MODERATION_API_KEY.length > 0 &&
+          c.env.MODERATION_BASE_URL !== undefined &&
+          c.env.MODERATION_BASE_URL.length > 0
+        ) {
+          const moderationText =
+            activeNodeContext.length > 0 ? `${messageText}\n\n${activeNodeContext}` : messageText;
+          const verdict = await moderateInput(
+            {
+              baseUrl: c.env.MODERATION_BASE_URL,
+              apiKey: c.env.MODERATION_API_KEY,
+              model: c.env.MODERATION_MODEL_NAME ?? "omni-moderation-latest",
+              failMode: c.env.MODERATION_FAIL_MODE === "open" ? "open" : "closed",
             },
-            model: completion.model,
-            usage: completion.usage,
-            credentialSource: creds.source,
-          },
-          message: "Turn completed.",
-        }),
-      );
-    } catch {
-      if (reservationId !== null) {
-        await auth.db.batch([
-          auth.db.prepare(`UPDATE credit_reservations SET status = 'released' WHERE id = ?1`).bind(reservationId),
-          auth.db
+            moderationText,
+          );
+          if (!verdict.allowed) {
+            return errorEnvelope({
+              requestId,
+              statusCode: verdict.statusCode,
+              responseCode: verdict.responseCode,
+              message:
+                verdict.responseCode === "INPUT_FLAGGED"
+                  ? "Input flagged by moderation."
+                  : "Moderation service unavailable.",
+              retryable: verdict.statusCode === 503,
+              details: { categories: verdict.flaggedCategories.join(",") },
+            });
+          }
+        }
+
+        const sessionKey = c.req.header("X-Sarvam-Key") ?? null;
+        const creds = await resolveAiCredentials(auth.db, c.env, auth.session.userId, sessionKey, now);
+        if (creds === null) {
+          return errorEnvelope({
+            requestId,
+            statusCode: 503,
+            responseCode: "AI_PROVIDER_UNCONFIGURED",
+            message: "No hosted or BYOK API key is configured.",
+            retryable: false,
+          });
+        }
+
+        const selectedModel = asString(body?.["model"]) || creds.preferredModel;
+        if (
+          selectedModel.length === 0 ||
+          selectedModel.length > MAX_MODEL_ID_LENGTH ||
+          selectedModel.includes("..") ||
+          !MODEL_ID_RE.test(selectedModel)
+        ) {
+          return errorEnvelope({
+            requestId,
+            statusCode: 400,
+            responseCode: "INVALID_MODEL",
+            message: "Invalid model identifier.",
+            retryable: false,
+          });
+        }
+
+        if (creds.source === "hosted") {
+          const configuredAllowlist = await getHostedAllowedModels(auth.db);
+          if (configuredAllowlist !== null) {
+            if (!configuredAllowlist.includes(selectedModel)) {
+              return errorEnvelope({
+                requestId,
+                statusCode: 403,
+                responseCode: "MODEL_NOT_ALLOWED",
+                message: "Selected model is not allowed for hosted credits.",
+                retryable: false,
+              });
+            }
+          } else if (selectedModel !== creds.preferredModel) {
+            let allowedModelIds = getCachedHostedModelIds(creds.baseUrl, now);
+            if (allowedModelIds === null) {
+              try {
+                const allModels = await fetchModels({ baseUrl: creds.baseUrl, apiKey: creds.apiKey });
+                const allowedModels = filterChatModels(allModels, false);
+                allowedModelIds = setCachedHostedModelIds(
+                  creds.baseUrl,
+                  allowedModels.map((model) => model.id),
+                  now,
+                );
+              } catch {
+                return errorEnvelope({
+                  requestId,
+                  statusCode: 502,
+                  responseCode: "MODELS_UPSTREAM_FAILED",
+                  message: "Could not verify selected model against hosted allowlist.",
+                  retryable: true,
+                });
+              }
+            }
+            if (!allowedModelIds.has(selectedModel)) {
+              return errorEnvelope({
+                requestId,
+                statusCode: 403,
+                responseCode: "MODEL_NOT_ALLOWED",
+                message: "Selected model is not allowed for hosted credits.",
+                retryable: false,
+              });
+            }
+          }
+        }
+
+        const contextLengthRaw = Number(body?.["contextLength"] ?? "128000");
+        const contextLength =
+          Number.isFinite(contextLengthRaw) && contextLengthRaw > 0
+            ? Math.min(MAX_CONTEXT_LENGTH, Math.max(MIN_CONTEXT_LENGTH, Math.floor(contextLengthRaw)))
+            : 128_000;
+        const estimatedInr = 0.5;
+        let reservationId: string | null = null;
+        const usageDate = utcDateKey(now);
+
+        if (creds.source === "hosted") {
+          const policy = await getCreditPolicy(auth.db, now);
+          const check = evaluateCreditPolicy(policy);
+          if (!check.allowed) {
+            return errorEnvelope({
+              requestId,
+              statusCode: 402,
+              responseCode: check.responseCode ?? "HOSTED_CREDITS_DISABLED",
+              message: "Hosted credits unavailable.",
+              retryable: false,
+            });
+          }
+          const reserveBatchResults = await auth.db.batch([
+            auth.db
+              .prepare(
+                `INSERT OR IGNORE INTO credit_balances (user_id, usage_date, spent_inr, reserved_inr, updated_at)
+                 VALUES (?1, ?2, 0, 0, ?3)`,
+              )
+              .bind(auth.session.userId, usageDate, now),
+            auth.db
+              .prepare(
+                `UPDATE credit_balances
+                 SET reserved_inr = ROUND(reserved_inr + ?1, 4), updated_at = ?2
+                 WHERE user_id = ?3
+                   AND usage_date = ?4
+                   AND ROUND(spent_inr + reserved_inr + ?1, 4) <= ROUND(?5, 4)`,
+              )
+              .bind(estimatedInr, now, auth.session.userId, usageDate, policy.dailyLimitInr),
+          ]);
+          const reserveUpdate = reserveBatchResults.at(-1);
+          if ((reserveUpdate?.meta.changes ?? 0) !== 1) {
+            return errorEnvelope({
+              requestId,
+              statusCode: 429,
+              responseCode: "DAILY_CREDIT_LIMIT_REACHED",
+              message: "Daily hosted credit limit reached.",
+              retryable: false,
+            });
+          }
+          reservationId = `res_${crypto.randomUUID()}`;
+          try {
+            await auth.db
+              .prepare(
+                `INSERT INTO credit_reservations (id, user_id, usage_date, estimated_inr, status, expires_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'reserved', ?5, ?6)`,
+              )
+              .bind(reservationId, auth.session.userId, usageDate, estimatedInr, now + 120_000, now)
+              .run();
+          } catch {
+            await auth.db
+              .prepare(
+                `UPDATE credit_balances
+                 SET reserved_inr = ROUND(MAX(0, reserved_inr - ?1), 4), updated_at = ?2
+                 WHERE user_id = ?3 AND usage_date = ?4`,
+              )
+              .bind(estimatedInr, Date.now(), auth.session.userId, usageDate)
+              .run();
+            return errorEnvelope({
+              requestId,
+              statusCode: 500,
+              responseCode: "CREDIT_RESERVATION_FAILED",
+              message: "Could not reserve hosted credits.",
+              retryable: true,
+            });
+          }
+        }
+
+        const userMsgId = `msg_${crypto.randomUUID()}`;
+        let auxiliaryTokensUsed = 0;
+
+        try {
+          await auth.db
             .prepare(
-              `UPDATE credit_balances SET reserved_inr = MAX(0, reserved_inr - ?1), updated_at = ?2
-               WHERE user_id = ?3 AND usage_date = ?4`,
+              `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
+               VALUES (?1, ?2, 'user', ?3, ?4, ?5)`,
             )
-            .bind(estimatedInr, Date.now(), auth.session.userId, usageDate),
-        ]);
-      }
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 502,
-          responseCode: "TURN_UPSTREAM_FAILED",
-          message: "Could not generate a response.",
-          retryable: true,
-        }),
-      );
-    }
+            .bind(userMsgId, threadId, messageText, estimateTokens(messageText), now)
+            .run();
+
+          const compactPrompt = await fetchActivePrompt(auth.db, "compaction.summarize");
+          if (compactPrompt !== null) {
+            const compactionResult = await runCompactionIfNeeded(
+              auth.db,
+              { baseUrl: creds.baseUrl, apiKey: creds.apiKey },
+              selectedModel,
+              contextLength,
+              threadId,
+              compactPrompt.contentMd,
+              now,
+            );
+            if (
+              compactionResult.usage !== undefined &&
+              Number.isFinite(compactionResult.usage.totalTokens)
+            ) {
+              auxiliaryTokensUsed += Math.max(0, compactionResult.usage.totalTokens);
+            }
+          }
+
+          const systemPromptRec =
+            (await fetchActivePrompt(auth.db, `mode.${thread.mode}`)) ??
+            (await fetchActivePrompt(auth.db, "chat.system"));
+          const activeCompaction = await auth.db
+            .prepare(
+              `SELECT c.summary_markdown FROM threads t
+               JOIN compactions c ON c.id = t.active_compaction_id
+               WHERE t.id = ?1`,
+            )
+            .bind(threadId)
+            .first<{ summary_markdown: string }>();
+
+          const systemPrompt =
+            systemPromptRec !== null
+              ? renderPromptTemplate(
+                  systemPromptRec.contentMd,
+                  {
+                    active_node_context: activeNodeContext,
+                    compaction_summary: activeCompaction?.summary_markdown ?? "",
+                  },
+                  systemPromptRec.allowedVars,
+                )
+              : "You are a concise technical mentor.";
+
+          const recentRes = await auth.db
+            .prepare(
+              `SELECT role, content_text FROM messages
+               WHERE thread_id = ?1 AND compaction_id IS NULL
+               ORDER BY created_at ASC LIMIT 40`,
+            )
+            .bind(threadId)
+            .all<{ role: string; content_text: string }>();
+
+          const completion = await createChatCompletion(
+            { baseUrl: creds.baseUrl, apiKey: creds.apiKey },
+            {
+              model: selectedModel,
+              messages: [
+                { role: "system", content: systemPrompt },
+                ...(recentRes.results ?? []).map((m) => ({
+                  role: (m.role === "assistant" ? "assistant" : "user") as "user" | "assistant",
+                  content: m.content_text,
+                })),
+              ],
+            },
+          );
+
+          const assistantMsgId = `msg_${crypto.randomUUID()}`;
+          let updatedTitle = thread.title;
+          let updatedTitleSource = thread.title_source;
+          let attemptedAutoTitle = false;
+          if (thread.title_source === "pending") {
+            const titlePrompt = await fetchActivePrompt(auth.db, "title.generate");
+            const generated = await generateThreadTitle(
+              { baseUrl: creds.baseUrl, apiKey: creds.apiKey, model: selectedModel },
+              messageText,
+              titlePrompt?.contentMd ?? DEFAULT_TITLE_PROMPT_MD,
+            );
+            updatedTitle = generated.title;
+            updatedTitleSource = generated.source;
+            attemptedAutoTitle = true;
+            if (generated.usage !== undefined && Number.isFinite(generated.usage.totalTokens)) {
+              auxiliaryTokensUsed += Math.max(0, generated.usage.totalTokens);
+            }
+          }
+
+          const endNow = Date.now();
+          const batchStmts: D1PreparedStatement[] = [
+            auth.db
+              .prepare(
+                `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
+                 VALUES (?1, ?2, 'assistant', ?3, ?4, ?5)`,
+              )
+              .bind(
+                assistantMsgId,
+                threadId,
+                completion.content,
+                completion.usage.completionTokens || estimateTokens(completion.content),
+                endNow,
+              ),
+            auth.db
+              .prepare(
+                `UPDATE threads
+                 SET last_activity_at = ?1, expires_at = ?2
+                 WHERE id = ?3`,
+              )
+              .bind(endNow, endNow + THIRTY_DAYS_MS, threadId),
+          ];
+
+          const titleStmtIndex = attemptedAutoTitle ? batchStmts.length : -1;
+          if (attemptedAutoTitle) {
+            batchStmts.push(
+              auth.db
+                .prepare(
+                  `UPDATE threads
+                   SET title = ?1, title_source = ?2
+                   WHERE id = ?3 AND title_source = 'pending'`,
+                )
+                .bind(updatedTitle, updatedTitleSource, threadId),
+            );
+          }
+
+          if (reservationId !== null) {
+            const mainTokens = Number.isFinite(completion.usage.totalTokens)
+              ? Math.max(0, completion.usage.totalTokens)
+              : 0;
+            const actualInr = computeActualInr(mainTokens + auxiliaryTokensUsed);
+            batchStmts.push(
+              auth.db
+                .prepare(
+                  `UPDATE credit_balances
+                   SET reserved_inr = ROUND(MAX(0, reserved_inr - ?1), 4),
+                       spent_inr = ROUND(spent_inr + ?2, 4),
+                       updated_at = ?3
+                   WHERE user_id = ?4
+                     AND usage_date = ?5
+                     AND EXISTS (
+                       SELECT 1 FROM credit_reservations
+                       WHERE id = ?6 AND status = 'reserved'
+                     )`,
+                )
+                .bind(estimatedInr, actualInr, endNow, auth.session.userId, usageDate, reservationId),
+              auth.db
+                .prepare(
+                  `UPDATE credit_reservations
+                   SET status = 'settled', actual_inr = ?1
+                   WHERE id = ?2 AND status = 'reserved'`,
+                )
+                .bind(actualInr, reservationId),
+            );
+          }
+
+          const batchResults = await auth.db.batch(batchStmts);
+
+          if (titleStmtIndex >= 0 && (batchResults[titleStmtIndex]?.meta.changes ?? 0) === 0) {
+            const latestThread = await auth.db
+              .prepare(`SELECT title, title_source FROM threads WHERE id = ?1`)
+              .bind(threadId)
+              .first<{ title: string; title_source: string }>();
+            if (latestThread !== null) {
+              updatedTitle = latestThread.title;
+              updatedTitleSource = latestThread.title_source;
+            }
+          }
+
+          return okEnvelope({
+            requestId,
+            data: {
+              threadId,
+              title: updatedTitle,
+              titleSource: updatedTitleSource,
+              userMessageId: userMsgId,
+              assistantMessage: {
+                id: assistantMsgId,
+                role: "assistant",
+                contentText: completion.content,
+                createdAt: endNow,
+              },
+              model: completion.model,
+              usage: completion.usage,
+              credentialSource: creds.source,
+            },
+            message: "Turn completed.",
+          });
+        } catch {
+          if (reservationId !== null) {
+            const errNow = Date.now();
+            if (auxiliaryTokensUsed > 0) {
+              const incurredInr = computeActualInr(auxiliaryTokensUsed);
+              await auth.db.batch([
+                auth.db
+                  .prepare(
+                    `UPDATE credit_balances
+                     SET reserved_inr = ROUND(MAX(0, reserved_inr - ?1), 4),
+                         spent_inr = ROUND(spent_inr + ?2, 4),
+                         updated_at = ?3
+                     WHERE user_id = ?4
+                       AND usage_date = ?5
+                       AND EXISTS (
+                         SELECT 1 FROM credit_reservations
+                         WHERE id = ?6 AND status = 'reserved'
+                       )`,
+                  )
+                  .bind(estimatedInr, incurredInr, errNow, auth.session.userId, usageDate, reservationId),
+                auth.db
+                  .prepare(
+                    `UPDATE credit_reservations
+                     SET status = 'settled', actual_inr = ?1
+                     WHERE id = ?2 AND status = 'reserved'`,
+                  )
+                  .bind(incurredInr, reservationId),
+              ]);
+            } else {
+              await auth.db.batch([
+                auth.db
+                  .prepare(
+                    `UPDATE credit_balances
+                     SET reserved_inr = ROUND(MAX(0, reserved_inr - ?1), 4),
+                         updated_at = ?2
+                     WHERE user_id = ?3
+                       AND usage_date = ?4
+                       AND EXISTS (
+                         SELECT 1 FROM credit_reservations
+                         WHERE id = ?5 AND status = 'reserved'
+                       )`,
+                  )
+                  .bind(estimatedInr, errNow, auth.session.userId, usageDate, reservationId),
+                auth.db
+                  .prepare(
+                    `UPDATE credit_reservations
+                     SET status = 'released'
+                     WHERE id = ?1 AND status = 'reserved'`,
+                  )
+                  .bind(reservationId),
+              ]);
+            }
+          }
+          return errorEnvelope({
+            requestId,
+            statusCode: 502,
+            responseCode: "TURN_UPSTREAM_FAILED",
+            message: "Could not generate a response.",
+            retryable: true,
+          });
+        }
+      },
+    );
   });
 
   app.post("/api/threads/:id/export-git/prepare", async (c: AppContext) => {
@@ -999,88 +1308,80 @@ export function registerWorkspaceRoutes(
       return csrfErr;
     }
     const rawText = await c.req.text();
-    if (rawText.length === 0 || rawText.length > 512_000) {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 400,
-          responseCode: "INVALID_IMPORT_SIZE",
-          message: "Import JSON must be between 1 and 512000 characters.",
-          retryable: false,
-        }),
-      );
-    }
-    let parsed: Record<string, unknown> | null = null;
-    try {
-      parsed = asRecord(JSON.parse(rawText));
-    } catch {
-      parsed = null;
-    }
-    const title = asString(parsed?.["title"]) || "Imported thread";
-    const mode = VALID_MODES.has(asString(parsed?.["mode"])) ? asString(parsed?.["mode"]) : "guided_chat";
-    const rawMessages = Array.isArray(parsed?.["messages"]) ? parsed["messages"] : [];
-    if (rawMessages.length === 0 || rawMessages.length > 200) {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 400,
-          responseCode: "INVALID_IMPORT_MESSAGES",
-          message: "Import must contain 1 to 200 messages.",
-          retryable: false,
-        }),
-      );
-    }
-    const importHash = await sha256Hex(rawText);
-    const existing = await auth.db
-      .prepare(`SELECT id FROM threads WHERE user_id = ?1 AND import_hash = ?2`)
-      .bind(auth.session.userId, importHash)
-      .first<{ id: string }>();
-    if (existing !== null) {
-      return jsonResponse(
-        requestId,
-        okEnvelope({
-          requestId,
-          data: { id: existing.id, deduplicated: true },
-          message: "Thread was already imported.",
-        }),
-      );
-    }
-    const threadId = `thr_${crypto.randomUUID()}`;
-    const now = Date.now();
-    const stmts: D1PreparedStatement[] = [
-      auth.db
-        .prepare(
-          `INSERT INTO threads (id, user_id, title, title_source, mode, import_hash, last_activity_at, expires_at, created_at)
-           VALUES (?1, ?2, ?3, 'manual', ?4, ?5, ?6, ?7, ?8)`,
-        )
-        .bind(threadId, auth.session.userId, title.slice(0, 80), mode, importHash, now, now + THIRTY_DAYS_MS, now),
-    ];
-    rawMessages.forEach((item, idx) => {
-      const rec = asRecord(item);
-      const role = rec?.["role"] === "assistant" ? "assistant" : "user";
-      const content = typeof rec?.["contentText"] === "string" ? rec["contentText"] : "";
-      if (content.length > 0) {
-        stmts.push(
+    return runWithOptionalIdempotency(
+      c,
+      auth.db,
+      auth.session.userId,
+      "thread.import",
+      rawText,
+      async (): Promise<ApiEnvelope<unknown>> => {
+        if (rawText.length === 0 || rawText.length > 512_000) {
+          return errorEnvelope({
+            requestId,
+            statusCode: 400,
+            responseCode: "INVALID_IMPORT_SIZE",
+            message: "Import JSON must be between 1 and 512000 characters.",
+            retryable: false,
+          });
+        }
+        const parsed = parseJsonRecord(rawText);
+        const title = sanitizeManualTitle(asString(parsed?.["title"]), 80) || "Imported thread";
+        const mode = VALID_MODES.has(asString(parsed?.["mode"])) ? asString(parsed?.["mode"]) : "guided_chat";
+        const rawMessages = Array.isArray(parsed?.["messages"]) ? parsed["messages"] : [];
+        if (rawMessages.length === 0 || rawMessages.length > 200) {
+          return errorEnvelope({
+            requestId,
+            statusCode: 400,
+            responseCode: "INVALID_IMPORT_MESSAGES",
+            message: "Import must contain 1 to 200 messages.",
+            retryable: false,
+          });
+        }
+        const importHash = await sha256Hex(rawText);
+        const existing = await auth.db
+          .prepare(`SELECT id FROM threads WHERE user_id = ?1 AND import_hash = ?2`)
+          .bind(auth.session.userId, importHash)
+          .first<{ id: string }>();
+        if (existing !== null) {
+          return okEnvelope({
+            requestId,
+            data: { id: existing.id, deduplicated: true },
+            message: "Thread was already imported.",
+          });
+        }
+        const threadId = `thr_${crypto.randomUUID()}`;
+        const now = Date.now();
+        const stmts: D1PreparedStatement[] = [
           auth.db
             .prepare(
-              `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+              `INSERT INTO threads (id, user_id, title, title_source, mode, import_hash, last_activity_at, expires_at, created_at)
+               VALUES (?1, ?2, ?3, 'manual', ?4, ?5, ?6, ?7, ?8)`,
             )
-            .bind(`msg_${crypto.randomUUID()}`, threadId, role, content.slice(0, 16_000), estimateTokens(content), now + idx),
-        );
-      }
-    });
-    await auth.db.batch(stmts);
-    return jsonResponse(
-      requestId,
-      okEnvelope({
-        requestId,
-        statusCode: 201,
-        data: { id: threadId, deduplicated: false },
-        message: "Thread imported.",
-      }),
+            .bind(threadId, auth.session.userId, title, mode, importHash, now, now + THIRTY_DAYS_MS, now),
+        ];
+        rawMessages.forEach((item, idx) => {
+          const rec = asRecord(item);
+          const role = rec?.["role"] === "assistant" ? "assistant" : "user";
+          const content = typeof rec?.["contentText"] === "string" ? rec["contentText"] : "";
+          if (content.length > 0) {
+            stmts.push(
+              auth.db
+                .prepare(
+                  `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+                )
+                .bind(`msg_${crypto.randomUUID()}`, threadId, role, content.slice(0, 16_000), estimateTokens(content), now + idx),
+            );
+          }
+        });
+        await auth.db.batch(stmts);
+        return okEnvelope({
+          requestId,
+          statusCode: 201,
+          data: { id: threadId, deduplicated: false },
+          message: "Thread imported.",
+        });
+      },
     );
   });
 

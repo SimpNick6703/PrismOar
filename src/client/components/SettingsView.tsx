@@ -151,6 +151,9 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
   const [identities, setIdentities] = useState<readonly IdentityItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<readonly AuditEntry[]>([]);
   const [byokInput, setByokInput] = useState<string>(() => getSessionByokKey());
+  const [sessionByokActive, setSessionByokActive] = useState<boolean>(
+    () => getSessionByokKey().length > 0,
+  );
   const [saveToD1, setSaveToD1] = useState(false);
   const [showProvisioned, setShowProvisioned] = useState<boolean>(() => {
     try {
@@ -199,6 +202,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
     const trimmed = byokInput.trim();
     if (!saveToD1) {
       setSessionByokKey(trimmed);
+      setSessionByokActive(trimmed.length > 0);
       setStatusMsg(
         trimmed.length > 0
           ? "Key stored in this tab's session only (clears when tab closes)."
@@ -216,6 +220,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
     });
     if (res.ok && res.envelope?.data) {
       setSessionByokKey("");
+      setSessionByokActive(false);
       setByokInput("");
       setStatusMsg(`Encrypted key saved (ending ${res.envelope.data.last4}, 15d TTL).`);
       void refreshAll();
@@ -256,7 +261,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
           <div className="panel-head">
             <strong>Hosted Credits</strong>
             <span className="tile-tag">
-              {credits?.byokSaved ? "BYOK active" : `${credits?.percentUsed ?? 0}% used`}
+              {credits?.byokSaved || sessionByokActive ? "BYOK active" : `${credits?.percentUsed ?? 0}% used`}
             </span>
           </div>
           <div className="panel-body">

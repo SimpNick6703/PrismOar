@@ -1,7 +1,12 @@
+/// <reference types="node" />
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { okEnvelope } from "../../src/shared/api-envelope.js";
 import { parseBoolean, parseRecord, parseString } from "../../src/shared/runtime-guards.js";
 import {
+  D1IdempotencyStore,
   InMemoryIdempotencyStore,
   withIdempotency,
 } from "../../src/worker/idempotency.js";
@@ -28,6 +33,131 @@ function parseOkData(value: unknown): { readonly ok: boolean } | null {
   const ok = parseBoolean(rec["ok"]);
   if (ok === null) return null;
   return { ok };
+}
+
+function toSqlValue(value: unknown): SQLInputValue {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string" || typeof value === "number" || typeof value === "bigint") {
+    return value;
+  }
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (value instanceof Uint8Array) return value;
+  return String(value);
+}
+
+interface InlineSqliteD1 extends D1Database {
+  close(): void;
+}
+
+function createSqliteD1(): InlineSqliteD1 {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec("PRAGMA foreign_keys = ON;");
+  const initSql = readFileSync(resolve(process.cwd(), "migrations/0001_init.sql"), "utf8");
+  sqlite.exec(initSql);
+
+  const makeStmt = (sql: string, bound: readonly SQLInputValue[] = []): D1PreparedStatement => {
+    const stmt: D1PreparedStatement = {
+      bind(...values: unknown[]): D1PreparedStatement {
+        return makeStmt(sql, values.map(toSqlValue));
+      },
+      async first<T = unknown>(colName?: string): Promise<T | null> {
+        const row = sqlite.prepare(sql).get(...bound) as Record<string, unknown> | undefined;
+        if (row === undefined) return null;
+        if (colName !== undefined) return (row[colName] ?? null) as T | null;
+        return row as unknown as T;
+      },
+      async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+        const res = sqlite.prepare(sql).run(...bound);
+        return {
+          results: [],
+          success: true,
+          meta: {
+            duration: 0,
+            size_after: 0,
+            rows_read: 0,
+            rows_written: Number(res.changes),
+            last_row_id: Number(res.lastInsertRowid),
+            changed_db: Number(res.changes) > 0,
+            changes: Number(res.changes),
+          },
+        };
+      },
+      async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+        const rows = sqlite.prepare(sql).all(...bound) as unknown as T[];
+        return {
+          results: rows,
+          success: true,
+          meta: {
+            duration: 0,
+            size_after: 0,
+            rows_read: rows.length,
+            rows_written: 0,
+            last_row_id: 0,
+            changed_db: false,
+            changes: 0,
+          },
+        };
+      },
+      raw: (async (options?: { columnNames?: boolean }): Promise<unknown[]> => {
+        const rows = sqlite.prepare(sql).all(...bound) as Record<string, unknown>[];
+        if (options?.columnNames) {
+          const cols = rows.length > 0 ? Object.keys(rows[0] ?? {}) : [];
+          return [cols, ...rows.map((r) => Object.values(r))];
+        }
+        return rows.map((r) => Object.values(r));
+      }) as D1PreparedStatement["raw"],
+    };
+    return stmt;
+  };
+
+  return {
+    prepare(query: string): D1PreparedStatement {
+      return makeStmt(query);
+    },
+    async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+      sqlite.exec("BEGIN");
+      try {
+        const results: D1Result<T>[] = [];
+        for (const s of statements) {
+          results.push(await s.run<T>());
+        }
+        sqlite.exec("COMMIT");
+        return results;
+      } catch (err) {
+        sqlite.exec("ROLLBACK");
+        throw err;
+      }
+    },
+    async exec(query: string): Promise<D1ExecResult> {
+      sqlite.exec(query);
+      return { count: 1, duration: 0 };
+    },
+    withSession(): D1DatabaseSession {
+      throw new Error("withSession not implemented in inline test harness");
+    },
+    async dump(): Promise<ArrayBuffer> {
+      return new ArrayBuffer(0);
+    },
+    close(): void {
+      sqlite.close();
+    },
+  };
+}
+
+async function seedUserSession(
+  db: D1Database,
+  opts: { readonly nowMs?: number } = {},
+): Promise<{ readonly userId: string }> {
+  const now = opts.nowMs ?? Date.now();
+  const userId = `usr_${crypto.randomUUID()}`;
+  await db
+    .prepare(
+      `INSERT INTO users (id, display_name, avatar_url, created_at, updated_at)
+       VALUES (?1, ?2, NULL, ?3, ?3)`,
+    )
+    .bind(userId, "Idempotency Tester", now)
+    .run();
+  return { userId };
 }
 
 describe("withIdempotency state machine", () => {
@@ -188,5 +318,277 @@ describe("withIdempotency state machine", () => {
     expect(replay.envelope.success).toBe(false);
     expect(replay.envelope.statusCode).toBe(500);
     expect(replay.envelope.responseCode).toBe("IDEMPOTENCY_CACHE_CORRUPTED");
+  });
+
+  it("recovers from failed_retryable, reclaims expired leases, and expires keys after 24h TTL", async () => {
+    const store = new InMemoryIdempotencyStore();
+    const key = "44444444-4444-4444-8444-444444444444";
+
+    await expect(
+      withIdempotency(
+        store,
+        {
+          scope: "thread.turn",
+          userId: "usr_1",
+          key,
+          payloadJson: JSON.stringify({ prompt: "retry-me" }),
+          nowMs: 1_000,
+        },
+        parseOkData,
+        async () => {
+          throw new Error("transient upstream outage");
+        },
+      ),
+    ).rejects.toThrow("transient upstream outage");
+
+    const recovered = await withIdempotency(
+      store,
+      {
+        scope: "thread.turn",
+        userId: "usr_1",
+        key,
+        payloadJson: JSON.stringify({ prompt: "retry-me" }),
+        nowMs: 2_000,
+      },
+      parseOkData,
+      async () =>
+        okEnvelope({ requestId: "req-recovered", data: { ok: true }, message: "Recovered." }),
+    );
+    expect(recovered.replayed).toBe(false);
+    expect(recovered.envelope.requestId).toBe("req-recovered");
+
+    // Lease-expiry reclaim: claim a lease at t=1_000 for 60_000ms, then reclaim at t=62_000.
+    const leaseKey = "55555555-5555-4555-8555-555555555555";
+    await store.tryClaim({
+      scope: "thread.turn",
+      userId: "usr_1",
+      key: leaseKey,
+      requestHash: "lease-hash",
+      nowMs: 1_000,
+      leaseMs: 60_000,
+    });
+    const reclaimed = await withIdempotency(
+      store,
+      {
+        scope: "thread.turn",
+        userId: "usr_1",
+        key: leaseKey,
+        payloadJson: "ignored",
+        requestHashOverride: "lease-hash",
+        nowMs: 62_000,
+      },
+      parseOkData,
+      async () =>
+        okEnvelope({ requestId: "req-reclaimed", data: { ok: true }, message: "Reclaimed." }),
+    );
+    expect(reclaimed.replayed).toBe(false);
+    expect(reclaimed.envelope.requestId).toBe("req-reclaimed");
+
+    // 24h TTL expiry allows reusing key with a fresh payload.
+    const afterTtl = await withIdempotency(
+      store,
+      {
+        scope: "thread.turn",
+        userId: "usr_1",
+        key,
+        payloadJson: JSON.stringify({ prompt: "brand-new-after-24h" }),
+        nowMs: 2_000 + 86_400_000 + 1,
+      },
+      parseOkData,
+      async () =>
+        okEnvelope({ requestId: "req-fresh", data: { ok: true }, message: "Fresh." }),
+    );
+    expect(afterTtl.replayed).toBe(false);
+    expect(afterTtl.envelope.requestId).toBe("req-fresh");
+  });
+});
+
+describe("D1IdempotencyStore", () => {
+  it("persists claims, replays completed responses, enforces 422/409, reclaims retryable/expired rows, and fails closed on corrupt JSON", async () => {
+    const db = createSqliteD1();
+    try {
+      const session = await seedUserSession(db, { nowMs: 1_000 });
+      const store = new D1IdempotencyStore(db);
+      const key = "66666666-6666-4666-8666-666666666666";
+
+      let executions = 0;
+      const first = await withIdempotency(
+        store,
+        {
+          scope: "thread.create",
+          userId: session.userId,
+          key,
+          payloadJson: JSON.stringify({ mode: "diagnose" }),
+          nowMs: 1_000,
+        },
+        parseIdData,
+        async () => {
+          executions += 1;
+          return okEnvelope({
+            requestId: "req-d1-first",
+            statusCode: 201,
+            data: { id: "thr_1" },
+            message: "Created.",
+          });
+        },
+      );
+      expect(first.replayed).toBe(false);
+      expect(executions).toBe(1);
+
+      const replay = await withIdempotency(
+        store,
+        {
+          scope: "thread.create",
+          userId: session.userId,
+          key,
+          payloadJson: JSON.stringify({ mode: "diagnose" }),
+          nowMs: 2_000,
+        },
+        parseIdData,
+        async () => {
+          executions += 1;
+          return okEnvelope({ requestId: "req-d1-dup", data: { id: "thr_2" }, message: "Dup" });
+        },
+      );
+      expect(replay.replayed).toBe(true);
+      expect(replay.envelope.requestId).toBe("req-d1-first");
+      expect(replay.envelope.statusCode).toBe(201);
+      expect(executions).toBe(1);
+
+      const mismatch = await withIdempotency(
+        store,
+        {
+          scope: "thread.create",
+          userId: session.userId,
+          key,
+          payloadJson: JSON.stringify({ mode: "quest" }),
+          nowMs: 3_000,
+        },
+        parseIdData,
+        async () => okEnvelope({ requestId: "req-nope", data: { id: "thr_nope" }, message: "Nope" }),
+      );
+      expect(mismatch.envelope.statusCode).toBe(422);
+      expect(mismatch.envelope.responseCode).toBe("IDEMPOTENCY_KEY_REUSED");
+
+      // In-progress active lease returns 409, then expired lease reclaims cleanly.
+      const leaseKey = "77777777-7777-4777-8777-777777777777";
+      await store.tryClaim({
+        scope: "thread.turn",
+        userId: session.userId,
+        key: leaseKey,
+        requestHash: "d1-hash",
+        nowMs: 10_000,
+        leaseMs: 60_000,
+      });
+      const inFlight = await withIdempotency(
+        store,
+        {
+          scope: "thread.turn",
+          userId: session.userId,
+          key: leaseKey,
+          payloadJson: "ignored",
+          requestHashOverride: "d1-hash",
+          nowMs: 20_000,
+        },
+        parseOkData,
+        async () => okEnvelope({ requestId: "req-nope", data: { ok: false }, message: "Nope" }),
+      );
+      expect(inFlight.envelope.statusCode).toBe(409);
+      expect(inFlight.envelope.responseCode).toBe("REQUEST_IN_PROGRESS");
+
+      const reclaimed = await withIdempotency(
+        store,
+        {
+          scope: "thread.turn",
+          userId: session.userId,
+          key: leaseKey,
+          payloadJson: "ignored",
+          requestHashOverride: "d1-hash",
+          nowMs: 71_000,
+        },
+        parseOkData,
+        async () => okEnvelope({ requestId: "req-d1-reclaimed", data: { ok: true }, message: "OK" }),
+      );
+      expect(reclaimed.replayed).toBe(false);
+      expect(reclaimed.envelope.requestId).toBe("req-d1-reclaimed");
+
+      // failed_retryable recovery in D1.
+      const retryKey = "88888888-8888-4888-8888-888888888888";
+      await expect(
+        withIdempotency(
+          store,
+          {
+            scope: "thread.turn",
+            userId: session.userId,
+            key: retryKey,
+            payloadJson: JSON.stringify({ message: "hi" }),
+            nowMs: 10_000,
+          },
+          parseOkData,
+          async () => {
+            throw new Error("boom");
+          },
+        ),
+      ).rejects.toThrow("boom");
+
+      const retryOk = await withIdempotency(
+        store,
+        {
+          scope: "thread.turn",
+          userId: session.userId,
+          key: retryKey,
+          payloadJson: JSON.stringify({ message: "hi" }),
+          nowMs: 11_000,
+        },
+        parseOkData,
+        async () => okEnvelope({ requestId: "req-d1-retry-ok", data: { ok: true }, message: "OK" }),
+      );
+      expect(retryOk.replayed).toBe(false);
+      expect(retryOk.envelope.requestId).toBe("req-d1-retry-ok");
+
+      // 24h TTL expiry allows fresh payload on same key.
+      const afterTtl = await withIdempotency(
+        store,
+        {
+          scope: "thread.create",
+          userId: session.userId,
+          key,
+          payloadJson: JSON.stringify({ mode: "quest" }),
+          nowMs: 1_000 + 86_400_000 + 100,
+        },
+        parseIdData,
+        async () => okEnvelope({ requestId: "req-d1-ttl", data: { id: "thr_3" }, message: "New" }),
+      );
+      expect(afterTtl.replayed).toBe(false);
+      expect(afterTtl.envelope.requestId).toBe("req-d1-ttl");
+
+      // Corrupt response_json fails closed with 500 IDEMPOTENCY_STORAGE_CORRUPT.
+      await db
+        .prepare(
+          `UPDATE idempotency_keys
+           SET response_json = '{not valid json'
+           WHERE scope = 'thread.create' AND user_id = ?1 AND key = ?2`,
+        )
+        .bind(session.userId, key)
+        .run();
+
+      const corrupt = await withIdempotency(
+        store,
+        {
+          scope: "thread.create",
+          userId: session.userId,
+          key,
+          payloadJson: JSON.stringify({ mode: "quest" }),
+          nowMs: 1_000 + 86_400_000 + 200,
+        },
+        parseIdData,
+        async () => okEnvelope({ requestId: "req-unused", data: { id: "unused" }, message: "Unused" }),
+      );
+      expect(corrupt.replayed).toBe(false);
+      expect(corrupt.envelope.statusCode).toBe(500);
+      expect(corrupt.envelope.responseCode).toBe("IDEMPOTENCY_STORAGE_CORRUPT");
+    } finally {
+      db.close();
+    }
   });
 });

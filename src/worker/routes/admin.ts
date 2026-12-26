@@ -174,14 +174,26 @@ export function registerAdminRoutes(
     const versionId = `pv_${crypto.randomUUID()}`;
     const sha = await sha256Hex(contentMd);
     const now = Date.now();
-    const stmts: D1PreparedStatement[] = [
+    const stmts: D1PreparedStatement[] = [];
+    if (publish) {
+      stmts.push(
+        auth.db
+          .prepare(
+            `UPDATE prompt_versions
+             SET status = 'archived'
+             WHERE prompt_slug = ?1 AND status = 'published'`,
+          )
+          .bind(slug),
+      );
+    }
+    stmts.push(
       auth.db
         .prepare(
           `INSERT INTO prompt_versions (id, prompt_slug, version_number, content_md, content_sha256, change_summary, status, created_by, created_at)
            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
         )
         .bind(versionId, slug, nextVersion, contentMd, sha, changeSummary, publish ? "published" : "draft", auth.session.userId, now),
-    ];
+    );
     if (publish) {
       stmts.push(
         auth.db

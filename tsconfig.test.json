@@ -2,7 +2,7 @@
   "compilerOptions": {
     "target": "ES2022",
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
-    "types": ["vite/client", "node"],
+    "types": ["node", "vite/client"],
     "module": "ESNext",
     "moduleResolution": "bundler",
     "jsx": "react-jsx",
@@ -18,5 +18,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["tests", "vite.config.ts", "vitest.config.ts", "worker-configuration.d.ts"]
+  "include": ["tests", "src/client/vite-env.d.ts", "vite.config.ts", "vitest.config.ts", "worker-configuration.d.ts"]
 }
