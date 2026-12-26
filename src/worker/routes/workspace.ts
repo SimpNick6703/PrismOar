@@ -293,7 +293,8 @@ export function registerWorkspaceRoutes(
       );
     }
     try {
-      const includeProvisioned = c.req.query("includeProvisioned") === "true";
+      const includeProvisioned =
+        creds.source !== "hosted" && c.req.query("includeProvisioned") === "true";
       const allModels = await fetchModelsCached(creds, now);
       const models = filterChatModels(allModels, includeProvisioned);
       return jsonResponse(

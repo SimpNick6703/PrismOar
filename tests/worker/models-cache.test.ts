@@ -93,7 +93,8 @@ describe("GET /api/models isolate TTL cache and no-store HTTP headers", () => {
     expect(body1.data?.models.map((m) => m.id)).toEqual(["sarvam-105b"]);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
 
-    // Repeat with includeProvisioned=true reuses the exact same cached raw catalog with no-store.
+    // Repeat with includeProvisioned=true on hosted credentials reuses the cached catalog
+    // while keeping hosted provisioned gating intact.
     const res2 = await worker.fetch(
       new Request("https://prismoar.example.com/api/models?includeProvisioned=true", {
         headers: { Cookie: "__Host-session=session_token_models_0123456789abcdef" },
@@ -107,7 +108,7 @@ describe("GET /api/models isolate TTL cache and no-store HTTP headers", () => {
       models: ReadonlyArray<{ id: string }>;
     }>;
     expect(body2.data?.source).toBe("hosted");
-    expect(body2.data?.models.map((m) => m.id)).toEqual(["sarvam-105b", "sarvam-provisioned-pro"]);
+    expect(body2.data?.models.map((m) => m.id)).toEqual(["sarvam-105b"]);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
 
     // Different session BYOK key is isolated from hosted cache entry and reflects new source immediately.
@@ -127,6 +128,30 @@ describe("GET /api/models isolate TTL cache and no-store HTTP headers", () => {
       models: ReadonlyArray<{ id: string }>;
     }>;
     expect(body3.data?.source).toBe("byok_session");
+    expect(body3.data?.models.map((m) => m.id)).toEqual(["sarvam-105b"]);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    // Toggling includeProvisioned=true on BYOK reuses the cached raw catalog without another upstream fetch.
+    const res3Provisioned = await worker.fetch(
+      new Request("https://prismoar.example.com/api/models?includeProvisioned=true", {
+        headers: {
+          Cookie: "__Host-session=session_token_models_0123456789abcdef",
+          "X-Sarvam-Key": "byok-key-distinct-1",
+        },
+      }),
+      env,
+    );
+    expect(res3Provisioned.status).toBe(200);
+    expect(res3Provisioned.headers.get("Cache-Control")).toBe("no-store");
+    const body3Provisioned = (await res3Provisioned.json()) as ApiEnvelope<{
+      source: string;
+      models: ReadonlyArray<{ id: string }>;
+    }>;
+    expect(body3Provisioned.data?.source).toBe("byok_session");
+    expect(body3Provisioned.data?.models.map((m) => m.id)).toEqual([
+      "sarvam-105b",
+      "sarvam-provisioned-pro",
+    ]);
     expect(fetchSpy).toHaveBeenCalledTimes(2);
 
     // Advance past 300s TTL -> refreshes upstream.
