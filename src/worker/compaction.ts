@@ -8,8 +8,23 @@ import { renderPromptTemplate } from "./prompts.js";
 const ABSOLUTE_COMPACTION_CAP_TOKENS = 600_000;
 const CONTEXT_COMPACTION_RATIO = 0.9;
 const DEFAULT_FALLBACK_CONTEXT_LENGTH = 128_000;
+const MAX_COMPACTION_ROWS = 50;
+const MAX_COMPACTION_CHARS = 120_000;
 export const MIN_CONTEXT_LENGTH = 8_192;
 export const MAX_CONTEXT_LENGTH = 2_000_000;
+
+interface CompactionAggregateRow {
+  readonly cnt: number;
+  readonly total_tokens: number;
+}
+
+interface CompactionMessageRow {
+  readonly id: string;
+  readonly role: string;
+  readonly content_text: string;
+  readonly token_estimate: number;
+  readonly created_at: number;
+}
 
 export interface TranscriptSearchHit {
   readonly messageId: string;
@@ -142,6 +157,11 @@ export async function searchTranscriptFts(
   }));
 }
 
+export const COMPACTION_PRECHECK_SQL = `SELECT COUNT(*) AS cnt,
+       COALESCE(SUM(CASE WHEN token_estimate > 0 THEN token_estimate ELSE (LENGTH(content_text) + 3) / 4 END), 0) AS total_tokens
+FROM messages
+WHERE thread_id = ?1 AND compaction_id IS NULL`;
+
 /**
  * Compacts older uncompacted messages using the currently selected model when triggered on send.
  */
@@ -155,23 +175,15 @@ export async function runCompactionIfNeeded(
   nowMs = Date.now(),
   fetchImpl: typeof fetch = fetch,
 ): Promise<CompactionResult> {
-  const rows = await db
-    .prepare(
-      `SELECT id, role, content_text, token_estimate
-       FROM messages
-       WHERE thread_id = ?1 AND compaction_id IS NULL
-       ORDER BY created_at ASC`,
-    )
+  const agg = await db
+    .prepare(COMPACTION_PRECHECK_SQL)
     .bind(threadId)
-    .all<{ id: string; role: string; content_text: string; token_estimate: number }>();
+    .first<CompactionAggregateRow>();
 
-  const messages = rows.results ?? [];
-  const totalTokens = messages.reduce(
-    (sum, msg) => sum + (msg.token_estimate > 0 ? msg.token_estimate : estimateTokens(msg.content_text)),
-    0,
-  );
+  const messageCount = Number(agg?.cnt ?? 0);
+  const totalTokens = Number(agg?.total_tokens ?? 0);
 
-  if (!shouldCompactOnPromptSend(totalTokens, contextLength) || messages.length < 4) {
+  if (messageCount < 4 || !shouldCompactOnPromptSend(totalTokens, contextLength)) {
     return {
       compacted: false,
       coveredMessageCount: 0,
@@ -179,11 +191,50 @@ export async function runCompactionIfNeeded(
     };
   }
 
-  const cutoff = Math.max(1, Math.floor(messages.length * 0.7));
-  const toCompact = messages.slice(0, cutoff);
-  const chunkText = toCompact
-    .map((msg) => `[${msg.role}] ${msg.content_text}`)
-    .join("\n\n");
+  const cutoff = Math.min(MAX_COMPACTION_ROWS, Math.max(1, Math.floor(messageCount * 0.7)));
+  const rows = await db
+    .prepare(
+      `SELECT id, role, content_text, token_estimate, created_at
+       FROM messages
+       WHERE thread_id = ?1 AND compaction_id IS NULL
+       ORDER BY created_at ASC, id ASC
+       LIMIT ?2`,
+    )
+    .bind(threadId, cutoff)
+    .all<CompactionMessageRow>();
+
+  const fetched = rows.results ?? [];
+  if (fetched.length === 0) {
+    return {
+      compacted: false,
+      coveredMessageCount: 0,
+      sourceTokenEstimate: totalTokens,
+    };
+  }
+
+  const toCompact: CompactionMessageRow[] = [];
+  const chunkParts: string[] = [];
+  let charCount = 0;
+  for (const msg of fetched) {
+    const formatted = `[${msg.role}] ${msg.content_text}`;
+    const nextLen = charCount + (chunkParts.length > 0 ? 2 : 0) + formatted.length;
+    if (toCompact.length > 0 && nextLen > MAX_COMPACTION_CHARS) {
+      break;
+    }
+    toCompact.push(msg);
+    chunkParts.push(formatted);
+    charCount = nextLen;
+  }
+
+  const chunkText = chunkParts.join("\n\n");
+  const lastCompacted = toCompact[toCompact.length - 1];
+  if (lastCompacted === undefined) {
+    return {
+      compacted: false,
+      coveredMessageCount: 0,
+      sourceTokenEstimate: totalTokens,
+    };
+  }
 
   const promptText = renderPromptTemplate(
     promptTemplateMd,
@@ -218,11 +269,15 @@ export async function runCompactionIfNeeded(
     db
       .prepare("UPDATE threads SET active_compaction_id = ?1 WHERE id = ?2")
       .bind(compactionId, threadId),
-    ...toCompact.map((msg) =>
-      db
-        .prepare("UPDATE messages SET compaction_id = ?1 WHERE id = ?2")
-        .bind(compactionId, msg.id),
-    ),
+    db
+      .prepare(
+        `UPDATE messages
+         SET compaction_id = ?1
+         WHERE thread_id = ?2
+           AND compaction_id IS NULL
+           AND (created_at < ?3 OR (created_at = ?3 AND id <= ?4))`,
+      )
+      .bind(compactionId, threadId, lastCompacted.created_at, lastCompacted.id),
   ]);
 
   return {

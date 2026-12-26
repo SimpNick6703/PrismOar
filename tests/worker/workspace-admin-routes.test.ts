@@ -92,6 +92,7 @@ function createAdminSessionDb(sessionTokenHash: string, csrfHash: string): D1Dat
                   expires_at: futureExpiry,
                   display_name: "Admin",
                   avatar_url: null,
+                  is_admin: 1,
                 } as T;
               }
               if (query.includes("admin_allowlist")) {

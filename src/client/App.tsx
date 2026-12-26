@@ -18,6 +18,39 @@ import {
   type RouteTab,
 } from "./routes.js";
 
+export type { RouteTab };
+
+export interface RouteMetaEntry {
+  readonly title: string;
+  readonly navLabel: string;
+}
+
+export const ROUTE_META: Readonly<Record<RouteTab, RouteMetaEntry>> = {
+  overview: { title: "Overview - PrismOar", navLabel: "Overview" },
+  workspace: { title: "Workspace - PrismOar", navLabel: "Workspace" },
+  diff: { title: "Diff Viewer - PrismOar", navLabel: "Diff Viewer" },
+  settings: { title: "Settings - PrismOar", navLabel: "Settings" },
+  admin: { title: "Admin Console - PrismOar", navLabel: "Admin" },
+  privacy: { title: "Privacy Policy - PrismOar", navLabel: "Privacy" },
+  terms: { title: "Terms of Service - PrismOar", navLabel: "Terms" },
+};
+
+/**
+ * Resolves the document title for the active route and auth state (WCAG 2.2 SC 2.4.2).
+ */
+export function getDocumentTitle(
+  route: RouteTab,
+  me: { readonly effectiveRole: "admin" | "user" } | null,
+): string {
+  if (route === "settings" && me === null) {
+    return "Sign In Required - PrismOar";
+  }
+  if (route === "admin" && me?.effectiveRole !== "admin") {
+    return "Admin Access Required - PrismOar";
+  }
+  return ROUTE_META[route].title;
+}
+
 interface HealthState {
   readonly status: "loading" | "ok" | "error";
   readonly requestId: string | null;
@@ -45,6 +78,9 @@ const STARTER_PATHS: readonly string[] = [
 ];
 
 function initialRoute(): RouteTab {
+  if (typeof window === "undefined") {
+    return "overview";
+  }
   return pathToRoute(window.location.pathname);
 }
 
@@ -86,6 +122,10 @@ export function App(): ReactElement {
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
+
+  useEffect(() => {
+    document.title = getDocumentTitle(route, me);
+  }, [route, me]);
 
   useEffect(() => {
     let active = true;
@@ -238,9 +278,13 @@ export function App(): ReactElement {
 
   return (
     <div className="app-shell">
+      <a className="skip-link" href="#main-content">
+        Skip to main content
+      </a>
+
       <div className="app-header-stack">
         {me?.previewRole === "user" && (
-          <div className="view-as-ribbon" role="status">
+          <div className="view-as-ribbon" role="status" aria-live="polite">
             <span>Viewing as User (admin routes return 403)</span>
             <button
               type="button"
@@ -265,15 +309,15 @@ export function App(): ReactElement {
         <nav className="nav-tabs" aria-label="Primary navigation">
           {(
             [
-              ["overview", "Overview"],
-              ["workspace", "Workspace"],
-              ["diff", "Diff Viewer"],
-              ...(me !== null ? ([["settings", "Settings"]] as const) : []),
-              ...(me?.effectiveRole === "admin" ? ([["admin", "Admin"]] as const) : []),
-              ["privacy", "Privacy"],
-              ["terms", "Terms"],
+              "overview",
+              "workspace",
+              "diff",
+              ...(me !== null ? (["settings"] as const) : []),
+              ...(me?.effectiveRole === "admin" ? (["admin"] as const) : []),
+              "privacy",
+              "terms",
             ] as const
-          ).map(([id, label]) => (
+          ).map((id) => (
             <a
               key={id}
               href={routeToPath(id)}
@@ -281,7 +325,7 @@ export function App(): ReactElement {
               aria-current={route === id ? "page" : undefined}
               onClick={(event) => handleNavClick(event, id)}
             >
-              {label}
+              {ROUTE_META[id].navLabel}
             </a>
           ))}
         </nav>
@@ -306,10 +350,18 @@ export function App(): ReactElement {
                   : "api: error"}
             </span>
           </button>
+          <span className="sr-only" role="status" aria-live="polite">
+            {health.status === "loading"
+              ? ""
+              : health.status === "ok"
+                ? "API health check ok."
+                : "API health check error."}
+          </span>
 
           <button
             type="button"
             className="btn btn-sm"
+            aria-pressed={theme === "light"}
             onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
           >
             {theme === "dark" ? "Soft Light" : "Low-Glare Dark"}
@@ -327,7 +379,11 @@ export function App(): ReactElement {
       </header>
       </div>
 
-      <main className={`main-container${route === "workspace" ? " workspace-wide" : ""}`}>
+      <main
+        id="main-content"
+        tabIndex={-1}
+        className={`main-container${route === "workspace" ? " workspace-wide" : ""}`}
+      >
         {route === "overview" && (
           <BlueprintLanding
             starters={starters}
@@ -355,13 +411,48 @@ export function App(): ReactElement {
           />
         )}
         {route === "workspace" && activeBundle === null && (
-          <p className="starter-meta">Loading starter bundles...</p>
+          <section className="legal-card">
+            <h1>Workspace</h1>
+            <p className="starter-meta" role="status" aria-live="polite">
+              Loading starter bundles...
+            </p>
+          </section>
         )}
         {route === "diff" && <SplitDiffDemo />}
         {route === "settings" && me !== null && (
           <SettingsView userAuditLogEnabled={me.features?.userAuditLogEnabled !== false} />
         )}
+        {route === "settings" && me === null && (
+          <section className="legal-card">
+            <h1>Sign in required</h1>
+            <p>Sign in with a configured OAuth provider to manage settings, credits, and BYOK keys.</p>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => navigate("overview")}
+            >
+              Return to Overview
+            </button>
+          </section>
+        )}
         {route === "admin" && me?.effectiveRole === "admin" && <AdminConsole />}
+        {route === "admin" && me?.effectiveRole !== "admin" && (
+          <section className="legal-card">
+            <h1>Admin access required</h1>
+            <p>
+              {me?.previewRole === "user"
+                ? "Exit View as User mode to access the Admin Console."
+                : "Sign in with an administrator account to access the Admin Console."}
+            </p>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => navigate("overview")}
+            >
+              Return to Overview
+            </button>
+          </section>
+        )}
         {route === "privacy" && <LegalPages kind="privacy" />}
         {route === "terms" && <LegalPages kind="terms" />}
       </main>

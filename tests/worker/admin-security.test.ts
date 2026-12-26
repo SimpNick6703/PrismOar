@@ -48,6 +48,7 @@ function createAdminMockDb(state: AdminMockState): D1Database {
               expires_at: Date.now() + 60_000,
               display_name: "Admin User",
               avatar_url: null,
+              is_admin: 1,
             },
           ],
           meta: { changes: 0 },

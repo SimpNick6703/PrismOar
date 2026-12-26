@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent, type ReactElement } from "react";
 import { formatLocalDateTime } from "../../shared/format-time.js";
 import { apiFetch, getSessionByokKey, setSessionByokKey } from "../api.js";
+import { FormField } from "./FormField.js";
 
 export interface CreditsData {
   readonly percentUsed: number;
@@ -198,8 +199,10 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
   return (
     <section>
       <div className="section-title">
-        <h2>Settings &amp; Credentials</h2>
-        {statusMsg !== null && <span className="starter-meta">{statusMsg}</span>}
+        <h1>Settings &amp; Credentials</h1>
+        <span className="starter-meta" role="status" aria-live="polite">
+          {statusMsg ?? ""}
+        </span>
       </div>
 
       <div className="settings-grid">
@@ -238,18 +241,19 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
             <span className="tile-tag">session-only default</span>
           </div>
           <form className="panel-body" onSubmit={(e) => void handleSaveByok(e)}>
-            <label className="starter-meta" htmlFor="byok-api-key-input">
-              Provider API key
-            </label>
-            <input
-              id="byok-api-key-input"
-              type="password"
-              className="text-input"
-              value={byokInput}
-              onChange={(e) => setByokInput(e.target.value)}
-              placeholder="Paste provider API key..."
-              autoComplete="off"
-            />
+            <FormField id="byok-api-key-input" label="Provider API key">
+              {({ id }) => (
+                <input
+                  id={id}
+                  type="password"
+                  className="text-input"
+                  value={byokInput}
+                  onChange={(e) => setByokInput(e.target.value)}
+                  placeholder="Paste provider API key..."
+                  autoComplete="off"
+                />
+              )}
+            </FormField>
             <label className="check-row">
               <input
                 type="checkbox"
