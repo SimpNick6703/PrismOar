@@ -443,10 +443,17 @@ export async function loadSession(
   const row = await db
     .prepare(
       `SELECT s.token_hash, s.user_id, s.csrf_hash, s.preview_role, s.expires_at,
-              u.display_name, u.avatar_url
+              u.display_name, u.avatar_url,
+              EXISTS(
+                SELECT 1
+                FROM user_identities ui
+                JOIN admin_allowlist aa
+                  ON aa.provider = ui.provider AND aa.provider_user_id = ui.provider_user_id
+                WHERE ui.user_id = s.user_id
+              ) AS is_admin
        FROM sessions s
        JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ? AND s.expires_at > ?`,
+       WHERE s.token_hash = ?1 AND s.expires_at > ?2`,
     )
     .bind(tokenHash, now)
     .first<{
@@ -457,25 +464,14 @@ export async function loadSession(
       expires_at: number;
       display_name: string;
       avatar_url: string | null;
+      is_admin: number;
     }>();
 
   if (row === null) {
     return null;
   }
 
-  const adminRow = await db
-    .prepare(
-      `SELECT 1 AS is_admin
-       FROM user_identities ui
-       JOIN admin_allowlist aa
-         ON aa.provider = ui.provider AND aa.provider_user_id = ui.provider_user_id
-       WHERE ui.user_id = ?
-       LIMIT 1`,
-    )
-    .bind(row.user_id)
-    .first<{ is_admin: number }>();
-
-  const actualRole: AppRole = adminRow !== null ? "admin" : "user";
+  const actualRole: AppRole = Number(row.is_admin) === 1 ? "admin" : "user";
   const previewRole: PreviewRole = row.preview_role === "user" ? "user" : null;
   const effectiveRole = computeEffectiveRole(actualRole, previewRole);
 
