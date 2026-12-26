@@ -2,6 +2,7 @@ import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope } from "../../../shared/api-envelope.js";
 import { asTrimmedString, parseRecord } from "../../../shared/runtime-guards.js";
 import type { AppEnv } from "../../env.js";
+import { pushInitialCommitToArtifacts } from "../../git-pack-push.js";
 import {
   canExportGit,
   computeCanonicalExportHash,
@@ -134,6 +135,8 @@ export function registerWorkspaceGitExportRoutes(
 
     let remoteUrl: string | undefined;
     let cloneToken: string | undefined;
+    let headSha: string | undefined;
+    let exportStatus: "pending_push" | "active" = "pending_push";
     if (c.env.ARTIFACTS !== undefined) {
       try {
         const created = await c.env.ARTIFACTS.create(repoName, {
@@ -142,6 +145,52 @@ export function registerWorkspaceGitExportRoutes(
         });
         remoteUrl = created.remote;
         cloneToken = created.token;
+
+        const pushed = await pushInitialCommitToArtifacts({
+          remoteUrl: created.remote,
+          writeToken: created.token,
+          branch: "main",
+          files,
+          message: `PrismOar snapshot (${threadId.slice(0, 12)})`,
+          timestampSec: Math.floor(insertNow / 1000),
+        });
+        headSha = pushed.commitSha;
+        exportStatus = "active";
+
+        await auth.db.batch([
+          auth.db
+            .prepare(
+              `UPDATE exported_repos
+               SET head_sha = ?1, status = 'active'
+               WHERE repo_name = ?2 AND user_id = ?3 AND thread_id = ?4`,
+            )
+            .bind(headSha, repoName, auth.session.userId, threadId),
+          auth.db
+            .prepare(
+              `UPDATE threads SET last_export_hash = ?1 WHERE id = ?2 AND user_id = ?3`,
+            )
+            .bind(nextHash, threadId, auth.session.userId),
+        ]);
+
+        // Mint a read-only clone token and revoke the temporary write token when supported.
+        try {
+          const repo = await c.env.ARTIFACTS.get(repoName);
+          try {
+            const readTok = await repo.createToken("read", TWENTY_FOUR_HOURS_MS / 1000);
+            cloneToken = readTok.plaintext;
+            await repo.revokeToken(created.token);
+          } finally {
+            const disposeSymbol = (Symbol as { readonly dispose?: symbol }).dispose;
+            if (disposeSymbol !== undefined) {
+              const maybeDispose = Reflect.get(repo, disposeSymbol);
+              if (typeof maybeDispose === "function") {
+                (maybeDispose as () => void).call(repo);
+              }
+            }
+          }
+        } catch {
+          // Keep initial token as fallback if read-only swap fails.
+        }
       } catch (err: unknown) {
         const errName = err instanceof Error ? err.name : "UnknownError";
         const errCode =
@@ -149,7 +198,7 @@ export function registerWorkspaceGitExportRoutes(
             ? err.code
             : undefined;
         setDebugInfo(c, {
-          stage: "artifacts_create",
+          stage: "artifacts_push",
           errorName: errName,
           ...(errCode !== undefined ? { artifactsCode: errCode } : {}),
         });
@@ -157,13 +206,20 @@ export function registerWorkspaceGitExportRoutes(
           .prepare(`DELETE FROM exported_repos WHERE repo_name = ?1 AND user_id = ?2 AND status = 'pending_push'`)
           .bind(repoName, auth.session.userId)
           .run();
+        if (remoteUrl !== undefined) {
+          try {
+            await c.env.ARTIFACTS.delete(repoName);
+          } catch {
+            // Best-effort cleanup of empty repo after failed initial push.
+          }
+        }
         return jsonResponse<null>(
           requestId,
           errorEnvelope({
             requestId,
             statusCode: 502,
             responseCode: "ARTIFACTS_CREATE_FAILED",
-            message: "Could not provision the temporary Git snapshot repository.",
+            message: "Could not populate the temporary Git snapshot repository.",
             retryable: true,
           }),
         );
@@ -180,13 +236,17 @@ export function registerWorkspaceGitExportRoutes(
           branch: "main",
           contentSha256: nextHash,
           expiresAt: insertNow + TWENTY_FOUR_HOURS_MS,
+          status: exportStatus,
+          ...(headSha !== undefined ? { headSha } : {}),
           ...(remoteUrl !== undefined ? { remoteUrl } : {}),
           ...(cloneToken !== undefined ? { cloneToken } : {}),
         },
         message:
-          remoteUrl !== undefined
-            ? "Git snapshot repository created. Clone and push your files, then finalize the commit SHA."
-            : "Git export prepared.",
+          exportStatus === "active"
+            ? "Git snapshot populated and ready to clone."
+            : remoteUrl !== undefined
+              ? "Git snapshot repository created. Clone and push your files, then finalize the commit SHA."
+              : "Git export prepared.",
       }),
     );
   });

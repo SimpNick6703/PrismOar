@@ -27,6 +27,8 @@ export type GitExportPrepareData =
       readonly branch: string;
       readonly contentSha256: string;
       readonly expiresAt: number;
+      readonly status?: string | undefined;
+      readonly headSha?: string | undefined;
       readonly remoteUrl?: string | undefined;
       readonly cloneToken?: string | undefined;
     };
@@ -76,12 +78,18 @@ export function parseGitExportPrepareResult(value: unknown): GitExportPrepareDat
     rawRemote !== null && rawRemote.startsWith("https://") ? rawRemote : undefined;
   const rawToken = parseString(rec["cloneToken"]);
   const cloneToken = rawToken !== null && rawToken.length > 0 ? rawToken : undefined;
+  const rawHeadSha = parseString(rec["headSha"]);
+  const headSha = rawHeadSha !== null && rawHeadSha.length > 0 ? rawHeadSha : undefined;
+  const rawStatus = parseString(rec["status"]);
+  const status = rawStatus !== null && rawStatus.length > 0 ? rawStatus : undefined;
   return {
     changed: true,
     repoName,
     branch,
     contentSha256,
     expiresAt,
+    ...(status !== undefined ? { status } : {}),
+    ...(headSha !== undefined ? { headSha } : {}),
     ...(remoteUrl !== undefined ? { remoteUrl } : {}),
     ...(cloneToken !== undefined ? { cloneToken } : {}),
   };
