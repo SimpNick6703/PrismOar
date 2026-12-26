@@ -821,21 +821,6 @@ a {
   color: var(--text);
 }
 
-.meter-track {
-  width: 100%;
-  height: 10px;
-  border-radius: 999px;
-  background: var(--bg-inset);
-  border: 1px solid var(--border);
-  overflow: hidden;
-}
-
-.meter-fill {
-  height: 100%;
-  background: var(--accent);
-  transition: width 180ms ease;
-}
-
 .credit-progress {
   appearance: none;
   -webkit-appearance: none;
