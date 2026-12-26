@@ -1,0 +1,29 @@
+{
+  "id": "starter-system-design-tradeoffs",
+  "title": "System Design Tradeoff Graph",
+  "mode": "guided_chat",
+  "graph": {
+    "nodes": [
+      { "id": "intake", "label": "Write-Heavy Event Stream", "kind": "prompt" },
+      { "id": "queue", "label": "Async Queue + Batch Flush", "kind": "option" },
+      { "id": "sync", "label": "Synchronous Dual Write", "kind": "option" },
+      { "id": "decision", "label": "Final Architecture Choice", "kind": "terminal" }
+    ],
+    "edges": [
+      { "src": "intake", "dst": "queue", "label": "prioritize outage tolerance", "probability": 0.72 },
+      { "src": "intake", "dst": "sync", "label": "prioritize strict immediacy", "probability": 0.28 },
+      { "src": "queue", "dst": "decision", "label": "document replay bounds", "probability": 0.85 },
+      { "src": "sync", "dst": "decision", "label": "document tail latency risk", "probability": 0.6 }
+    ]
+  },
+  "files": [
+    {
+      "path": "manifest.json",
+      "content": "{\n  \"id\": \"starter-system-design-tradeoffs\",\n  \"mode\": \"guided_chat\"\n}\n"
+    },
+    {
+      "path": "nodes/intake.md",
+      "content": "# Write-Heavy Event Stream\n\nCompare an outbox/queue design against synchronous dual writes when downstream storage is flaky.\n"
+    }
+  ]
+}

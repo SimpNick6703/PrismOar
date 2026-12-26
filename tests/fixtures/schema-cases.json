@@ -1,0 +1,81 @@
+{
+  "limits": {
+    "maxFileBytes": 262144,
+    "maxBundleBytes": 5242880,
+    "maxNodes": 100,
+    "maxEdges": 300,
+    "maxDiffLines": 500,
+    "maxExportLines": 2000
+  },
+  "allowedExtensions": [".md", ".json", ".txt", ".log", ".diff"],
+  "pathCases": [
+    { "name": "valid markdown", "path": "nodes/root-cause.md", "valid": true },
+    { "name": "valid json", "path": "manifest.json", "valid": true },
+    { "name": "valid log", "path": "logs/edge.log", "valid": true },
+    { "name": "valid diff", "path": "patches/fix.diff", "valid": true },
+    { "name": "valid txt", "path": "notes/summary.txt", "valid": true },
+    { "name": "blocked python", "path": "scripts/app.py", "valid": false, "code": "DISALLOWED_EXTENSION" },
+    { "name": "blocked rust", "path": "src/main.rs", "valid": false, "code": "DISALLOWED_EXTENSION" },
+    { "name": "blocked yaml", "path": "config.yaml", "valid": false, "code": "DISALLOWED_EXTENSION" },
+    { "name": "blocked svg", "path": "icon.svg", "valid": false, "code": "DISALLOWED_EXTENSION" },
+    { "name": "blocked html", "path": "index.html", "valid": false, "code": "DISALLOWED_EXTENSION" },
+    { "name": "blocked zip", "path": "archive.zip", "valid": false, "code": "DISALLOWED_EXTENSION" },
+    { "name": "blocked png", "path": "image.png", "valid": false, "code": "DISALLOWED_EXTENSION" },
+    { "name": "traversal unix", "path": "../secret.md", "valid": false, "code": "PATH_TRAVERSAL" },
+    { "name": "traversal nested", "path": "nodes/../../etc/passwd.txt", "valid": false, "code": "PATH_TRAVERSAL" },
+    { "name": "traversal windows", "path": "nodes\\..\\secret.md", "valid": false, "code": "PATH_TRAVERSAL" },
+    { "name": "leading slash", "path": "/abs/file.md", "valid": false, "code": "PATH_TRAVERSAL" },
+    { "name": "empty path", "path": "", "valid": false, "code": "INVALID_PATH" }
+  ],
+  "lineCountCases": [
+    { "name": "empty string", "text": "", "lines": 0 },
+    { "name": "single line no newline", "text": "hello", "lines": 1 },
+    { "name": "single line with lf", "text": "hello\n", "lines": 1 },
+    { "name": "two lines with crlf", "text": "a\r\nb", "lines": 2 },
+    { "name": "two lines with trailing crlf", "text": "a\r\nb\r\n", "lines": 2 },
+    { "name": "three lines mixed", "text": "a\r\nb\nc", "lines": 3 }
+  ],
+  "modes": ["diagnose", "guided_chat", "quest"],
+  "binarySamples": [
+    { "name": "null byte in md", "content": "ok\u0000bad", "valid": false, "code": "BINARY_CONTENT" },
+    { "name": "clean utf8 md", "content": "# Clean heading\nBody line.\n", "valid": true }
+  ],
+  "graphCases": [
+    {
+      "name": "valid acyclic diagnose graph",
+      "mode": "diagnose",
+      "nodes": [
+        { "id": "start", "label": "Spike Detected", "kind": "symptom" },
+        { "id": "dns", "label": "DNS Timeout", "kind": "hypothesis" },
+        { "id": "resolved", "label": "Root Cause", "kind": "terminal" }
+      ],
+      "edges": [
+        { "src": "start", "dst": "dns", "label": "check resolver", "probability": 0.7 },
+        { "src": "dns", "dst": "resolved", "label": "confirm TTL", "probability": 0.9 }
+      ],
+      "valid": true
+    },
+    {
+      "name": "dangling edge target",
+      "mode": "guided_chat",
+      "nodes": [{ "id": "a", "label": "Start", "kind": "prompt" }],
+      "edges": [{ "src": "a", "dst": "missing", "label": "next", "probability": 0.5 }],
+      "valid": false,
+      "code": "DANGLING_EDGE"
+    },
+    {
+      "name": "cycle detected",
+      "mode": "quest",
+      "nodes": [
+        { "id": "a", "label": "Step A", "kind": "choice" },
+        { "id": "b", "label": "Step B", "kind": "choice" }
+      ],
+      "edges": [
+        { "src": "a", "dst": "b", "label": "forward", "probability": 0.5 },
+        { "src": "b", "dst": "a", "label": "loop", "probability": 0.5 }
+      ],
+      "valid": false,
+      "code": "CYCLE_DETECTED"
+    }
+  ]
+}
