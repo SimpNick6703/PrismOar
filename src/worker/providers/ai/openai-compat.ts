@@ -1,6 +1,6 @@
+import { safeFetch } from "../../outbound-fetch.js";
 import { assertSafeHttpsUrl } from "../../security.js";
 
-const DEFAULT_USER_AGENT = "PrismOar/1.0";
 const DEFAULT_TIMEOUT_MS = 15_000;
 
 export interface OpenAiCompatConfig {
@@ -204,21 +204,25 @@ export async function fetchModels(
   fetchImpl: typeof fetch = fetch,
 ): Promise<ModelMetadata[]> {
   const endpoint = buildEndpointUrl(config.baseUrl, "/models");
-  const response = await fetchImpl(endpoint, {
-    method: "GET",
-    headers: {
-      Authorization: `Bearer ${config.apiKey}`,
-      Accept: "application/json",
-      "User-Agent": DEFAULT_USER_AGENT,
+  return safeFetch(
+    endpoint,
+    {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${config.apiKey}`,
+        Accept: "application/json",
+      },
+      timeoutMs: config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      fetchImpl,
     },
-    redirect: "manual",
-    signal: AbortSignal.timeout(config.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-  });
-  if (!response.ok) {
-    throw new Error(`Models request failed with status ${response.status}.`);
-  }
-  const payload: unknown = await response.json();
-  return parseModelsResponse(payload);
+    async (response): Promise<ModelMetadata[]> => {
+      if (!response.ok) {
+        throw new Error(`Models request failed with status ${response.status}.`);
+      }
+      const payload: unknown = await response.json();
+      return parseModelsResponse(payload);
+    },
+  );
 }
 
 /**
@@ -249,43 +253,46 @@ export async function createChatCompletion(
     bodyPayload["reasoning_effort"] = input.reasoningEffort;
   }
 
-  const response = await fetchImpl(endpoint, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${config.apiKey}`,
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      "User-Agent": DEFAULT_USER_AGENT,
+  return safeFetch(
+    endpoint,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${config.apiKey}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(bodyPayload),
+      timeoutMs: config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      fetchImpl,
     },
-    body: JSON.stringify(bodyPayload),
-    redirect: "manual",
-    signal: AbortSignal.timeout(config.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-  });
+    async (response): Promise<ChatCompletionResult> => {
+      if (!response.ok) {
+        throw new Error(`Chat completion failed with status ${response.status}.`);
+      }
 
-  if (!response.ok) {
-    throw new Error(`Chat completion failed with status ${response.status}.`);
-  }
+      const raw: unknown = await response.json();
+      const root = asRecord(raw);
+      const choices = Array.isArray(root?.["choices"]) ? root["choices"] : [];
+      const firstChoice = asRecord(choices[0]);
+      const message = asRecord(firstChoice?.["message"]);
+      const content = typeof message?.["content"] === "string" ? message["content"] : "";
+      const finishReason = asString(firstChoice?.["finish_reason"]) ?? "stop";
+      const usageRec = asRecord(root?.["usage"]);
+      const promptTokens = asNumber(usageRec?.["prompt_tokens"]) ?? 0;
+      const completionTokens = asNumber(usageRec?.["completion_tokens"]) ?? 0;
+      const totalTokens = asNumber(usageRec?.["total_tokens"]) ?? promptTokens + completionTokens;
 
-  const raw: unknown = await response.json();
-  const root = asRecord(raw);
-  const choices = Array.isArray(root?.["choices"]) ? root["choices"] : [];
-  const firstChoice = asRecord(choices[0]);
-  const message = asRecord(firstChoice?.["message"]);
-  const content = typeof message?.["content"] === "string" ? message["content"] : "";
-  const finishReason = asString(firstChoice?.["finish_reason"]) ?? "stop";
-  const usageRec = asRecord(root?.["usage"]);
-  const promptTokens = asNumber(usageRec?.["prompt_tokens"]) ?? 0;
-  const completionTokens = asNumber(usageRec?.["completion_tokens"]) ?? 0;
-  const totalTokens = asNumber(usageRec?.["total_tokens"]) ?? promptTokens + completionTokens;
-
-  return {
-    model: asString(root?.["model"]) ?? input.model,
-    content,
-    finishReason,
-    usage: {
-      promptTokens,
-      completionTokens,
-      totalTokens,
+      return {
+        model: asString(root?.["model"]) ?? input.model,
+        content,
+        finishReason,
+        usage: {
+          promptTokens,
+          completionTokens,
+          totalTokens,
+        },
+      };
     },
-  };
+  );
 }

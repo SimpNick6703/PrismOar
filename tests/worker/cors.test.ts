@@ -45,6 +45,10 @@ describe("worker CORS headers", () => {
     );
     expect(okPreflight.status).toBe(204);
     expect(okPreflight.headers.get("Access-Control-Allow-Origin")).toBe("http://localhost:5173");
+    expect(okPreflight.headers.get("X-Request-Id")).toBeTruthy();
+    expect(okPreflight.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(okPreflight.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(okPreflight.headers.get("Content-Security-Policy")).toContain("default-src 'self'");
 
     const badPreflight = await worker.fetch(
       new Request("https://prismoar.simpnick6703.dpdns.org/api/health", {
@@ -55,5 +59,9 @@ describe("worker CORS headers", () => {
     );
     expect(badPreflight.status).toBe(403);
     expect(badPreflight.headers.get("Access-Control-Allow-Origin")).toBeNull();
+    expect(badPreflight.headers.get("X-Request-Id")).toBeTruthy();
+    expect(badPreflight.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(badPreflight.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(badPreflight.headers.get("Content-Security-Policy")).toContain("default-src 'self'");
   });
 });
