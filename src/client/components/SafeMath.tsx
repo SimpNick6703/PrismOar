@@ -320,6 +320,12 @@ function renderEnvironment(cursor: Cursor, envName: string, body: string, depth:
   return table;
 }
 
+function unescapeLatexText(raw: string): string {
+  return raw
+    .replace(/\\([%${}&_#])/g, "$1")
+    .replace(/\\ /g, " ");
+}
+
 function parseAtom(cursor: Cursor, depth: number): { readonly node: ReactNode; readonly isBigOp: boolean } | null {
   skipWhitespace(cursor);
   if (cursor.pos >= cursor.src.length) {
@@ -355,19 +361,19 @@ function parseAtom(cursor: Cursor, depth: number): { readonly node: ReactNode; r
       return { node: mNode("msqrt", nextKey(cursor, "sqrt"), radicand), isBigOp: false };
     }
     if (cmd === "text" || cmd === "textrm" || cmd === "textup") {
-      const raw = readBracedRaw(cursor);
+      const raw = unescapeLatexText(readBracedRaw(cursor));
       return { node: mNode("mtext", nextKey(cursor, "text"), raw), isBigOp: false };
     }
     if (cmd === "mathrm" || cmd === "operatorname") {
-      const raw = readBracedRaw(cursor);
+      const raw = unescapeLatexText(readBracedRaw(cursor));
       return { node: mNode("mi", nextKey(cursor, "rm"), raw, { mathvariant: "normal" }), isBigOp: false };
     }
     if (cmd === "mathbf" || cmd === "boldsymbol") {
-      const raw = readBracedRaw(cursor);
+      const raw = unescapeLatexText(readBracedRaw(cursor));
       return { node: mNode("mi", nextKey(cursor, "bf"), raw, { mathvariant: "bold" }), isBigOp: false };
     }
     if (cmd === "mathit") {
-      const raw = readBracedRaw(cursor);
+      const raw = unescapeLatexText(readBracedRaw(cursor));
       return { node: mNode("mi", nextKey(cursor, "it"), raw, { mathvariant: "italic" }), isBigOp: false };
     }
     if (cmd === "mathbb") {
