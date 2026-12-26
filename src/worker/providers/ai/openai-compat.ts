@@ -145,6 +145,29 @@ function normalizeChatMessages(
   }));
 }
 
+const NON_CHAT_MODEL_RE = /(?:prism|embed|embedding|rerank|tts|stt|bulbul|saaras|moderation|whisper|clef)/i;
+
+/**
+ * Filters a parsed /models list down to chat/completion-capable models only.
+ * Excludes decision routers (e.g. sarvam-prism, clef), embeddings, audio, and moderation models.
+ *
+ * Example:
+ * ```ts
+ * const chatModels = filterChatModels(await fetchModels(cfg));
+ * ```
+ */
+export function filterChatModels(models: readonly ModelMetadata[]): ModelMetadata[] {
+  return models.filter((model) => {
+    if (NON_CHAT_MODEL_RE.test(model.id)) {
+      return false;
+    }
+    if (model.endpoints.length > 0) {
+      return model.endpoints.some((ep) => ep.toLowerCase().includes("chat/completions"));
+    }
+    return true;
+  });
+}
+
 /**
  * Fetches available models from an OpenAI-compatible /models endpoint.
  *

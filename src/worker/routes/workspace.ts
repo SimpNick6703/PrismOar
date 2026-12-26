@@ -19,7 +19,7 @@ import {
   type AppVariables,
 } from "../http-utils.js";
 import { fetchActivePrompt, renderPromptTemplate } from "../prompts.js";
-import { createChatCompletion, fetchModels } from "../providers/ai/openai-compat.js";
+import { createChatCompletion, fetchModels, filterChatModels } from "../providers/ai/openai-compat.js";
 import { moderateInput } from "../providers/moderation/openai-moderation.js";
 import { getAppSetting, getCreditPolicy, maskSecretHint } from "../settings-store.js";
 import { generateThreadTitle } from "../titles.js";
@@ -132,7 +132,8 @@ export function registerWorkspaceRoutes(
       );
     }
     try {
-      const models = await fetchModels({ baseUrl: creds.baseUrl, apiKey: creds.apiKey });
+      const allModels = await fetchModels({ baseUrl: creds.baseUrl, apiKey: creds.apiKey });
+      const models = filterChatModels(allModels);
       return jsonResponse(
         requestId,
         okEnvelope({
