@@ -1,0 +1,60 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import { AdminsTab } from "../../src/client/components/admin/AdminsTab.js";
+import { parseRemovedResult } from "../../src/client/components/admin/types.js";
+
+describe("parseRemovedResult", () => {
+  it("validates removed boolean payloads and rejects malformed responses", () => {
+    expect(parseRemovedResult({ removed: true })).toEqual({ removed: true });
+    expect(parseRemovedResult({ removed: false })).toEqual({ removed: false });
+    expect(parseRemovedResult({ removed: "true" })).toBeNull();
+    expect(parseRemovedResult({})).toBeNull();
+    expect(parseRemovedResult(null)).toBeNull();
+  });
+});
+
+describe("AdminsTab removal controls", () => {
+  it("disables Remove with an accessible explanation when only 1 admin remains", () => {
+    const html = renderToStaticMarkup(
+      createElement(AdminsTab, {
+        admins: [{ provider: "discord", provider_user_id: "1001", note: "bootstrap" }],
+        provider: "discord",
+        providerUserId: "",
+        removingKey: null,
+        onProviderChange: () => {},
+        onProviderUserIdChange: () => {},
+        onAddAdmin: () => {},
+        onRemoveAdmin: () => {},
+      }),
+    );
+
+    expect(html).toContain("Remove");
+    expect(html).toContain("disabled");
+    expect(html).toContain("cannot remove the last remaining admin");
+    expect(html).not.toContain("style=");
+  });
+
+  it("enables Remove buttons when multiple admins exist and disables only the active removing row", () => {
+    const html = renderToStaticMarkup(
+      createElement(AdminsTab, {
+        admins: [
+          { provider: "discord", provider_user_id: "1001", note: "owner" },
+          { provider: "github", provider_user_id: "2002", note: "ops" },
+        ],
+        provider: "discord",
+        providerUserId: "",
+        removingKey: "github:2002",
+        onProviderChange: () => {},
+        onProviderUserIdChange: () => {},
+        onAddAdmin: () => {},
+        onRemoveAdmin: () => {},
+      }),
+    );
+
+    expect(html).toContain('aria-label="Remove discord:1001"');
+    expect(html).toContain("Removing...");
+    expect(html).not.toContain("cannot remove the last remaining admin");
+    expect(html).not.toContain("style=");
+  });
+});

@@ -1,67 +1,62 @@
-import {
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type FormEvent,
-  type PointerEvent,
-  type ReactElement,
-  type WheelEvent,
-} from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import type { CartridgeBundle } from "../../shared/cartridge-schema.js";
-import { formatLocalDateTime } from "../../shared/format-time.js";
-import { buildLearningMap, type LearningNode } from "../../shared/learning-map.js";
+import type { DocIntelProviderId } from "../../shared/doc-intel.js";
+import { buildLearningMap, buildStarterLearningMap } from "../../shared/learning-map.js";
+import { parseLiteral, parseRecord } from "../../shared/runtime-guards.js";
 import { apiFetch } from "../api.js";
-import { SafeMarkdown } from "./SafeMarkdown.js";
+import {
+  formatSubmitError,
+  resolveModelsRefreshFailure,
+  resolveSelectedModel,
+  rollbackFailedMessage,
+  type WorkspaceMessage,
+  type WorkspaceModelItem,
+} from "../workspace-state.js";
+import { ChatPane } from "./workspace/ChatPane.js";
+import { DocIntelPanel } from "./workspace/DocIntelPanel.js";
+import {
+  buildThreadExportFiles,
+  finalizeGitExportHead,
+  parseGitExportPrepareResult,
+  type GitSnapshotState,
+} from "./workspace/git-export.js";
+import { GitSnapshotPanel } from "./workspace/GitSnapshotPanel.js";
+import { LearningMapCanvas } from "./workspace/LearningMapCanvas.js";
+import {
+  computeMapLayout,
+  LAST_MODEL_STORAGE_KEY,
+  normalizeThreadImportPayload,
+  parseCreditsSummary,
+  parseModelsResponse,
+  parseThreadDeletedResult,
+  parseThreadDetail,
+  parseThreadImportResult,
+  parseThreadSummaries,
+  parseThreadSummary,
+  parseThreadUpdatedResult,
+  parseTranscriptSearchHits,
+  parseTurnResponse,
+  SHOW_PROVISIONED_STORAGE_KEY,
+  type CreditsSummary,
+  type Orientation,
+  type PrefillRequest,
+  type ThreadSummary,
+  type WorkspaceViewProps,
+} from "./workspace/parsers.js";
+import { StarterNotesPanel } from "./workspace/StarterNotesPanel.js";
+import { ThreadSidebar } from "./workspace/ThreadSidebar.js";
+import { useDocIntel } from "./workspace/useDocIntel.js";
+import { WorkspaceToolbar } from "./workspace/WorkspaceToolbar.js";
 
-interface WorkspaceViewProps {
-  readonly starters: readonly CartridgeBundle[];
-  readonly activeBundle: CartridgeBundle;
-  readonly onSelectBundle: (bundle: CartridgeBundle) => void;
-  readonly signedIn?: boolean;
-  readonly initialThreadId?: string | null;
-  readonly pendingTopic?: string | null;
-  readonly onClearLaunchState?: () => void;
+const parseDocProviderLiteral = parseLiteral<DocIntelProviderId>("sarvam", "azure");
+
+function parsePreferredDocProvider(value: unknown): DocIntelProviderId | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  return parseDocProviderLiteral(rec["docIntelProvider"]);
 }
 
-type Orientation = "LR" | "TD";
-
-interface ThreadSummary {
-  readonly id: string;
-  readonly title: string;
-  readonly mode: string;
-  readonly lastActivityAt: number;
-}
-
-const LAST_MODEL_STORAGE_KEY = "prismoar.lastModel";
-const SHOW_PROVISIONED_STORAGE_KEY = "prismoar.showProvisionedModels";
-
-interface ModelItem {
-  readonly id: string;
-  readonly displayName?: string | undefined;
-  readonly contextLength?: number | undefined;
-}
-
-interface CreditsSummary {
-  readonly percentUsed: number;
-  readonly byokSaved: boolean;
-}
-
-interface LocalMessage {
-  readonly id: string;
-  readonly role: "user" | "system" | "assistant";
-  readonly text: string;
-  readonly createdAtMs: number;
-}
-
-function nodeStroke(kind: LearningNode["kind"], status: LearningNode["status"]): string {
-  if (kind === "goal") return "var(--sage)";
-  if (kind === "detour") return "var(--amber)";
-  if (kind === "branch") return "var(--teal)";
-  if (status === "active") return "var(--amber)";
-  if (kind === "start" || status === "covered") return "var(--accent)";
-  return "var(--border-strong)";
-}
+export type { ThreadSummary } from "./workspace/parsers.js";
 
 /**
  * Interactive state-machine Learning Map + Chat Workspace:
@@ -78,22 +73,51 @@ export function WorkspaceView({
   signedIn = false,
   initialThreadId = null,
   pendingTopic = null,
+  onSignInClick,
   onClearLaunchState,
+  initialThreads,
+  threadsLoaded = false,
+  onThreadsLoaded,
 }: WorkspaceViewProps): ReactElement {
   const [orientation, setOrientation] = useState<Orientation>("LR");
   const [leftCollapsed, setLeftCollapsed] = useState(false);
   const [chatCollapsed, setChatCollapsed] = useState(false);
-  const [selectedNodeId, setSelectedNodeId] = useState<string>("node-start");
-  const [input, setInput] = useState("");
-  const [searchQuery, setSearchQuery] = useState("");
+  const [starterFilesOpen, setStarterFilesOpen] = useState(false);
+  const [selectedFilePath, setSelectedFilePath] = useState<string>(
+    () =>
+      activeBundle.files.find((f) => f.path.endsWith(".md"))?.path ??
+      activeBundle.files[0]?.path ??
+      "",
+  );
+  const [usingStarterPreview, setUsingStarterPreview] = useState<boolean>(
+    () => pendingTopic === null && initialThreadId === null,
+  );
+  const [selectedNodeId, setSelectedNodeId] = useState<string>(
+    () => activeBundle.graph.nodes[0]?.id ?? "node-start",
+  );
+  const [prefillRequest, setPrefillRequest] = useState<PrefillRequest | null>(null);
+  const [viewResetKey, setViewResetKey] = useState(0);
   const [searchNote, setSearchNote] = useState<string | null>(null);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [lastRequestId, setLastRequestId] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
-  const [threads, setThreads] = useState<readonly ThreadSummary[]>([]);
+  const [renaming, setRenaming] = useState(false);
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [deletingThread, setDeletingThread] = useState(false);
+  const [deleteThreadError, setDeleteThreadError] = useState<string | null>(null);
+  const [importing, setImporting] = useState(false);
+  const [preparingGitSnapshot, setPreparingGitSnapshot] = useState(false);
+  const [gitSnapshot, setGitSnapshot] = useState<GitSnapshotState | null>(null);
+  const [finalizingGitHead, setFinalizingGitHead] = useState(false);
+  const [gitFinalizeError, setGitFinalizeError] = useState<string | null>(null);
+  const [docIntelOpen, setDocIntelOpen] = useState(false);
+  const [docIntelProvider, setDocIntelProvider] = useState<DocIntelProviderId>("sarvam");
+  const docIntel = useDocIntel();
+  const [threads, setThreads] = useState<readonly ThreadSummary[]>(() => initialThreads ?? []);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [activeTopicTitle, setActiveTopicTitle] = useState<string>(activeBundle.title);
-  const [models, setModels] = useState<readonly ModelItem[]>([]);
+  const [models, setModels] = useState<readonly WorkspaceModelItem[]>([]);
   const [selectedModel, setSelectedModel] = useState<string>(() => {
     try {
       return window.localStorage.getItem(LAST_MODEL_STORAGE_KEY) ?? "sarvam-105b";
@@ -101,31 +125,39 @@ export function WorkspaceView({
       return "sarvam-105b";
     }
   });
+  const selectedModelRef = useRef<string>(selectedModel);
+  selectedModelRef.current = selectedModel;
   const [credits, setCredits] = useState<CreditsSummary | null>(null);
-  const [messages, setMessages] = useState<readonly LocalMessage[]>([
+  const [messages, setMessages] = useState<readonly WorkspaceMessage[]>([
     {
       id: "init-1",
       role: "system",
-      text: `Ready to explore "${activeBundle.title}". Send a message below to build checkpoints from your start point toward your goal.`,
+      text: signedIn
+        ? `Ready to explore "${activeBundle.title}". Send a message below to build checkpoints from your start point toward your goal.`
+        : `Previewing "${activeBundle.title}". Guest mode records notes locally; sign in for live AI replies and automatic checkpoints.`,
       createdAtMs: Date.now(),
     },
   ]);
 
-  // Pan & zoom state for the interactive state-machine canvas
-  const [zoom, setZoom] = useState(1);
-  const [pan, setPan] = useState<{ readonly x: number; readonly y: number }>({ x: 0, y: 0 });
-  const dragRef = useRef<{
-    active: boolean;
-    startX: number;
-    startY: number;
-    originX: number;
-    originY: number;
-  }>({ active: false, startX: 0, startY: 0, originX: 0, originY: 0 });
+  useEffect(() => {
+    if (threadsLoaded && initialThreads !== undefined) {
+      setThreads(initialThreads);
+    }
+  }, [threadsLoaded, initialThreads]);
+
+  const requestViewReset = useCallback((): void => {
+    setViewResetKey((prev) => prev + 1);
+  }, []);
+
+  const requestComposerText = useCallback((text: string): void => {
+    setPrefillRequest((prev) => ({ text, version: (prev?.version ?? 0) + 1 }));
+  }, []);
 
   useEffect(() => {
     if (!signedIn) {
       return;
     }
+    let cancelled = false;
     async function loadLiveWorkspace(): Promise<void> {
       let includeProvisioned = false;
       try {
@@ -134,295 +166,598 @@ export function WorkspaceView({
         includeProvisioned = false;
       }
       const modelsPath = includeProvisioned ? "/api/models?includeProvisioned=true" : "/api/models";
-      const [thrRes, modRes, credRes] = await Promise.all([
-        apiFetch<readonly ThreadSummary[]>("/api/threads"),
-        apiFetch<{ models: readonly ModelItem[] }>(modelsPath),
-        apiFetch<CreditsSummary>("/api/me/credits"),
-      ]);
-      if (thrRes.ok && thrRes.envelope?.data) {
-        setThreads(thrRes.envelope.data);
-      }
-      if (modRes.ok && modRes.envelope?.data?.models) {
-        const list = modRes.envelope.data.models;
-        setModels(list);
-        setSelectedModel((prev) => {
-          if (list.some((m) => m.id === prev)) {
-            return prev;
+      try {
+        const [thrRes, modRes, credRes, prefRes] = await Promise.all([
+          threadsLoaded ? Promise.resolve(null) : apiFetch("/api/threads", parseThreadSummaries),
+          apiFetch(modelsPath, parseModelsResponse),
+          apiFetch("/api/me/credits", parseCreditsSummary),
+          apiFetch("/api/me/preferences", parsePreferredDocProvider),
+        ]);
+        if (cancelled) {
+          return;
+        }
+        if (thrRes !== null && thrRes.ok && thrRes.envelope?.data) {
+          setThreads(thrRes.envelope.data);
+          onThreadsLoaded?.(thrRes.envelope.data);
+        }
+        if (modRes.ok && modRes.envelope?.data?.models) {
+          const list = modRes.envelope.data.models;
+          setModels(list);
+          const resolved = resolveSelectedModel(selectedModelRef.current, list);
+          setSelectedModel(resolved.selectedModel);
+          if (resolved.shouldPersist) {
+            try {
+              window.localStorage.setItem(LAST_MODEL_STORAGE_KEY, resolved.selectedModel);
+            } catch {
+              // Ignore storage errors.
+            }
           }
-          const fallback = list[0]?.id ?? prev;
-          try {
-            window.localStorage.setItem(LAST_MODEL_STORAGE_KEY, fallback);
-          } catch {
-            // Ignore storage errors.
-          }
-          return fallback;
-        });
-      }
-      if (credRes.ok && credRes.envelope?.data) {
-        setCredits(credRes.envelope.data);
+        } else {
+          const failed = resolveModelsRefreshFailure(modRes.envelope?.message);
+          setModels(failed.models);
+          setSelectedModel(failed.selectedModel);
+          setWorkspaceError(failed.errorMessage);
+        }
+        if (credRes.ok && credRes.envelope?.data) {
+          setCredits(credRes.envelope.data);
+        }
+        if (prefRes.ok && prefRes.envelope?.data) {
+          setDocIntelProvider(prefRes.envelope.data);
+        }
+      } catch (err: unknown) {
+        if (cancelled) {
+          return;
+        }
+        const failed = resolveModelsRefreshFailure(
+          formatSubmitError(err, "Failed to load workspace data."),
+        );
+        setModels(failed.models);
+        setSelectedModel(failed.selectedModel);
+        setWorkspaceError(failed.errorMessage);
       }
     }
     void loadLiveWorkspace();
-  }, [signedIn]);
+    return () => {
+      cancelled = true;
+    };
+  }, [signedIn, threadsLoaded, onThreadsLoaded]);
+
+  const handleOpenThread = useCallback(
+    async (threadId: string): Promise<void> => {
+      const res = await apiFetch(`/api/threads/${encodeURIComponent(threadId)}`, parseThreadDetail);
+      if (res.ok && res.envelope?.data) {
+        setActiveThreadId(threadId);
+        setUsingStarterPreview(false);
+        setActiveTopicTitle(res.envelope.data.thread.title);
+        setLastRequestId(res.envelope.requestId);
+        setExportStatus(null);
+        setRenameError(null);
+        setDeleteThreadError(null);
+        setGitSnapshot(null);
+        setGitFinalizeError(null);
+        requestViewReset();
+        setMessages(
+          res.envelope.data.messages.map((m) => ({
+            id: m.id,
+            role: m.role === "user" ? "user" : m.role === "assistant" ? "assistant" : "system",
+            text: m.contentText,
+            createdAtMs: m.createdAt,
+          })),
+        );
+      } else {
+        setLastRequestId(res.envelope?.requestId ?? null);
+        setExportStatus(res.envelope?.message ?? "Could not open thread.");
+        if (res.status === 404) {
+          setThreads((prev) => prev.filter((t) => t.id !== threadId));
+          setActiveThreadId((prev) => (prev === threadId ? null : prev));
+        }
+      }
+    },
+    [requestViewReset],
+  );
 
   useEffect(() => {
     if (pendingTopic !== null && pendingTopic.trim().length > 0) {
-      setInput(pendingTopic);
+      requestComposerText(pendingTopic);
       setActiveThreadId(null);
+      setUsingStarterPreview(false);
       setActiveTopicTitle(pendingTopic);
-      setZoom(1);
-      setPan({ x: 0, y: 0 });
+      setSelectedNodeId("node-start");
+      setRenameError(null);
+      setGitSnapshot(null);
+      setGitFinalizeError(null);
+      requestViewReset();
       setMessages([
         {
           id: `topic-${Date.now()}`,
           role: "system",
-          text: `Ready to start "${pendingTopic}". Press Send to begin building your checkpoints.`,
+          text: signedIn
+            ? `Ready to start "${pendingTopic}". Press Send to begin building your checkpoints.`
+            : `Ready to start "${pendingTopic}". Guest mode records notes locally; sign in for live AI replies and automatic checkpoints.`,
           createdAtMs: Date.now(),
         },
       ]);
       onClearLaunchState?.();
     } else if (signedIn && initialThreadId !== null) {
+      setUsingStarterPreview(false);
       void handleOpenThread(initialThreadId);
       onClearLaunchState?.();
     }
-  }, [pendingTopic, initialThreadId, signedIn]);
+  }, [
+    pendingTopic,
+    initialThreadId,
+    signedIn,
+    requestComposerText,
+    requestViewReset,
+    handleOpenThread,
+    onClearLaunchState,
+  ]);
 
-  const learningMap = useMemo(
-    () =>
-      buildLearningMap(
-        activeTopicTitle,
-        messages.map((m) => ({ role: m.role, text: m.text })),
-      ),
-    [activeTopicTitle, messages],
+  const hasAssistantMessages = useMemo(
+    () => messages.some((m) => m.role === "assistant"),
+    [messages],
   );
 
-  // Compute clean LR or TD coordinates from (depth, lane) so parallel branches spread cleanly
-  const { nodeCoords, canvasW, canvasH } = useMemo(() => {
-    const coords = new Map<string, { readonly x: number; readonly y: number }>();
-    let maxDepth = 0;
-    let minLane = 0;
-    let maxLane = 0;
-    for (const node of learningMap.nodes) {
-      if (node.depth > maxDepth) maxDepth = node.depth;
-      if (node.lane < minLane) minLane = node.lane;
-      if (node.lane > maxLane) maxLane = node.lane;
+  const learningMap = useMemo(() => {
+    if (usingStarterPreview && !hasAssistantMessages && activeBundle.graph.nodes.length > 0) {
+      return buildStarterLearningMap(activeBundle.graph);
     }
+    return buildLearningMap(
+      activeTopicTitle,
+      messages.map((m) => ({ role: m.role, text: m.text })),
+    );
+  }, [usingStarterPreview, hasAssistantMessages, activeBundle.graph, activeTopicTitle, messages]);
 
-    const depthStep = orientation === "LR" ? 190 : 108;
-    const laneStep = orientation === "LR" ? 86 : 168;
-    const laneSpan = Math.max(1, maxLane - minLane);
+  const activeStarterFile = useMemo(
+    () =>
+      activeBundle.files.find((f) => f.path === selectedFilePath) ??
+      activeBundle.files.find((f) => f.path.endsWith(".md")) ??
+      activeBundle.files[0] ??
+      null,
+    [activeBundle.files, selectedFilePath],
+  );
 
-    for (const node of learningMap.nodes) {
-      if (orientation === "LR") {
-        coords.set(node.id, {
-          x: 110 + node.depth * depthStep,
-          y: 80 + (node.lane - minLane) * laneStep,
-        });
-      } else {
-        coords.set(node.id, {
-          x: 115 + (node.lane - minLane) * laneStep,
-          y: 62 + node.depth * depthStep,
-        });
+  const handleSelectMapNode = useCallback(
+    (nodeId: string): void => {
+      setSelectedNodeId(nodeId);
+      const matchingPath = `nodes/${nodeId}.md`;
+      if (activeBundle.files.some((f) => f.path === matchingPath)) {
+        setSelectedFilePath(matchingPath);
       }
-    }
+    },
+    [activeBundle.files],
+  );
 
-    const w =
-      orientation === "LR"
-        ? Math.max(680, (maxDepth + 1) * depthStep + 60)
-        : Math.max(460, laneSpan * laneStep + 230);
-    const h =
-      orientation === "LR"
-        ? Math.max(260, laneSpan * laneStep + 160)
-        : Math.max(380, (maxDepth + 1) * depthStep + 70);
-
-    return { nodeCoords: coords, canvasW: w, canvasH: h };
-  }, [learningMap, orientation]);
-
-  function handleWheel(e: WheelEvent<HTMLDivElement>): void {
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.12 : 0.89;
-    setZoom((prev) => Math.max(0.45, Math.min(2.5, Number((prev * factor).toFixed(2)))));
-  }
-
-  function handlePointerDown(e: PointerEvent<HTMLDivElement>): void {
-    if ((e.target as HTMLElement).closest("[data-map-node='true']") !== null) {
-      return;
-    }
-    dragRef.current = {
-      active: true,
-      startX: e.clientX,
-      startY: e.clientY,
-      originX: pan.x,
-      originY: pan.y,
-    };
-    e.currentTarget.setPointerCapture(e.pointerId);
-  }
-
-  function handlePointerMove(e: PointerEvent<HTMLDivElement>): void {
-    if (!dragRef.current.active) {
-      return;
-    }
-    const dx = e.clientX - dragRef.current.startX;
-    const dy = e.clientY - dragRef.current.startY;
-    setPan({ x: dragRef.current.originX + dx, y: dragRef.current.originY + dy });
-  }
-
-  function handlePointerUp(e: PointerEvent<HTMLDivElement>): void {
-    dragRef.current.active = false;
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {
-      // Ignore if capture was already released.
-    }
-  }
-
-  function resetView(): void {
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
-  }
+  const { nodeCoords, canvasW, canvasH } = useMemo(
+    () => computeMapLayout(learningMap, orientation),
+    [learningMap, orientation],
+  );
 
   function handleSwitchStarter(bundle: CartridgeBundle): void {
     onSelectBundle(bundle);
     setActiveThreadId(null);
+    setUsingStarterPreview(true);
     setActiveTopicTitle(bundle.title);
-    resetView();
+    setSelectedNodeId(bundle.graph.nodes[0]?.id ?? "node-start");
+    setSelectedFilePath(
+      bundle.files.find((f) => f.path.endsWith(".md"))?.path ?? bundle.files[0]?.path ?? "",
+    );
+    setRenameError(null);
+    setGitSnapshot(null);
+    setGitFinalizeError(null);
+    requestViewReset();
     setMessages([
       {
         id: `switch-${Date.now()}`,
         role: "system",
-        text: `Switched to "${bundle.title}". Send a message below to advance step by step.`,
+        text: signedIn
+          ? `Switched to "${bundle.title}". Send a message below to advance step by step.`
+          : `Switched to "${bundle.title}". Guest mode records notes locally; sign in for live AI replies and automatic checkpoints.`,
         createdAtMs: Date.now(),
       },
     ]);
-  }
-
-  async function handleOpenThread(threadId: string): Promise<void> {
-    const res = await apiFetch<{
-      thread: { id: string; title: string };
-      messages: ReadonlyArray<{ id: string; role: string; contentText: string; createdAt: number }>;
-    }>(`/api/threads/${threadId}`);
-    if (res.ok && res.envelope?.data) {
-      setActiveThreadId(threadId);
-      setActiveTopicTitle(res.envelope.data.thread.title);
-      setLastRequestId(res.envelope.requestId);
-      resetView();
-      setMessages(
-        res.envelope.data.messages.map((m) => ({
-          id: m.id,
-          role: m.role === "user" ? "user" : m.role === "assistant" ? "assistant" : "system",
-          text: m.contentText,
-          createdAtMs: m.createdAt,
-        })),
-      );
-    }
   }
 
   async function handleNewThread(): Promise<void> {
     setActiveThreadId(null);
+    setUsingStarterPreview(false);
     setActiveTopicTitle("New learning goal");
-    resetView();
-    setInput("");
+    setSelectedNodeId("node-start");
+    setRenameError(null);
+    setGitSnapshot(null);
+    setGitFinalizeError(null);
+    requestViewReset();
+    requestComposerText("");
     setMessages([
       {
         id: `new-${Date.now()}`,
         role: "system",
-        text: "Type what you want to learn below to start a new thread and build its map.",
+        text: signedIn
+          ? "Type what you want to learn below to start a new thread and build its map."
+          : "Type what you want to learn below to record local notes, or sign in for live AI replies.",
         createdAtMs: Date.now(),
       },
     ]);
   }
 
-  async function handleSubmit(e: FormEvent): Promise<void> {
-    e.preventDefault();
-    const trimmed = input.trim();
-    if (trimmed.length === 0 || sending) {
-      return;
+  const refreshCredits = useCallback(async (): Promise<void> => {
+    const credRes = await apiFetch("/api/me/credits", parseCreditsSummary);
+    if (credRes.ok && credRes.envelope?.data) {
+      setCredits(credRes.envelope.data);
     }
-    const now = Date.now();
-    if (!signedIn) {
-      setMessages((prev) => [
-        ...prev,
-        { id: `u-${now}`, role: "user", text: trimmed, createdAtMs: now },
-        {
-          id: `s-${now + 1}`,
-          role: "system",
-          text: "Recorded locally. Sign in for live AI replies and automatic checkpoints.",
-          createdAtMs: now + 1,
-        },
-      ]);
-      setInput("");
-      return;
-    }
+  }, []);
 
-    setSending(true);
-    try {
-      let threadId = activeThreadId;
-      if (threadId === null) {
-        const created = await apiFetch<ThreadSummary>("/api/threads", {
-          method: "POST",
-          body: JSON.stringify({ mode: activeBundle.mode, starterId: activeBundle.id }),
-        });
-        if (!created.ok || !created.envelope?.data) {
-          setExportStatus(created.envelope?.message ?? "Could not create thread.");
-          return;
-        }
-        threadId = created.envelope.data.id;
-        setActiveThreadId(threadId);
-        setActiveTopicTitle(trimmed.slice(0, 48));
-        setThreads((prev) => [created.envelope!.data!, ...prev]);
+  const handleSubmitMessage = useCallback(
+    async (trimmed: string): Promise<boolean> => {
+      if (trimmed.length === 0 || sending) {
+        return false;
       }
-
-      setMessages((prev) => [...prev, { id: `u-${now}`, role: "user", text: trimmed, createdAtMs: now }]);
-      setInput("");
-      const chosenMeta = models.find((m) => m.id === selectedModel);
-      const activeNode = learningMap.nodes.find((n) => n.id === selectedNodeId);
-      const turnRes = await apiFetch<{
-        title: string;
-        assistantMessage: { id: string; contentText: string; createdAt: number };
-      }>(`/api/threads/${threadId}/turn`, {
-        method: "POST",
-        body: JSON.stringify({
-          message: trimmed,
-          model: selectedModel,
-          contextLength: chosenMeta?.contextLength ?? 128000,
-          activeNodeContext: `${activeNode?.kind ?? "start"}: ${activeNode?.label ?? activeTopicTitle}`,
-        }),
-      });
-      setLastRequestId(turnRes.envelope?.requestId ?? null);
-      if (turnRes.ok && turnRes.envelope?.data) {
-        const assistant = turnRes.envelope.data.assistantMessage;
+      const now = Date.now();
+      if (!signedIn) {
         setMessages((prev) => [
           ...prev,
-          { id: assistant.id, role: "assistant", text: assistant.contentText, createdAtMs: assistant.createdAt },
+          { id: `u-${now}`, role: "user", text: trimmed, createdAtMs: now },
+          {
+            id: `s-${now + 1}`,
+            role: "system",
+            text: "Recorded locally. Sign in for live AI replies and automatic checkpoints.",
+            createdAtMs: now + 1,
+          },
         ]);
-        const nextTitle = turnRes.envelope.data.title;
-        setActiveTopicTitle(nextTitle);
-        setThreads((prev) =>
-          prev.map((t) => (t.id === threadId ? { ...t, title: nextTitle } : t)),
-        );
-      } else {
-        setExportStatus(turnRes.envelope?.message ?? "Turn failed.");
+        return true;
       }
-    } finally {
-      setSending(false);
-    }
-  }
 
-  async function handleSearchTranscript(e: FormEvent): Promise<void> {
-    e.preventDefault();
-    if (!signedIn || activeThreadId === null || searchQuery.trim().length === 0) {
-      setSearchNote("Open a saved thread first.");
+      setExportStatus(null);
+      setSending(true);
+      setWorkspaceError(null);
+      let optimisticId: string | null = null;
+      try {
+        let threadId = activeThreadId;
+        if (threadId === null) {
+          const created = await apiFetch("/api/threads", parseThreadSummary, {
+            method: "POST",
+            body: JSON.stringify({ mode: activeBundle.mode, starterId: activeBundle.id }),
+          });
+          if (!created.ok || !created.envelope?.data) {
+            setWorkspaceError(created.envelope?.message ?? "Could not create thread.");
+            return false;
+          }
+          const createdThread = created.envelope.data;
+          threadId = createdThread.id;
+          setActiveThreadId(threadId);
+          setActiveTopicTitle(trimmed.slice(0, 48));
+          setThreads((prev) => [createdThread, ...prev]);
+        }
+
+        optimisticId = `u-${now}`;
+        const currentOptimisticId = optimisticId;
+        setMessages((prev) => [
+          ...prev,
+          { id: currentOptimisticId, role: "user", text: trimmed, createdAtMs: now },
+        ]);
+        const chosenMeta = models.find((m) => m.id === selectedModel);
+        const activeNode = learningMap.nodes.find((n) => n.id === selectedNodeId);
+        const turnRes = await apiFetch(`/api/threads/${threadId}/turn`, parseTurnResponse, {
+          method: "POST",
+          body: JSON.stringify({
+            message: trimmed,
+            model: selectedModel,
+            contextLength: chosenMeta?.contextLength ?? 128000,
+            activeNodeContext: `${activeNode?.kind ?? "start"}: ${activeNode?.label ?? activeTopicTitle}`,
+          }),
+        });
+        setLastRequestId(turnRes.envelope?.requestId ?? null);
+        let succeeded = false;
+        if (turnRes.ok && turnRes.envelope?.data) {
+          const assistant = turnRes.envelope.data.assistantMessage;
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: assistant.id,
+              role: "assistant",
+              text: assistant.contentText,
+              createdAtMs: assistant.createdAt,
+            },
+          ]);
+          const nextTitle = turnRes.envelope.data.title;
+          setActiveTopicTitle(nextTitle);
+          setThreads((prev) =>
+            prev.map((t) => (t.id === threadId ? { ...t, title: nextTitle } : t)),
+          );
+          succeeded = true;
+        } else {
+          setMessages((prev) => rollbackFailedMessage(prev, currentOptimisticId));
+          setWorkspaceError(turnRes.envelope?.message ?? "Turn failed. Please try again.");
+        }
+        await refreshCredits();
+        return succeeded;
+      } catch (err: unknown) {
+        if (optimisticId !== null) {
+          const failedId = optimisticId;
+          setMessages((prev) => rollbackFailedMessage(prev, failedId));
+        }
+        setWorkspaceError(formatSubmitError(err, "Network error while sending message."));
+        return false;
+      } finally {
+        setSending(false);
+      }
+    },
+    [
+      activeBundle.id,
+      activeBundle.mode,
+      activeThreadId,
+      activeTopicTitle,
+      learningMap.nodes,
+      models,
+      refreshCredits,
+      selectedModel,
+      selectedNodeId,
+      sending,
+      signedIn,
+    ],
+  );
+
+  const handleSearchTranscript = useCallback(
+    async (query: string): Promise<void> => {
+      if (!signedIn || activeThreadId === null || query.trim().length === 0) {
+        setSearchNote("Open a saved thread first.");
+        return;
+      }
+      const res = await apiFetch(
+        `/api/threads/${activeThreadId}/transcript/search?q=${encodeURIComponent(query.trim())}`,
+        parseTranscriptSearchHits,
+      );
+      if (res.ok && res.envelope?.data) {
+        setSearchNote(`${res.envelope.data.length} match(es)`);
+      } else {
+        setSearchNote("Search unavailable.");
+      }
+    },
+    [signedIn, activeThreadId],
+  );
+
+  const handleRenameThread = useCallback(
+    async (rawTitle: string): Promise<boolean> => {
+      if (!signedIn || activeThreadId === null || renaming) {
+        return false;
+      }
+      const trimmed = rawTitle.trim();
+      if (trimmed.length === 0) {
+        setRenameError("Thread title cannot be empty.");
+        return false;
+      }
+      setRenaming(true);
+      setRenameError(null);
+      try {
+        const res = await apiFetch(
+          `/api/threads/${encodeURIComponent(activeThreadId)}`,
+          parseThreadUpdatedResult,
+          {
+            method: "PATCH",
+            body: JSON.stringify({ title: trimmed }),
+          },
+        );
+        setLastRequestId(res.envelope?.requestId ?? null);
+        if (res.ok && res.envelope?.data?.updated === true) {
+          const nextTitle = res.envelope.data.title ?? trimmed;
+          setActiveTopicTitle(nextTitle);
+          setThreads((prev) =>
+            prev.map((t) => (t.id === activeThreadId ? { ...t, title: nextTitle } : t)),
+          );
+          return true;
+        }
+        if (res.status === 404) {
+          setThreads((prev) => prev.filter((t) => t.id !== activeThreadId));
+          setActiveThreadId(null);
+          setRenameError("Thread no longer exists.");
+          return false;
+        }
+        setRenameError(res.envelope?.message ?? "Could not rename thread.");
+        return false;
+      } catch (err: unknown) {
+        setRenameError(formatSubmitError(err, "Network error while renaming thread."));
+        return false;
+      } finally {
+        setRenaming(false);
+      }
+    },
+    [activeThreadId, renaming, signedIn],
+  );
+
+  const handleDeleteThread = useCallback(async (): Promise<boolean> => {
+    if (!signedIn || activeThreadId === null || deletingThread) {
+      return false;
+    }
+    const targetId = activeThreadId;
+    setDeletingThread(true);
+    setDeleteThreadError(null);
+    try {
+      const res = await apiFetch(
+        `/api/threads/${encodeURIComponent(targetId)}`,
+        parseThreadDeletedResult,
+        { method: "DELETE" },
+      );
+      setLastRequestId(res.envelope?.requestId ?? null);
+      if ((res.ok && res.envelope?.data?.deleted === true) || res.status === 404) {
+        setThreads((prev) => {
+          const next = prev.filter((t) => t.id !== targetId);
+          onThreadsLoaded?.(next);
+          return next;
+        });
+        setActiveThreadId(null);
+        setUsingStarterPreview(false);
+        setActiveTopicTitle("New learning goal");
+        setSelectedNodeId("node-start");
+        setRenameError(null);
+        setGitSnapshot(null);
+        setGitFinalizeError(null);
+        requestViewReset();
+        requestComposerText("");
+        setMessages([
+          {
+            id: `deleted-${Date.now()}`,
+            role: "system",
+            text: "Thread deleted. Type a new topic below to start another path.",
+            createdAtMs: Date.now(),
+          },
+        ]);
+        setExportStatus(res.status === 404 ? "Thread was already removed." : "Thread deleted.");
+        return true;
+      }
+      setDeleteThreadError(res.envelope?.message ?? "Could not delete thread.");
+      return false;
+    } catch (err: unknown) {
+      setDeleteThreadError(formatSubmitError(err, "Network error while deleting thread."));
+      return false;
+    } finally {
+      setDeletingThread(false);
+    }
+  }, [activeThreadId, deletingThread, onThreadsLoaded, requestComposerText, requestViewReset, signedIn]);
+
+  const handleImportJsonFile = useCallback(
+    async (file: File): Promise<void> => {
+      if (!signedIn || importing) {
+        return;
+      }
+      if (file.size > 512_000) {
+        setWorkspaceError("Import JSON file must be 512 KB or smaller.");
+        return;
+      }
+      setImporting(true);
+      setWorkspaceError(null);
+      setExportStatus(null);
+      try {
+        const rawText = await file.text();
+        const normalized = normalizeThreadImportPayload(rawText);
+        if (!normalized.ok) {
+          setWorkspaceError(normalized.message);
+          return;
+        }
+        const res = await apiFetch("/api/threads/import-json", parseThreadImportResult, {
+          method: "POST",
+          body: normalized.payloadJson,
+        });
+        setLastRequestId(res.envelope?.requestId ?? null);
+        if (!res.ok || !res.envelope?.data) {
+          setWorkspaceError(res.envelope?.message ?? "Could not import thread JSON.");
+          return;
+        }
+        const imported = res.envelope.data;
+        const listRes = await apiFetch("/api/threads", parseThreadSummaries);
+        if (listRes.ok && listRes.envelope?.data) {
+          setThreads(listRes.envelope.data);
+          onThreadsLoaded?.(listRes.envelope.data);
+        }
+        await handleOpenThread(imported.id);
+        setExportStatus(
+          imported.deduplicated
+            ? "Thread already imported; opened existing copy."
+            : "Imported thread JSON.",
+        );
+      } catch (err: unknown) {
+        setWorkspaceError(formatSubmitError(err, "Failed to import thread JSON."));
+      } finally {
+        setImporting(false);
+      }
+    },
+    [handleOpenThread, importing, onThreadsLoaded, signedIn],
+  );
+
+  const handlePrepareGitSnapshot = useCallback(async (): Promise<void> => {
+    if (!signedIn || activeThreadId === null || preparingGitSnapshot) {
       return;
     }
-    const res = await apiFetch<ReadonlyArray<{ messageId: string; snippet: string }>>(
-      `/api/threads/${activeThreadId}/transcript/search?q=${encodeURIComponent(searchQuery.trim())}`,
-    );
-    if (res.ok && res.envelope?.data) {
-      setSearchNote(`${res.envelope.data.length} match(es)`);
-    } else {
-      setSearchNote("Search unavailable.");
+    setPreparingGitSnapshot(true);
+    setGitFinalizeError(null);
+    setWorkspaceError(null);
+    try {
+      const files = buildThreadExportFiles({
+        topicTitle: activeTopicTitle,
+        mode: activeBundle.mode,
+        messages,
+        learningMap,
+      });
+      const res = await apiFetch(
+        `/api/threads/${encodeURIComponent(activeThreadId)}/export-git/prepare`,
+        parseGitExportPrepareResult,
+        {
+          method: "POST",
+          body: JSON.stringify({ files }),
+        },
+      );
+      setLastRequestId(res.envelope?.requestId ?? null);
+      if (res.ok && res.envelope?.data) {
+        const data = res.envelope.data;
+        if (!data.changed) {
+          setGitSnapshot({ kind: "unchanged", contentSha256: data.contentSha256 });
+        } else {
+          setGitSnapshot({
+            kind: "prepared",
+            repoName: data.repoName,
+            branch: data.branch,
+            contentSha256: data.contentSha256,
+            expiresAt: data.expiresAt,
+            finalizedHeadSha: null,
+          });
+        }
+      } else {
+        setGitSnapshot({
+          kind: "error",
+          responseCode: res.envelope?.responseCode ?? null,
+          message: res.envelope?.message ?? "Could not prepare Git snapshot.",
+        });
+      }
+    } catch (err: unknown) {
+      setGitSnapshot({
+        kind: "error",
+        responseCode: null,
+        message: formatSubmitError(err, "Network error while preparing Git snapshot."),
+      });
+    } finally {
+      setPreparingGitSnapshot(false);
     }
-  }
+  }, [activeBundle.mode, activeThreadId, activeTopicTitle, learningMap, messages, preparingGitSnapshot, signedIn]);
+
+  const handleFinalizeGitHead = useCallback(
+    async (headSha: string): Promise<boolean> => {
+      if (
+        !signedIn ||
+        activeThreadId === null ||
+        gitSnapshot === null ||
+        gitSnapshot.kind !== "prepared" ||
+        finalizingGitHead
+      ) {
+        return false;
+      }
+      setFinalizingGitHead(true);
+      setGitFinalizeError(null);
+      try {
+        const res = await finalizeGitExportHead(activeThreadId, {
+          repoName: gitSnapshot.repoName,
+          headSha,
+          contentSha256: gitSnapshot.contentSha256,
+        });
+        setLastRequestId(res.envelope?.requestId ?? null);
+        if (res.ok && res.envelope?.data) {
+          const confirmedSha = res.envelope.data.headSha;
+          setGitSnapshot((prev) =>
+            prev !== null && prev.kind === "prepared"
+              ? { ...prev, finalizedHeadSha: confirmedSha }
+              : prev,
+          );
+          return true;
+        }
+        setGitFinalizeError(res.envelope?.message ?? "Could not finalize commit SHA.");
+        return false;
+      } catch (err: unknown) {
+        setGitFinalizeError(formatSubmitError(err, "Network error while finalizing commit SHA."));
+        return false;
+      } finally {
+        setFinalizingGitHead(false);
+      }
+    },
+    [activeThreadId, finalizingGitHead, gitSnapshot, signedIn],
+  );
 
   function handleExportJson(): void {
     const payload = JSON.stringify(
@@ -448,362 +783,124 @@ export function WorkspaceView({
 
   return (
     <section className="ws-shell">
-      <div className="ws-toolbar">
-        <div className="ws-toolbar-right">
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setLeftCollapsed((prev) => !prev)}
-          >
-            {leftCollapsed ? "Show Threads" : "Hide Threads"}
-          </button>
-          <div className="ws-seg" role="group" aria-label="Graph direction">
-            <button
-              type="button"
-              className={`ws-seg-btn${orientation === "LR" ? " active" : ""}`}
-              onClick={() => {
-                setOrientation("LR");
-                resetView();
-              }}
-            >
-              LR (Top Map)
-            </button>
-            <button
-              type="button"
-              className={`ws-seg-btn${orientation === "TD" ? " active" : ""}`}
-              onClick={() => {
-                setOrientation("TD");
-                resetView();
-              }}
-            >
-              TD (Left Map)
-            </button>
-          </div>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setChatCollapsed((prev) => !prev)}
-          >
-            {chatCollapsed ? "Show Chat" : "Hide Chat"}
-          </button>
-        </div>
+      <h1 className="sr-only">Workspace: {activeTopicTitle}</h1>
+      <WorkspaceToolbar
+        leftCollapsed={leftCollapsed}
+        onToggleLeft={() => setLeftCollapsed((prev) => !prev)}
+        orientation={orientation}
+        onSelectOrientation={(next) => {
+          setOrientation(next);
+          requestViewReset();
+        }}
+        chatCollapsed={chatCollapsed}
+        onToggleChat={() => setChatCollapsed((prev) => !prev)}
+        signedIn={signedIn}
+        activeThreadId={activeThreadId}
+        models={models}
+        selectedModel={selectedModel}
+        onSelectModel={setSelectedModel}
+        credits={credits}
+        importing={importing}
+        preparingGitSnapshot={preparingGitSnapshot}
+        docIntelOpen={docIntelOpen}
+        onToggleDocIntel={() => setDocIntelOpen((prev) => !prev)}
+        onImportJsonFile={handleImportJsonFile}
+        onPrepareGitSnapshot={handlePrepareGitSnapshot}
+        onExportJson={handleExportJson}
+        workspaceError={workspaceError}
+        onDismissError={() => setWorkspaceError(null)}
+      />
 
-        <div className="ws-toolbar-right">
-          {signedIn && models.length > 0 && (
-            <select
-              className="text-input ws-model-select"
-              value={selectedModel}
-              onChange={(e) => {
-                const nextId = e.target.value;
-                setSelectedModel(nextId);
-                try {
-                  window.localStorage.setItem(LAST_MODEL_STORAGE_KEY, nextId);
-                } catch {
-                  // Ignore storage errors.
-                }
-              }}
-              aria-label="Chat model"
-            >
-              {models.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.displayName ?? m.id}
-                </option>
-              ))}
-            </select>
-          )}
-          {signedIn && credits !== null && (
-            <span className="tile-tag">
-              {credits.byokSaved ? "BYOK active" : `credits: ${credits.percentUsed}% used`}
-            </span>
-          )}
-          <button type="button" className="btn btn-sm btn-primary" onClick={handleExportJson}>
-            Export
-          </button>
-        </div>
-      </div>
+      {signedIn && docIntelOpen && (
+        <DocIntelPanel
+          provider={docIntelProvider}
+          state={docIntel.state}
+          onSubmitFile={docIntel.submitFile}
+          onInsertIntoChat={(markdown, language) => {
+            const snippet = markdown.trim().slice(0, 8_000);
+            requestComposerText(
+              `Help me study these extracted document notes (${language}):\n\n${snippet}`,
+            );
+            setChatCollapsed(false);
+          }}
+          onReset={docIntel.reset}
+          onDismiss={() => setDocIntelOpen(false)}
+        />
+      )}
+
+      {gitSnapshot !== null && (
+        <GitSnapshotPanel
+          state={gitSnapshot}
+          finalizing={finalizingGitHead}
+          finalizeError={gitFinalizeError}
+          onFinalizeHead={handleFinalizeGitHead}
+          onDismiss={() => {
+            setGitSnapshot(null);
+            setGitFinalizeError(null);
+          }}
+        />
+      )}
 
       <div className={`ws-workbench${leftCollapsed ? " no-left" : ""}`}>
         {!leftCollapsed && (
-          <aside className="ws-col ws-sidebar">
-            <div className="panel">
-              <div className="panel-body">
-                <div className="starter-meta">THREADS</div>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  onClick={() => void handleNewThread()}
-                >
-                  + New Path
-                </button>
-                <div className="ws-list">
-                  {signedIn && threads.length > 0
-                    ? threads.slice(0, 8).map((t) => (
-                        <button
-                          key={t.id}
-                          type="button"
-                          className={`ws-thread-item${activeThreadId === t.id ? " active" : ""}`}
-                          onClick={() => void handleOpenThread(t.id)}
-                        >
-                          <strong>{t.title}</strong>
-                          <span className="starter-meta">
-                            {formatLocalDateTime(t.lastActivityAt)}
-                          </span>
-                        </button>
-                      ))
-                    : starters.map((s) => (
-                        <button
-                          key={s.id}
-                          type="button"
-                          className={`ws-thread-item${activeTopicTitle === s.title ? " active" : ""}`}
-                          onClick={() => handleSwitchStarter(s)}
-                        >
-                          <strong>{s.title}</strong>
-                          <span className="starter-meta">{s.mode}</span>
-                        </button>
-                      ))}
-                </div>
-              </div>
-            </div>
-
-            <div className="panel">
-              <div className="panel-body">
-                <div className="starter-meta">SEARCH (FTS5)</div>
-                <form className="compose-row" onSubmit={(e) => void handleSearchTranscript(e)}>
-                  <input
-                    type="text"
-                    className="text-input"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search..."
-                    aria-label="Search transcript"
-                  />
-                  <button type="submit" className="btn btn-sm">
-                    Go
-                  </button>
-                </form>
-                {searchNote !== null && <span className="starter-meta">{searchNote}</span>}
-                {exportStatus !== null && <span className="tile-tag">{exportStatus}</span>}
-              </div>
-            </div>
-          </aside>
+          <ThreadSidebar
+            signedIn={signedIn}
+            threads={threads}
+            activeThreadId={activeThreadId}
+            starters={starters}
+            activeTopicTitle={activeTopicTitle}
+            searchNote={searchNote}
+            exportStatus={exportStatus}
+            renaming={renaming}
+            renameError={renameError}
+            deleting={deletingThread}
+            deleteError={deleteThreadError}
+            onNewThread={handleNewThread}
+            onOpenThread={handleOpenThread}
+            onRenameThread={handleRenameThread}
+            onDeleteThread={handleDeleteThread}
+            onSwitchStarter={handleSwitchStarter}
+            onSearchTranscript={handleSearchTranscript}
+          />
         )}
 
         <div
           className={`ws-main-split ${orientation === "LR" ? "ws-layout-lr" : "ws-layout-td"}${chatCollapsed ? " chat-hidden" : ""}`}
         >
-          {/* INTERACTIVE PAN/ZOOM STATE-MACHINE MAP */}
-          <div className="panel ws-map-panel">
-            <div className="panel-head">
-              <strong>
-                LEARNING MAP ({orientation}) · {activeTopicTitle}
-              </strong>
-              <div className="ws-toolbar-right">
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  aria-label="Zoom out"
-                  onClick={() => setZoom((z) => Math.max(0.45, Number((z - 0.15).toFixed(2))))}
-                >
-                  -
-                </button>
-                <span className="starter-meta">{Math.round(zoom * 100)}%</span>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  aria-label="Zoom in"
-                  onClick={() => setZoom((z) => Math.min(2.5, Number((z + 0.15).toFixed(2))))}
-                >
-                  +
-                </button>
-                <button type="button" className="btn btn-sm" onClick={resetView}>
-                  Reset
-                </button>
-              </div>
-            </div>
-
-            <div
-              className="ws-pan-viewport"
-              onWheel={handleWheel}
-              onPointerDown={handlePointerDown}
-              onPointerMove={handlePointerMove}
-              onPointerUp={handlePointerUp}
-              onPointerCancel={handlePointerUp}
-            >
-              <svg
-                className="ws-pan-svg"
-                viewBox={`0 0 ${canvasW} ${canvasH}`}
-                style={{
-                  transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-                  transformOrigin: "center center",
-                }}
-                role="img"
-                aria-label="Interactive state-machine learning map"
-              >
-                <defs>
-                  <marker
-                    id="map-arrow"
-                    markerWidth="8"
-                    markerHeight="8"
-                    refX="7"
-                    refY="4"
-                    orient="auto"
-                  >
-                    <path d="M 0 0 L 8 4 L 0 8 z" fill="var(--text-dim)" />
-                  </marker>
-                </defs>
-
-                {learningMap.edges.map((edge) => {
-                  const from = nodeCoords.get(edge.src);
-                  const to = nodeCoords.get(edge.dst);
-                  if (from === undefined || to === undefined) {
-                    return null;
-                  }
-                  const isDotted = edge.style === "dotted";
-                  const x1 = orientation === "LR" ? from.x + 68 : from.x;
-                  const y1 = orientation === "LR" ? from.y : from.y + 24;
-                  const x2 = orientation === "LR" ? to.x - 68 : to.x;
-                  const y2 = orientation === "LR" ? to.y : to.y - 24;
-                  const d =
-                    orientation === "LR"
-                      ? `M ${x1} ${y1} C ${(x1 + x2) / 2} ${y1}, ${(x1 + x2) / 2} ${y2}, ${x2} ${y2}`
-                      : `M ${x1} ${y1} C ${x1} ${(y1 + y2) / 2}, ${x2} ${(y1 + y2) / 2}, ${x2} ${y2}`;
-
-                  return (
-                    <g key={edge.id}>
-                      <path
-                        d={d}
-                        fill="none"
-                        stroke={isDotted ? "var(--amber)" : "var(--accent)"}
-                        strokeWidth={isDotted ? 1.7 : 2.1}
-                        strokeDasharray={isDotted ? "5 5" : undefined}
-                        markerEnd="url(#map-arrow)"
-                      />
-                      {edge.label && (
-                        <text
-                          x={(from.x + to.x) / 2}
-                          y={(from.y + to.y) / 2 - 6}
-                          textAnchor="middle"
-                          fill="var(--text-dim)"
-                          fontSize="9"
-                          fontFamily="monospace"
-                        >
-                          {edge.label}
-                        </text>
-                      )}
-                    </g>
-                  );
-                })}
-
-                {learningMap.nodes.map((node) => {
-                  const pos = nodeCoords.get(node.id);
-                  if (pos === undefined) {
-                    return null;
-                  }
-                  const selected = node.id === selectedNodeId;
-                  return (
-                    <g
-                      key={node.id}
-                      data-map-node="true"
-                      role="button"
-                      tabIndex={0}
-                      aria-label={`${node.label} (${node.kind})`}
-                      onClick={() => setSelectedNodeId(node.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          setSelectedNodeId(node.id);
-                        }
-                      }}
-                      style={{ cursor: "pointer" }}
-                    >
-                      <rect
-                        x={pos.x - 68}
-                        y={pos.y - 24}
-                        width={136}
-                        height={48}
-                        rx={node.kind === "start" || node.kind === "goal" ? 24 : 8}
-                        fill={
-                          node.kind === "goal"
-                            ? "var(--add-soft)"
-                            : node.kind === "detour"
-                              ? "var(--change-soft)"
-                              : selected
-                                ? "var(--accent-soft)"
-                                : "var(--bg-inset)"
-                        }
-                        stroke={nodeStroke(node.kind, node.status)}
-                        strokeWidth={selected ? 2.4 : 1.5}
-                      />
-                      <text
-                        x={pos.x}
-                        y={pos.y - 2}
-                        textAnchor="middle"
-                        fill="var(--text)"
-                        fontSize="10.5"
-                        fontWeight="600"
-                      >
-                        {node.label.length > 20 ? `${node.label.slice(0, 18)}...` : node.label}
-                      </text>
-                      <text
-                        x={pos.x}
-                        y={pos.y + 13}
-                        textAnchor="middle"
-                        fill="var(--text-muted)"
-                        fontSize="8.5"
-                        fontFamily="monospace"
-                      >
-                        {node.kind}
-                      </text>
-                    </g>
-                  );
-                })}
-              </svg>
-            </div>
-            <div className="ws-map-footer">
-              <span>Scroll to zoom · Click &amp; drag to pan · Solid = main path · Dotted = detour / next</span>
-            </div>
+          <div className="ws-map-stack">
+            <LearningMapCanvas
+              orientation={orientation}
+              activeTopicTitle={activeTopicTitle}
+              learningMap={learningMap}
+              nodeCoords={nodeCoords}
+              canvasW={canvasW}
+              canvasH={canvasH}
+              selectedNodeId={selectedNodeId}
+              onSelectNode={handleSelectMapNode}
+              viewResetKey={viewResetKey}
+            />
+            <StarterNotesPanel
+              files={activeBundle.files}
+              open={starterFilesOpen}
+              selectedNodeId={selectedNodeId}
+              activeStarterFile={activeStarterFile}
+              onToggleOpen={() => setStarterFilesOpen((prev) => !prev)}
+              onSelectFilePath={setSelectedFilePath}
+            />
           </div>
 
-          {/* COLLAPSIBLE CONVERSATION PANEL */}
           {!chatCollapsed && (
-            <div className="panel ws-chat-panel">
-              <div className="panel-head">
-                <strong>CONVERSATION</strong>
-                <span className="starter-meta">
-                  {lastRequestId !== null ? `req: ${lastRequestId.slice(0, 8)}` : activeTopicTitle}
-                </span>
-              </div>
-              <div className="panel-body ws-chat-body">
-                <div className="msg-list ws-msg-scroll">
-                  {messages.map((msg) => (
-                    <div key={msg.id} className={`msg-item ${msg.role}`}>
-                      <div className="msg-meta">
-                        <span>{msg.role === "user" ? "you" : "prismoar"}</span>
-                        <span>{formatLocalDateTime(msg.createdAtMs)}</span>
-                      </div>
-                      {msg.role === "assistant" ? (
-                        <SafeMarkdown text={msg.text} />
-                      ) : (
-                        <div>{msg.text}</div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-
-                <form className="compose-row" onSubmit={(e) => void handleSubmit(e)}>
-                  <input
-                    type="text"
-                    className="text-input"
-                    value={input}
-                    onChange={(e) => setInput(e.target.value)}
-                    placeholder="Ask a question or explore a checkpoint..."
-                  />
-                  <button type="submit" className="btn btn-primary" disabled={sending}>
-                    {sending ? "..." : "Send"}
-                  </button>
-                </form>
-              </div>
-            </div>
+            <ChatPane
+              lastRequestId={lastRequestId}
+              activeTopicTitle={activeTopicTitle}
+              activeThreadId={activeThreadId}
+              signedIn={signedIn}
+              onSignInClick={onSignInClick}
+              messages={messages}
+              sending={sending}
+              prefillRequest={prefillRequest}
+              onSubmitMessage={handleSubmitMessage}
+            />
           )}
         </div>
       </div>

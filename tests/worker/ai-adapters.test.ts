@@ -128,6 +128,23 @@ describe("openai-compat adapter", () => {
       "deepseekv4-pro",
     ]);
   });
+
+  it("preserves prismoar-chat-v1, excludes dall-e-3 with empty endpoints, and always blocks unwhitelisted serverless models", () => {
+    const parsed = parseModelsResponse({
+      data: [
+        { id: "prismoar-chat-v1", type: "chat", access: "standard", whitelisted: true, endpoints: ["/chat/completions"] },
+        { id: "dall-e-3", endpoints: [] },
+        { id: "restricted-serverless", type: "chat", access: "standard", whitelisted: false, endpoints: ["/chat/completions"] },
+        { id: "provisioned-chat", type: "chat", access: "provisioned", whitelisted: false, endpoints: ["/chat/completions"] },
+      ],
+    });
+
+    const standardOnly = filterChatModels(parsed, false);
+    expect(standardOnly.map((m) => m.id)).toEqual(["prismoar-chat-v1"]);
+
+    const withProvisioned = filterChatModels(parsed, true);
+    expect(withProvisioned.map((m) => m.id)).toEqual(["prismoar-chat-v1", "provisioned-chat"]);
+  });
 });
 
 describe("sarvam-prism adapter", () => {
@@ -157,7 +174,29 @@ describe("sarvam-prism adapter", () => {
 });
 
 describe("bulbul TTS adapter", () => {
-  it("allows only safe audio Content-Types and sets nosniff + no-store", async () => {
+  it("decodes Sarvam JSON audios[0] base64, allows safe binary audio, and blocks non-audio types", async () => {
+    const wavBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00]);
+    const b64 = Buffer.from(wavBytes).toString("base64");
+    const jsonFetch = vi.fn<typeof fetch>(async (url, init) => {
+      expect(String(url)).toBe("https://api.sarvam.ai/text-to-speech");
+      const headers = new Headers(init?.headers);
+      expect(headers.get("api-subscription-key")).toBe("test-key");
+      const body = JSON.parse(String(init?.body)) as Record<string, string>;
+      expect(body["target_language_code"]).toBe("hi-IN");
+      expect(body["model"]).toBe("bulbul:v3");
+      return new Response(JSON.stringify({ audios: [b64] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    const decoded = await synthesizeSpeech(
+      { baseUrl: "https://api.sarvam.ai", apiKey: "test-key" },
+      { text: "नमस्ते", language: "hi-IN" },
+      jsonFetch,
+    );
+    expect(decoded.contentType).toBe("audio/wav");
+    expect(Array.from(new Uint8Array(decoded.bytes))).toEqual(Array.from(wavBytes));
+
     const audioBytes = new Uint8Array([1, 2, 3, 4]);
     const okFetch = vi.fn<typeof fetch>().mockResolvedValue(
       new Response(audioBytes, { status: 200, headers: { "Content-Type": "audio/mpeg" } }),

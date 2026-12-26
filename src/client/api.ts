@@ -1,4 +1,5 @@
 import type { ApiEnvelope } from "../shared/api-envelope.js";
+import { parseApiEnvelope, type Parser } from "../shared/runtime-guards.js";
 
 const SESSION_BYOK_STORAGE_KEY = "prismoar.sessionByokKey";
 
@@ -49,16 +50,18 @@ export interface ApiResult<TData> {
 }
 
 /**
- * Typed fetch wrapper that attaches X-CSRF-Token for mutating requests
- * and X-Sarvam-Key when a per-tab session BYOK key is set.
+ * Typed fetch wrapper that attaches X-CSRF-Token for mutating requests,
+ * X-Sarvam-Key when a per-tab session BYOK key is set, and validates the
+ * response envelope and data payload at runtime.
  */
 export async function apiFetch<TData>(
   path: string,
+  parseData: Parser<TData>,
   init: RequestInit = {},
 ): Promise<ApiResult<TData>> {
   const method = (init.method ?? "GET").toUpperCase();
   const headers = new Headers(init.headers);
-  if (init.body !== undefined && !headers.has("Content-Type")) {
+  if (init.body !== undefined && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
   if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
@@ -74,7 +77,8 @@ export async function apiFetch<TData>(
   const response = await fetch(path, { ...init, headers });
   let envelope: ApiEnvelope<TData> | null = null;
   try {
-    envelope = (await response.json()) as ApiEnvelope<TData>;
+    const raw: unknown = await response.json();
+    envelope = parseApiEnvelope(raw, parseData);
   } catch {
     envelope = null;
   }

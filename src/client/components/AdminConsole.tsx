@@ -1,59 +1,35 @@
 import { useEffect, useState, type FormEvent, type ReactElement } from "react";
-import { formatLocalDateTime } from "../../shared/format-time.js";
-import { computeSplitDiff } from "../../shared/line-diff.js";
+import { parseRecord } from "../../shared/runtime-guards.js";
 import { apiFetch } from "../api.js";
-
-type AdminTab = "prompts" | "settings" | "secrets" | "otlp" | "audit" | "debug" | "admins";
-
-interface PromptRow {
-  readonly slug: string;
-  readonly title: string;
-  readonly active_version_id: string | null;
-}
-
-interface PromptVersionRow {
-  readonly id: string;
-  readonly version_number: number;
-  readonly content_md: string;
-  readonly status: string;
-  readonly created_at: number;
-}
-
-interface SettingRow {
-  readonly key: string;
-  readonly value_json: string;
-  readonly description: string | null;
-}
-
-interface SecretRow {
-  readonly key: string;
-  readonly last4: string | null;
-  readonly protected: boolean;
-}
-
-interface OtlpRow {
-  readonly id: string;
-  readonly name: string;
-  readonly enabled: boolean;
-  readonly endpointUrl: string;
-  readonly authHeaderName: string;
-  readonly hasAuth: boolean;
-}
-
-interface AuditRow {
-  readonly id: string;
-  readonly actorDisplay: string;
-  readonly action: string;
-  readonly summary: string;
-  readonly requestId: string | null;
-  readonly createdAt: number;
-}
-
-interface AdminAllowRow {
-  readonly provider: string;
-  readonly provider_user_id: string;
-  readonly note: string | null;
-}
+import { AdminsTab } from "./admin/AdminsTab.js";
+import { AuditDebugTab } from "./admin/AuditDebugTab.js";
+import { ObservabilityTab } from "./admin/ObservabilityTab.js";
+import { PromptsTab } from "./admin/PromptsTab.js";
+import { SettingsSecretsTab } from "./admin/SettingsSecretsTab.js";
+import {
+  parseAddedResult,
+  parseAdminAllowRows,
+  parseAuditRows,
+  parseLast4Result,
+  parseOtlpRow,
+  parseOtlpRows,
+  parseOtlpTestResult,
+  parsePromptDetail,
+  parsePromptRows,
+  parseRemovedResult,
+  parseSecretRows,
+  parseSettingRows,
+  parseUpdatedResult,
+  parseVersionNumberResult,
+  type AdminAllowRow,
+  type AdminTab,
+  type AuditRow,
+  type OtlpRow,
+  type PromptRow,
+  type PromptVersionRow,
+  type SecretRow,
+  type SettingRow,
+} from "./admin/types.js";
 
 /**
  * Admin Console wired to server-protected /api/admin/* endpoints.
@@ -81,38 +57,37 @@ export function AdminConsole(): ReactElement {
   const [admins, setAdmins] = useState<readonly AdminAllowRow[]>([]);
   const [newAdminProv, setNewAdminProv] = useState("discord");
   const [newAdminId, setNewAdminId] = useState("");
+  const [removingAdminKey, setRemovingAdminKey] = useState<string | null>(null);
 
   async function loadTab(next: AdminTab): Promise<void> {
     if (next === "prompts") {
-      const res = await apiFetch<readonly PromptRow[]>("/api/admin/prompts");
+      const res = await apiFetch("/api/admin/prompts", parsePromptRows);
       if (res.ok && res.envelope?.data) {
         setPrompts(res.envelope.data);
         const firstSlug = selectedSlug || res.envelope.data[0]?.slug || "";
         if (firstSlug.length > 0) void loadPromptDetail(firstSlug);
       }
     } else if (next === "settings") {
-      const res = await apiFetch<readonly SettingRow[]>("/api/admin/settings");
+      const res = await apiFetch("/api/admin/settings", parseSettingRows);
       if (res.ok && res.envelope?.data) setSettings(res.envelope.data);
     } else if (next === "secrets") {
-      const res = await apiFetch<readonly SecretRow[]>("/api/admin/secrets");
+      const res = await apiFetch("/api/admin/secrets", parseSecretRows);
       if (res.ok && res.envelope?.data) setSecrets(res.envelope.data);
     } else if (next === "otlp") {
-      const res = await apiFetch<readonly OtlpRow[]>("/api/admin/observability/destinations");
+      const res = await apiFetch("/api/admin/observability/destinations", parseOtlpRows);
       if (res.ok && res.envelope?.data) setOtlp(res.envelope.data);
     } else if (next === "audit") {
-      const res = await apiFetch<readonly AuditRow[]>("/api/admin/audit-logs");
+      const res = await apiFetch("/api/admin/audit-logs", parseAuditRows);
       if (res.ok && res.envelope?.data) setAuditLogs(res.envelope.data);
     } else if (next === "admins") {
-      const res = await apiFetch<readonly AdminAllowRow[]>("/api/admin/admins");
+      const res = await apiFetch("/api/admin/admins", parseAdminAllowRows);
       if (res.ok && res.envelope?.data) setAdmins(res.envelope.data);
     }
   }
 
   async function loadPromptDetail(slug: string): Promise<void> {
     setSelectedSlug(slug);
-    const res = await apiFetch<{ prompt: PromptRow; versions: readonly PromptVersionRow[] }>(
-      `/api/admin/prompts/${slug}`,
-    );
+    const res = await apiFetch(`/api/admin/prompts/${slug}`, parsePromptDetail);
     if (res.ok && res.envelope?.data) {
       setVersions(res.envelope.data.versions);
       setDraftMd(res.envelope.data.versions[0]?.content_md ?? "");
@@ -126,8 +101,9 @@ export function AdminConsole(): ReactElement {
   async function handlePublishPrompt(e: FormEvent): Promise<void> {
     e.preventDefault();
     if (selectedSlug.length === 0) return;
-    const res = await apiFetch<{ versionNumber: number }>(
+    const res = await apiFetch(
       `/api/admin/prompts/${selectedSlug}/versions`,
+      parseVersionNumberResult,
       {
         method: "POST",
         body: JSON.stringify({ contentMd: draftMd, changeSummary, publish: true }),
@@ -145,7 +121,7 @@ export function AdminConsole(): ReactElement {
   async function handleUpdateSetting(key: string, rawJson: string): Promise<void> {
     try {
       const parsed: unknown = JSON.parse(rawJson);
-      const res = await apiFetch<{ updated: boolean }>(`/api/admin/settings/${key}`, {
+      const res = await apiFetch(`/api/admin/settings/${key}`, parseUpdatedResult, {
         method: "PATCH",
         body: JSON.stringify({ value: parsed }),
       });
@@ -158,7 +134,7 @@ export function AdminConsole(): ReactElement {
 
   async function handleUpsertSecret(e: FormEvent): Promise<void> {
     e.preventDefault();
-    const res = await apiFetch<{ last4: string }>(`/api/admin/secrets/${secretKey.trim()}`, {
+    const res = await apiFetch(`/api/admin/secrets/${secretKey.trim()}`, parseLast4Result, {
       method: "PUT",
       body: JSON.stringify({ value: secretVal }),
     });
@@ -174,7 +150,7 @@ export function AdminConsole(): ReactElement {
 
   async function handleAddOtlp(e: FormEvent): Promise<void> {
     e.preventDefault();
-    const res = await apiFetch<OtlpRow>("/api/admin/observability/destinations", {
+    const res = await apiFetch("/api/admin/observability/destinations", parseOtlpRow, {
       method: "POST",
       body: JSON.stringify({
         name: otlpName,
@@ -195,8 +171,9 @@ export function AdminConsole(): ReactElement {
   }
 
   async function handleTestOtlp(id: string): Promise<void> {
-    const res = await apiFetch<{ ok: boolean; error?: string }>(
+    const res = await apiFetch(
       `/api/admin/observability/destinations/${id}/test`,
+      parseOtlpTestResult,
       { method: "POST" },
     );
     setStatus(res.envelope?.data?.ok ? "Test span delivered." : (res.envelope?.data?.error ?? "Test failed."));
@@ -204,7 +181,7 @@ export function AdminConsole(): ReactElement {
 
   async function handleLookupDebug(e: FormEvent): Promise<void> {
     e.preventDefault();
-    const res = await apiFetch<Record<string, unknown>>(`/api/admin/debug/${debugId.trim()}`);
+    const res = await apiFetch(`/api/admin/debug/${debugId.trim()}`, parseRecord);
     setDebugJson(
       res.ok && res.envelope?.data ? JSON.stringify(res.envelope.data, null, 2) : (res.envelope?.message ?? "Not found."),
     );
@@ -212,7 +189,7 @@ export function AdminConsole(): ReactElement {
 
   async function handleAddAdmin(e: FormEvent): Promise<void> {
     e.preventDefault();
-    const res = await apiFetch<{ added: boolean }>("/api/admin/admins", {
+    const res = await apiFetch("/api/admin/admins", parseAddedResult, {
       method: "POST",
       body: JSON.stringify({ provider: newAdminProv, providerUserId: newAdminId }),
     });
@@ -220,25 +197,52 @@ export function AdminConsole(): ReactElement {
       setNewAdminId("");
       setStatus("Admin added.");
       void loadTab("admins");
+      void loadTab("audit");
     } else {
       setStatus(res.envelope?.message ?? "Failed to add admin.");
     }
   }
 
-  const latestContent = versions[0]?.content_md ?? "";
-  const diffResult = computeSplitDiff(latestContent, draftMd, {
-    hideUnchanged: true,
-    contextLines: 1,
-  });
+  async function handleRemoveAdmin(provider: string, providerUserId: string): Promise<void> {
+    const entryKey = `${provider}:${providerUserId}`;
+    setRemovingAdminKey(entryKey);
+    try {
+      const res = await apiFetch(
+        `/api/admin/admins/${encodeURIComponent(provider)}/${encodeURIComponent(providerUserId)}`,
+        parseRemovedResult,
+        { method: "DELETE" },
+      );
+      if (res.ok && res.envelope?.data?.removed === true) {
+        setStatus(`Removed admin ${entryKey}.`);
+        await Promise.all([loadTab("admins"), loadTab("audit")]);
+      } else {
+        const code = res.envelope?.responseCode;
+        setStatus(
+          code === "CANNOT_REMOVE_LAST_ADMIN"
+            ? "Cannot remove the last remaining admin."
+            : (res.envelope?.message ?? `Failed to remove admin (${res.status}).`),
+        );
+        if (res.status === 404) {
+          void loadTab("admins");
+        }
+      }
+    } catch {
+      setStatus("Network error while removing admin.");
+    } finally {
+      setRemovingAdminKey(null);
+    }
+  }
 
   return (
     <section>
       <div className="section-title">
-        <h2>Admin Console</h2>
-        {status !== null && <span className="starter-meta">{status}</span>}
+        <h1>Admin Console</h1>
+        <span className="starter-meta" role="status" aria-live="polite">
+          {status ?? ""}
+        </span>
       </div>
 
-      <div className="hero-actions" style={{ marginBottom: "14px" }}>
+      <div className="hero-actions admin-tab-bar">
         {(
           [
             ["prompts", "Prompts"],
@@ -254,6 +258,7 @@ export function AdminConsole(): ReactElement {
             key={id}
             type="button"
             className={`btn btn-sm${tab === id ? " btn-primary" : ""}`}
+            aria-pressed={tab === id}
             onClick={() => setTab(id)}
           >
             {label}
@@ -262,239 +267,69 @@ export function AdminConsole(): ReactElement {
       </div>
 
       {tab === "prompts" && (
-        <div className="workspace-grid">
-          <div className="panel">
-            <div className="panel-head">
-              <strong>Prompts</strong>
-            </div>
-            <div className="panel-body">
-              {prompts.map((p) => (
-                <button
-                  key={p.slug}
-                  type="button"
-                  className={`file-tab${selectedSlug === p.slug ? " active" : ""}`}
-                  onClick={() => void loadPromptDetail(p.slug)}
-                >
-                  <span>{p.slug}</span>
-                  <span>{p.title}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-          <form className="panel" onSubmit={(e) => void handlePublishPrompt(e)}>
-            <div className="panel-head">
-              <strong>{selectedSlug || "Select prompt"}</strong>
-              <span className="tile-tag">v{versions[0]?.version_number ?? 0}</span>
-            </div>
-            <div className="panel-body">
-              <textarea
-                className="text-area"
-                value={draftMd}
-                onChange={(e) => setDraftMd(e.target.value)}
-                rows={8}
-              />
-              <input
-                type="text"
-                className="text-input"
-                value={changeSummary}
-                onChange={(e) => setChangeSummary(e.target.value)}
-                placeholder="Change summary..."
-              />
-              <button type="submit" className="btn btn-sm btn-primary">
-                Publish New Version
-              </button>
-              {draftMd !== latestContent && (
-                <pre className="file-preview">
-                  {diffResult.rows
-                    .filter((r) => r.kind !== "equal" && r.kind !== "collapsed")
-                    .slice(0, 20)
-                    .map((r) =>
-                      r.kind === "add"
-                        ? `+ ${r.rightText}`
-                        : r.kind === "remove"
-                          ? `- ${r.leftText}`
-                          : `~ ${r.leftText} -> ${r.rightText}`,
-                    )
-                    .join("\n")}
-                </pre>
-              )}
-            </div>
-          </form>
-        </div>
+        <PromptsTab
+          prompts={prompts}
+          selectedSlug={selectedSlug}
+          versions={versions}
+          draftMd={draftMd}
+          changeSummary={changeSummary}
+          onSelectPrompt={(slug) => void loadPromptDetail(slug)}
+          onDraftChange={setDraftMd}
+          onChangeSummaryChange={setChangeSummary}
+          onPublish={(e) => void handlePublishPrompt(e)}
+        />
       )}
 
-      {tab === "settings" && (
-        <div className="panel">
-          <div className="panel-body">
-            {settings.map((s) => (
-              <div key={s.key} className="list-row">
-                <div>
-                  <code>{s.key}</code>
-                  <div className="starter-meta">{s.description ?? ""}</div>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => {
-                    const nextVal = window.prompt(`JSON value for ${s.key}`, s.value_json);
-                    if (nextVal !== null) void handleUpdateSetting(s.key, nextVal);
-                  }}
-                >
-                  Edit ({s.value_json})
-                </button>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {tab === "secrets" && (
-        <div className="panel">
-          <form className="panel-body" onSubmit={(e) => void handleUpsertSecret(e)}>
-            <div className="compose-row">
-              <input
-                type="text"
-                className="text-input"
-                placeholder="Secret key"
-                value={secretKey}
-                onChange={(e) => setSecretKey(e.target.value)}
-              />
-              <input
-                type="password"
-                className="text-input"
-                placeholder="Secret value (write-only)"
-                value={secretVal}
-                onChange={(e) => setSecretVal(e.target.value)}
-              />
-              <button type="submit" className="btn btn-sm btn-primary">
-                Save
-              </button>
-            </div>
-            {secrets.map((sec) => (
-              <div key={sec.key} className="list-row">
-                <span>
-                  <code>{sec.key}</code> · hint: {sec.last4 ? `****${sec.last4}` : "(set)"}
-                </span>
-                <span className="tile-tag">{sec.protected ? "protected" : "editable"}</span>
-              </div>
-            ))}
-          </form>
-        </div>
+      {(tab === "settings" || tab === "secrets") && (
+        <SettingsSecretsTab
+          mode={tab}
+          settings={settings}
+          secrets={secrets}
+          secretKey={secretKey}
+          secretVal={secretVal}
+          onUpdateSetting={(key, rawJson) => void handleUpdateSetting(key, rawJson)}
+          onSecretKeyChange={setSecretKey}
+          onSecretValChange={setSecretVal}
+          onUpsertSecret={(e) => void handleUpsertSecret(e)}
+        />
       )}
 
       {tab === "otlp" && (
-        <div className="panel">
-          <form className="panel-body" onSubmit={(e) => void handleAddOtlp(e)}>
-            <input
-              type="text"
-              className="text-input"
-              placeholder="Destination name"
-              value={otlpName}
-              onChange={(e) => setOtlpName(e.target.value)}
-            />
-            <input
-              type="url"
-              className="text-input"
-              placeholder="https://otlp.example.com/v1/traces"
-              value={otlpUrl}
-              onChange={(e) => setOtlpUrl(e.target.value)}
-            />
-            <input
-              type="password"
-              className="text-input"
-              placeholder="Authorization header value (write-only)"
-              value={otlpAuth}
-              onChange={(e) => setOtlpAuth(e.target.value)}
-            />
-            <button type="submit" className="btn btn-sm btn-primary">
-              Add OTLP Destination
-            </button>
-            {otlp.map((d) => (
-              <div key={d.id} className="list-row">
-                <span>
-                  <strong>{d.name}</strong> · <code>{d.endpointUrl}</code> ·{" "}
-                  {d.hasAuth ? "auth set" : "no auth"}
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => void handleTestOtlp(d.id)}
-                >
-                  Test
-                </button>
-              </div>
-            ))}
-          </form>
-        </div>
+        <ObservabilityTab
+          destinations={otlp}
+          name={otlpName}
+          url={otlpUrl}
+          auth={otlpAuth}
+          onNameChange={setOtlpName}
+          onUrlChange={setOtlpUrl}
+          onAuthChange={setOtlpAuth}
+          onAdd={(e) => void handleAddOtlp(e)}
+          onTest={(id) => void handleTestOtlp(id)}
+        />
       )}
 
-      {tab === "audit" && (
-        <div className="panel">
-          <div className="panel-body">
-            {auditLogs.map((a) => (
-              <div key={a.id} className="list-row">
-                <span>
-                  <strong>{a.actorDisplay}</strong> · <code>{a.action}</code> · {a.summary}
-                </span>
-                <span className="starter-meta">{formatLocalDateTime(a.createdAt)}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {tab === "debug" && (
-        <div className="panel">
-          <form className="panel-body" onSubmit={(e) => void handleLookupDebug(e)}>
-            <div className="compose-row">
-              <input
-                type="text"
-                className="text-input"
-                placeholder="Paste Request ID..."
-                value={debugId}
-                onChange={(e) => setDebugId(e.target.value)}
-              />
-              <button type="submit" className="btn btn-sm btn-primary">
-                Lookup
-              </button>
-            </div>
-            {debugJson !== null && <pre className="file-preview">{debugJson}</pre>}
-          </form>
-        </div>
+      {(tab === "audit" || tab === "debug") && (
+        <AuditDebugTab
+          mode={tab}
+          auditLogs={auditLogs}
+          debugId={debugId}
+          debugJson={debugJson}
+          onDebugIdChange={setDebugId}
+          onLookupDebug={(e) => void handleLookupDebug(e)}
+        />
       )}
 
       {tab === "admins" && (
-        <div className="panel">
-          <form className="panel-body" onSubmit={(e) => void handleAddAdmin(e)}>
-            <div className="compose-row">
-              <input
-                type="text"
-                className="text-input"
-                value={newAdminProv}
-                onChange={(e) => setNewAdminProv(e.target.value)}
-                placeholder="provider"
-              />
-              <input
-                type="text"
-                className="text-input"
-                value={newAdminId}
-                onChange={(e) => setNewAdminId(e.target.value)}
-                placeholder="provider_user_id"
-              />
-              <button type="submit" className="btn btn-sm btn-primary">
-                Add Admin
-              </button>
-            </div>
-            {admins.map((a) => (
-              <div key={`${a.provider}-${a.provider_user_id}`} className="list-row">
-                <span>
-                  <code>{a.provider}</code> · {a.provider_user_id}
-                </span>
-                <span className="starter-meta">{a.note ?? ""}</span>
-              </div>
-            ))}
-          </form>
-        </div>
+        <AdminsTab
+          admins={admins}
+          provider={newAdminProv}
+          providerUserId={newAdminId}
+          removingKey={removingAdminKey}
+          onProviderChange={setNewAdminProv}
+          onProviderUserIdChange={setNewAdminId}
+          onAddAdmin={(e) => void handleAddAdmin(e)}
+          onRemoveAdmin={(prov, id) => void handleRemoveAdmin(prov, id)}
+        />
       )}
     </section>
   );

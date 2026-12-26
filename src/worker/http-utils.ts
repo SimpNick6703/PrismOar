@@ -2,32 +2,69 @@ import type { Context } from "hono";
 import { errorEnvelope, type ApiEnvelope } from "../shared/api-envelope.js";
 import { loadSession, verifyCsrfAndOrigin, type SessionInfo } from "./auth.js";
 import type { AppEnv } from "./env.js";
+export {
+  DEFAULT_USER_AGENT,
+  RESERVED_OUTBOUND_HEADERS,
+  cancelResponseBody,
+  clampOutboundTimeoutMs,
+  isReservedOutboundHeader,
+  safeFetch,
+  type SafeFetchOptions,
+} from "./outbound-fetch.js";
 
 export interface AppVariables {
   requestId: string;
+  userId?: string | undefined;
+  actualRole?: string | undefined;
+  effectiveRole?: string | undefined;
+  responseCode?: string | undefined;
+  debugInfo?: Record<string, unknown> | undefined;
 }
 
 export type AppContext = Context<{ Bindings: AppEnv; Variables: AppVariables }>;
+
+/**
+ * Records non-sensitive diagnostic metadata for persistence in request_logs.
+ */
+export function setDebugInfo(
+  c: AppContext,
+  info: Readonly<Record<string, unknown>>,
+): void {
+  const existing = c.get("debugInfo");
+  c.set("debugInfo", existing !== undefined ? { ...existing, ...info } : { ...info });
+}
+
+const CSP_BASE_PREFIX = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self'",
+  "img-src 'self' data: https://cdn.discordapp.com https://avatars.githubusercontent.com",
+  "font-src 'self'",
+  "media-src 'self' blob:",
+].join("; ");
+
+const CSP_BASE_SUFFIX = [
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'",
+  "form-action 'self'",
+].join("; ");
+
+const DEFAULT_CSP_HEADER = `${CSP_BASE_PREFIX}; connect-src 'self'; ${CSP_BASE_SUFFIX}`;
 
 /**
  * Builds the strict Content Security Policy without unsafe script directives
  * or wildcard HTTPS connect-src origins.
  */
 export function buildCspHeader(extraConnectOrigins: readonly string[] = []): string {
+  if (extraConnectOrigins.length === 0) {
+    return DEFAULT_CSP_HEADER;
+  }
   const connectSources = ["'self'", ...extraConnectOrigins].join(" ");
-  return [
-    "default-src 'self'",
-    "script-src 'self'",
-    "style-src 'self'",
-    "img-src 'self' data: https://cdn.discordapp.com https://avatars.githubusercontent.com",
-    "font-src 'self'",
-    `connect-src ${connectSources}`,
-    "object-src 'none'",
-    "base-uri 'self'",
-    "frame-ancestors 'none'",
-    "form-action 'self'",
-  ].join("; ");
+  return `${CSP_BASE_PREFIX}; connect-src ${connectSources}; ${CSP_BASE_SUFFIX}`;
 }
+
+export const STRICT_TRANSPORT_SECURITY_HEADER = "max-age=31536000; includeSubDomains";
 
 /**
  * Applies baseline security headers and request correlation ID to a response.
@@ -38,22 +75,23 @@ export function applySecurityHeaders(headers: Headers, requestId: string): void 
   headers.set("X-Frame-Options", "DENY");
   headers.set("Referrer-Policy", "no-referrer");
   headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  headers.set("Strict-Transport-Security", STRICT_TRANSPORT_SECURITY_HEADER);
   headers.set("Cache-Control", "no-store");
-  headers.set("Content-Security-Policy", buildCspHeader());
+  headers.set("Content-Security-Policy", DEFAULT_CSP_HEADER);
 }
 
 /**
- * Serializes an ApiEnvelope with baseline security headers.
+ * Serializes an ApiEnvelope with JSON Content-Type and optional extra headers.
+ * Baseline security headers are applied once by global middleware.
  */
 export function jsonResponse<TData>(
-  requestId: string,
+  _requestId: string,
   payload: ApiEnvelope<TData>,
   extraHeaders?: Readonly<Record<string, string>>,
 ): Response {
   const headers = new Headers({
     "Content-Type": "application/json; charset=utf-8",
   });
-  applySecurityHeaders(headers, requestId);
   if (extraHeaders !== undefined) {
     for (const [name, value] of Object.entries(extraHeaders)) {
       headers.set(name, value);
@@ -103,6 +141,9 @@ export async function requireSession(
       ),
     };
   }
+  c.set("userId", session.userId);
+  c.set("actualRole", session.actualRole);
+  c.set("effectiveRole", session.effectiveRole);
   return { ok: true, session, db: c.env.DB };
 }
 
@@ -133,6 +174,114 @@ export async function requireAdmin(
     };
   }
   return auth;
+}
+
+export type BoundedTextResult =
+  | { readonly ok: true; readonly text: string }
+  | { readonly ok: false; readonly response: Response };
+
+export type BoundedJsonResult<T> =
+  | { readonly ok: true; readonly data: T | null }
+  | { readonly ok: false; readonly response: Response };
+
+const JSON_TEXT_DECODER = new TextDecoder();
+
+function payloadTooLargeResponse(requestId: string, maxBytes: number): Response {
+  return jsonResponse<null>(
+    requestId,
+    errorEnvelope({
+      requestId,
+      statusCode: 413,
+      responseCode: "PAYLOAD_TOO_LARGE",
+      message: `Request body exceeds the ${maxBytes}-byte limit.`,
+      retryable: false,
+    }),
+  );
+}
+
+/**
+ * Reads a UTF-8 request body while enforcing a strict byte limit.
+ * Rejects with HTTP 413 PAYLOAD_TOO_LARGE when Content-Length or streamed bytes exceed maxBytes.
+ */
+export async function readBoundedText(
+  c: AppContext,
+  maxBytes: number,
+): Promise<BoundedTextResult> {
+  const requestId = c.get("requestId");
+  const contentLengthHeader = c.req.header("Content-Length");
+  if (contentLengthHeader !== undefined) {
+    const declaredBytes = Number(contentLengthHeader);
+    if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+      return { ok: false, response: payloadTooLargeResponse(requestId, maxBytes) };
+    }
+  }
+
+  const stream = c.req.raw.body;
+  if (stream === null) {
+    return { ok: true, text: "" };
+  }
+
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value === undefined || value.byteLength === 0) {
+        continue;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel();
+        return { ok: false, response: payloadTooLargeResponse(requestId, maxBytes) };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: true, text: "" };
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (totalBytes === 0) {
+    return { ok: true, text: "" };
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return { ok: true, text: JSON_TEXT_DECODER.decode(merged) };
+}
+
+/**
+ * Reads and parses a JSON request body while enforcing a strict byte limit.
+ * Rejects with HTTP 413 PAYLOAD_TOO_LARGE when Content-Length or streamed bytes exceed maxBytes.
+ * Returns { ok: true, data: null } for empty or malformed JSON so route validators keep 400 behavior.
+ */
+export async function readBoundedJson<T = Record<string, unknown>>(
+  c: AppContext,
+  maxBytes: number,
+): Promise<BoundedJsonResult<T>> {
+  const bounded = await readBoundedText(c, maxBytes);
+  if (!bounded.ok) {
+    return bounded;
+  }
+  if (bounded.text.trim().length === 0) {
+    return { ok: true, data: null };
+  }
+  try {
+    return { ok: true, data: JSON.parse(bounded.text) as T };
+  } catch {
+    return { ok: true, data: null };
+  }
 }
 
 /**

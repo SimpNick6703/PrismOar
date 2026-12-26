@@ -1,0 +1,201 @@
+import { describe, expect, it } from "vitest";
+import type { ApiEnvelope } from "../../src/shared/api-envelope.js";
+import { sha256Hex } from "../../src/worker/crypto.js";
+import worker from "../../src/worker/index.js";
+
+function createAdminMockDb(csrfHash: string) {
+  const executedSql: string[] = [];
+
+  const db = {
+    prepare(sql: string) {
+      const stmt = {
+        sql,
+        bind() {
+          return stmt;
+        },
+        async first<T>() {
+          executedSql.push(sql);
+          if (sql.includes("FROM sessions s")) {
+            return {
+              token_hash: "tok_admin_1",
+              user_id: "usr_admin_1",
+              csrf_hash: csrfHash,
+              preview_role: null,
+              expires_at: Date.now() + 60_000,
+              display_name: "Admin",
+              avatar_url: null,
+              is_admin: 1,
+            } as unknown as T;
+          }
+          return null;
+        },
+        async all<T>() {
+          executedSql.push(sql);
+          return { results: [] as T[] };
+        },
+        async run() {
+          executedSql.push(sql);
+          return { meta: { changes: 1 } };
+        },
+      };
+      return stmt;
+    },
+    async batch(stmts: D1PreparedStatement[]) {
+      for (const s of stmts) {
+        executedSql.push((s as unknown as { sql: string }).sql);
+      }
+      return stmts.map(() => ({ success: true, results: [], meta: {} }));
+    },
+  } as unknown as D1Database;
+
+  return { db, executedSql };
+}
+
+describe("bounded JSON body parsing and SQL LIMIT bounds", () => {
+  it("rejects oversized Content-Length and chunked streams with 413 PAYLOAD_TOO_LARGE", async () => {
+    const csrfToken = "csrf-bounded-json-123456";
+    const csrfHash = await sha256Hex(csrfToken);
+    const { db } = createAdminMockDb(csrfHash);
+    const env = {
+      APP_ORIGIN: "https://prismoar.example.com",
+      ENVIRONMENT: "production",
+      DB: db,
+    };
+
+    // 1. Oversized Content-Length on POST /api/threads (8 KiB cap).
+    const resContentLength = await worker.fetch(
+      new Request("https://prismoar.example.com/api/threads", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": "99999",
+          Origin: "https://prismoar.example.com",
+          Cookie: `__Host-session=session_token_bounded_0123456789abcdef; __Host-csrf=${csrfToken}`,
+          "X-CSRF-Token": csrfToken,
+        },
+        body: JSON.stringify({ mode: "guided_chat" }),
+      }),
+      env,
+    );
+    expect(resContentLength.status).toBe(413);
+    const clBody = (await resContentLength.json()) as ApiEnvelope<null>;
+    expect(clBody.responseCode).toBe("PAYLOAD_TOO_LARGE");
+
+    // 2. Chunked stream without Content-Length exceeding 8 KiB cap.
+    let cancelled = false;
+    let chunksSent = 0;
+    const oversizedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksSent += 1;
+        controller.enqueue(new Uint8Array(4096).fill(97));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    const streamReq = new Request("https://prismoar.example.com/api/threads", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://prismoar.example.com",
+        Cookie: `__Host-session=session_token_bounded_0123456789abcdef; __Host-csrf=${csrfToken}`,
+        "X-CSRF-Token": csrfToken,
+      },
+      body: oversizedStream,
+      // @ts-expect-error duplex is required by Node/Undici for streaming request bodies
+      duplex: "half",
+    });
+
+    const resStream = await worker.fetch(streamReq, env);
+    expect(resStream.status).toBe(413);
+    expect(cancelled).toBe(true);
+    expect(chunksSent).toBeLessThanOrEqual(4);
+
+    // 3. Malformed JSON falls back to null so route validation preserves existing behavior.
+    const resMalformed = await worker.fetch(
+      new Request("https://prismoar.example.com/api/admin/admins", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://prismoar.example.com",
+          Cookie: `__Host-session=session_token_bounded_0123456789abcdef; __Host-csrf=${csrfToken}`,
+          "X-CSRF-Token": csrfToken,
+        },
+        body: "{not-valid-json",
+      }),
+      env,
+    );
+    expect(resMalformed.status).toBe(400);
+  });
+
+  it("rejects contentMd longer than 64000 characters on POST /api/admin/prompts/:slug/versions", async () => {
+    const csrfToken = "csrf-prompt-cap-123456";
+    const csrfHash = await sha256Hex(csrfToken);
+    const { db } = createAdminMockDb(csrfHash);
+
+    const res = await worker.fetch(
+      new Request("https://prismoar.example.com/api/admin/prompts/chat.system/versions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://prismoar.example.com",
+          Cookie: `__Host-session=session_token_bounded_0123456789abcdef; __Host-csrf=${csrfToken}`,
+          "X-CSRF-Token": csrfToken,
+        },
+        body: JSON.stringify({ contentMd: "x".repeat(64_001) }),
+      }),
+      {
+        APP_ORIGIN: "https://prismoar.example.com",
+        ENVIRONMENT: "production",
+        DB: db,
+      },
+    );
+
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as ApiEnvelope<null>;
+    expect(body.responseCode).toBe("INVALID_PROMPT");
+  });
+
+  it("applies explicit SQL LIMIT clauses on admin list routes and /api/me/identities", async () => {
+    const csrfHash = await sha256Hex("unused");
+    const envBase = {
+      APP_ORIGIN: "https://prismoar.example.com",
+      ENVIRONMENT: "production",
+    };
+
+    const routeExpectations: ReadonlyArray<{
+      path: string;
+      expectedLimit: string;
+      forbiddenSubstring?: string;
+    }> = [
+      { path: "/api/admin/prompts", expectedLimit: "LIMIT 100" },
+      { path: "/api/admin/settings", expectedLimit: "LIMIT 200" },
+      { path: "/api/admin/secrets", expectedLimit: "LIMIT 200" },
+      {
+        path: "/api/admin/observability/destinations",
+        expectedLimit: "LIMIT 100",
+        forbiddenSubstring: "headers_json",
+      },
+      { path: "/api/admin/admins", expectedLimit: "LIMIT 200" },
+      { path: "/api/me/identities", expectedLimit: "LIMIT 20" },
+    ];
+
+    for (const check of routeExpectations) {
+      const { db, executedSql } = createAdminMockDb(csrfHash);
+      const res = await worker.fetch(
+        new Request(`https://prismoar.example.com${check.path}`, {
+          headers: { Cookie: "__Host-session=session_token_bounded_0123456789abcdef" },
+        }),
+        { ...envBase, DB: db },
+      );
+      expect(res.status, check.path).toBe(200);
+      const listSql = executedSql[1] ?? "";
+      expect(listSql, check.path).toContain(check.expectedLimit);
+      if (check.forbiddenSubstring !== undefined) {
+        expect(listSql, check.path).not.toContain(check.forbiddenSubstring);
+        expect(listSql, check.path).not.toContain("resource_attrs_json");
+      }
+    }
+  });
+});

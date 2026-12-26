@@ -1,3 +1,5 @@
+import type { GraphDefinition } from "./cartridge-schema.js";
+
 export type LearningNodeKind = "start" | "checkpoint" | "branch" | "detour" | "goal";
 
 export interface LearningNode {
@@ -64,20 +66,34 @@ function hasOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
 
 function shorten(text: string, maxLen = 26): string {
   const clean = text.trim().replace(/\s+/g, " ");
-  if (clean.length <= maxLen) {
+  const chars = Array.from(clean);
+  if (chars.length <= maxLen) {
     return clean;
   }
-  return `${clean.slice(0, maxLen - 3).trim()}...`;
+  if (maxLen < 4) {
+    return chars.slice(0, Math.max(0, maxLen)).join("");
+  }
+  return `${chars.slice(0, maxLen - 3).join("").trim()}...`;
 }
 
 function extractSections(markdown: string): Array<{ title: string; branches: string[] }> {
   const sections: Array<{ title: string; branches: string[] }> = [];
-  const normalized = markdown.replace(/\s+(#{2,3}\s+)/g, "\n$1");
-  const lines = normalized.split(/\r?\n/);
+  const lines = markdown.split(/\r?\n/);
 
   let current: { title: string; branches: string[] } | null = null;
+  let inFence = false;
   for (const rawLine of lines) {
     const line = rawLine.trim();
+    if (!inFence && /^```[^`]*$/.test(line)) {
+      inFence = true;
+      continue;
+    }
+    if (inFence) {
+      if (/^```\s*$/.test(line)) {
+        inFence = false;
+      }
+      continue;
+    }
     const headingMatch = /^#{2,3}\s+(.+)$/.exec(line);
     if (headingMatch !== null && headingMatch[1] !== undefined) {
       const cleanTitle = headingMatch[1].replace(/[*`?:.]+$/g, "").replace(/\*\*/g, "").trim();
@@ -113,10 +129,12 @@ export function buildLearningMap(
   topicTitle: string,
   messages: readonly MapMessageInput[],
 ): LearningMap {
-  const cleanTopic = topicTitle.trim() || "Learning Goal";
-  const conciseTopic = cleanTopic.includes(":")
-    ? (cleanTopic.split(":").pop() ?? cleanTopic).trim()
-    : cleanTopic;
+  const rawTopic = topicTitle.trim();
+  const cleanTopic = rawTopic.replace(/^[\s:]+|[\s:]+$/g, "") || "Learning Goal";
+  const afterColon = rawTopic.includes(":")
+    ? (rawTopic.split(":").pop() ?? "").trim()
+    : "";
+  const conciseTopic = afterColon.length > 0 ? afterColon : cleanTopic;
   const anchorTokens = significantTokens(cleanTopic);
 
   const nodes: LearningNode[] = [
@@ -154,6 +172,19 @@ export function buildLearningMap(
           depth: currentDepth,
           lane: 0,
         });
+
+        const mergedIds = new Set<string>(openFrontier);
+        for (let ni = 0; ni < nodes.length; ni += 1) {
+          const existing = nodes[ni];
+          if (
+            existing !== undefined &&
+            mergedIds.has(existing.id) &&
+            existing.kind === "branch" &&
+            existing.status === "upcoming"
+          ) {
+            nodes[ni] = { ...existing, status: "covered" };
+          }
+        }
 
         openFrontier.forEach((srcId, idx) => {
           edges.push({
@@ -255,4 +286,161 @@ export function buildLearningMap(
   });
 
   return { nodes: updatedNodes, edges };
+}
+
+function mapStarterNodeKind(
+  rawKind: string,
+  depth: number,
+  outDegree: number,
+  nodesAtDepth: number,
+): LearningNodeKind {
+  const normalized = rawKind.trim().toLowerCase();
+  if (depth === 0 || normalized === "start" || normalized === "symptom" || normalized === "prompt") {
+    return "start";
+  }
+  if (normalized === "terminal" || normalized === "goal" || outDegree === 0) {
+    return "goal";
+  }
+  if (normalized === "hypothesis" || normalized === "option" || nodesAtDepth > 1) {
+    return "branch";
+  }
+  return "checkpoint";
+}
+
+/**
+ * Deterministically converts a starter cartridge GraphDefinition into a
+ * LearningMap with BFS depth, centered lane coordinates, mapped node kinds,
+ * and probability-labeled edges.
+ */
+export function buildStarterLearningMap(graph: GraphDefinition): LearningMap {
+  if (graph.nodes.length === 0) {
+    return { nodes: [], edges: [] };
+  }
+
+  const nodeIds = new Set<string>(graph.nodes.map((n) => n.id));
+  const inDegree = new Map<string, number>();
+  const outDegree = new Map<string, number>();
+  const outgoing = new Map<string, Array<{ dst: string; label: string; probability: number }>>();
+
+  for (const node of graph.nodes) {
+    inDegree.set(node.id, 0);
+    outDegree.set(node.id, 0);
+    outgoing.set(node.id, []);
+  }
+
+  for (const edge of graph.edges) {
+    if (!nodeIds.has(edge.src) || !nodeIds.has(edge.dst)) {
+      continue;
+    }
+    inDegree.set(edge.dst, (inDegree.get(edge.dst) ?? 0) + 1);
+    outDegree.set(edge.src, (outDegree.get(edge.src) ?? 0) + 1);
+    outgoing.get(edge.src)?.push({
+      dst: edge.dst,
+      label: edge.label,
+      probability: edge.probability,
+    });
+  }
+
+  // BFS topological depth from all zero in-degree roots (or first node fallback).
+  const depthById = new Map<string, number>();
+  const queue: string[] = [];
+  for (const node of graph.nodes) {
+    if ((inDegree.get(node.id) ?? 0) === 0) {
+      depthById.set(node.id, 0);
+      queue.push(node.id);
+    }
+  }
+  if (queue.length === 0) {
+    const first = graph.nodes[0]!;
+    depthById.set(first.id, 0);
+    queue.push(first.id);
+  }
+
+  let head = 0;
+  while (head < queue.length) {
+    const currentId = queue[head]!;
+    head += 1;
+    const currentDepth = depthById.get(currentId) ?? 0;
+    const neighbors = outgoing.get(currentId) ?? [];
+    for (const edge of neighbors) {
+      const nextDepth = currentDepth + 1;
+      const existing = depthById.get(edge.dst);
+      if (existing === undefined || nextDepth > existing) {
+        depthById.set(edge.dst, nextDepth);
+        queue.push(edge.dst);
+      }
+    }
+  }
+
+  // Assign deterministic depth for any disconnected nodes.
+  for (const node of graph.nodes) {
+    if (!depthById.has(node.id)) {
+      depthById.set(node.id, 0);
+    }
+  }
+
+  // Group nodes by depth in original declaration order and center lanes.
+  const groupsByDepth = new Map<number, string[]>();
+  for (const node of graph.nodes) {
+    const d = depthById.get(node.id) ?? 0;
+    const bucket = groupsByDepth.get(d);
+    if (bucket !== undefined) {
+      bucket.push(node.id);
+    } else {
+      groupsByDepth.set(d, [node.id]);
+    }
+  }
+
+  const laneById = new Map<string, number>();
+  for (const [, ids] of groupsByDepth) {
+    const half = (ids.length - 1) / 2;
+    ids.forEach((id, idx) => {
+      laneById.set(id, idx - half);
+    });
+  }
+
+  const nodes: LearningNode[] = graph.nodes.map((node) => {
+    const depth = depthById.get(node.id) ?? 0;
+    const nodesAtDepth = groupsByDepth.get(depth)?.length ?? 1;
+    const out = outDegree.get(node.id) ?? 0;
+    const kind = mapStarterNodeKind(node.kind, depth, out, nodesAtDepth);
+    const status: LearningNode["status"] =
+      kind === "start" ? "covered" : depth === 1 ? "active" : "upcoming";
+    return {
+      id: node.id,
+      label: shorten(node.label, 28),
+      kind,
+      status,
+      depth,
+      lane: laneById.get(node.id) ?? 0,
+    };
+  });
+
+  // Determine the highest-probability outgoing edge per source for solid styling.
+  const maxProbBySrc = new Map<string, number>();
+  for (const edge of graph.edges) {
+    const prev = maxProbBySrc.get(edge.src) ?? -1;
+    if (edge.probability > prev) {
+      maxProbBySrc.set(edge.src, edge.probability);
+    }
+  }
+
+  const edges: LearningEdge[] = [];
+  graph.edges.forEach((edge, idx) => {
+    if (!nodeIds.has(edge.src) || !nodeIds.has(edge.dst)) {
+      return;
+    }
+    const pct = Math.round(edge.probability * 100);
+    const maxProb = maxProbBySrc.get(edge.src) ?? 0;
+    const isPrimary = edge.probability >= maxProb;
+    edges.push({
+      id: `starter-edge-${edge.src}-${edge.dst}-${idx}`,
+      src: edge.src,
+      dst: edge.dst,
+      style: isPrimary ? "solid" : "dotted",
+      label: `${shorten(edge.label, 24)} (${pct}%)`,
+    });
+  });
+
+  return { nodes, edges };
 }

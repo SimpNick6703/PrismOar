@@ -10,7 +10,6 @@
 export interface AppEnv {
   readonly DB?: D1Database;
   readonly ARTIFACTS?: Artifacts;
-  readonly ASSETS?: Fetcher;
   readonly APP_ORIGIN?: string;
   readonly ENVIRONMENT?: string;
   readonly CORS_ALLOWED_ORIGINS?: string;
@@ -28,10 +27,12 @@ export interface AppEnv {
   readonly OAUTH_GITHUB_REDIRECT_URI?: string;
   readonly SARVAM_API_KEY?: string;
   readonly HOSTED_AI_BASE_URL?: string;
+  readonly DOC_AI_BASE_URL?: string;
   readonly PRISM_BASE_URL?: string;
   readonly TTS_BASE_URL?: string;
   readonly MODERATION_API_KEY?: string;
   readonly MODERATION_BASE_URL?: string;
   readonly MODERATION_MODEL_NAME?: string;
   readonly MODERATION_FAIL_MODE?: string;
+  readonly POSTGRES_SYNC_AUTH_TOKEN?: string;
 }

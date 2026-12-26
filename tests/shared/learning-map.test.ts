@@ -1,5 +1,15 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { buildLearningMap } from "../../src/shared/learning-map.js";
+import type { CartridgeBundle } from "../../src/shared/cartridge-schema.js";
+import { buildLearningMap, buildStarterLearningMap } from "../../src/shared/learning-map.js";
+
+const STARTER_FILES = [
+  "outage-root-cause-lab.json",
+  "system-design-tradeoffs.json",
+  "auth-edge-security.json",
+] as const;
 
 describe("dynamic learning-map builder", () => {
   it("always starts with Start and ends with Goal using the thread topic", () => {
@@ -43,4 +53,117 @@ describe("dynamic learning-map builder", () => {
     expect(edgesFromKey.length).toBeGreaterThanOrEqual(2);
     expect(map.nodes.some((n) => n.label.includes("Cost deep dive"))).toBe(true);
   });
+
+  it("falls back cleanly when topic titles end with colons or contain only colons", () => {
+    const trailing = buildLearningMap("Distributed Systems:", []);
+    expect(trailing.nodes[trailing.nodes.length - 1]?.label).toBe("Distributed Systems");
+
+    const onlyColons = buildLearningMap(" : : ", []);
+    expect(onlyColons.nodes[onlyColons.nodes.length - 1]?.label).toBe("Learning Goal");
+  });
+
+  it("truncates astral Unicode code points without producing lone surrogates", () => {
+    const astral = String.fromCodePoint(0x1f680);
+    const longTopic = `${"A".repeat(24)}${astral}${"B".repeat(10)}`;
+    const map = buildLearningMap(longTopic, []);
+    const goalLabel = map.nodes[map.nodes.length - 1]?.label ?? "";
+
+    expect(goalLabel.endsWith("...")).toBe(true);
+    // Verify no lone high or low UTF-16 surrogate exists in the truncated label.
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(goalLabel)).toBe(
+      false,
+    );
+  });
+
+  it("transitions merged branch nodes from upcoming to covered when a follow-up checkpoint merges them", () => {
+    const map = buildLearningMap("Tokens Explained", [
+      {
+        role: "assistant",
+        text: "## Key concepts\n1. **Cost**: per token\n2. **Latency**: output speed",
+      },
+      {
+        role: "assistant",
+        text: "## Cost deep dive\nPricing details.",
+      },
+    ]);
+
+    const branches = map.nodes.filter((n) => n.kind === "branch");
+    expect(branches).toHaveLength(2);
+    for (const branch of branches) {
+      expect(branch.status).toBe("covered");
+    }
+    const latestCheckpoint = map.nodes.find((n) => n.label.includes("Cost deep dive"));
+    expect(latestCheckpoint?.status).toBe("active");
+  });
+
+  it("ignores markdown headings inside closed and unclosed fenced code blocks", () => {
+    const map = buildLearningMap("Shell Scripting", [
+      {
+        role: "assistant",
+        text: [
+          "## Real Checkpoint",
+          "```bash",
+          "## Comment inside fence",
+          "### Another fenced heading",
+          "```",
+          "```python",
+          "## Unclosed fence heading",
+        ].join("\n"),
+      },
+    ]);
+
+    const checkpoints = map.nodes.filter((n) => n.kind === "checkpoint");
+    expect(checkpoints.map((n) => n.label)).toEqual(["Real Checkpoint"]);
+  });
 });
+
+describe("starter cartridge learning-map converter", () => {
+  const startersDir = fileURLToPath(new URL("../../public/starters", import.meta.url));
+
+  for (const fileName of STARTER_FILES) {
+    it(`converts ${fileName} into a valid 4-node LearningMap DAG with probability-labeled edges`, () => {
+      const bundle = JSON.parse(
+        readFileSync(resolve(startersDir, fileName), "utf8"),
+      ) as CartridgeBundle;
+      const map = buildStarterLearningMap(bundle.graph);
+
+      expect(map.nodes).toHaveLength(4);
+      expect(map.edges.length).toBeGreaterThanOrEqual(3);
+      expect(map.edges.length).toBeLessThanOrEqual(4);
+
+      expect(map.nodes.some((n) => n.kind === "start" && n.depth === 0)).toBe(true);
+      expect(map.nodes.some((n) => n.kind === "goal")).toBe(true);
+
+      for (const node of map.nodes) {
+        expect(Number.isFinite(node.depth)).toBe(true);
+        expect(Number.isFinite(node.lane)).toBe(true);
+      }
+
+      const nodeIds = new Set(map.nodes.map((n) => n.id));
+      for (const edge of map.edges) {
+        expect(nodeIds.has(edge.src)).toBe(true);
+        expect(nodeIds.has(edge.dst)).toBe(true);
+        expect(edge.label).toMatch(/\(\d+%\)$/);
+      }
+    });
+  }
+
+  it("fans out parallel starter branches symmetrically across lanes", () => {
+    const bundle = JSON.parse(
+      readFileSync(resolve(startersDir, "outage-root-cause-lab.json"), "utf8"),
+    ) as CartridgeBundle;
+    const map = buildStarterLearningMap(bundle.graph);
+
+    const depth1Nodes = map.nodes.filter((n) => n.depth === 1);
+    expect(depth1Nodes).toHaveLength(2);
+    expect(depth1Nodes.map((n) => n.lane)).toEqual([-0.5, 0.5]);
+    expect(depth1Nodes.every((n) => n.kind === "branch")).toBe(true);
+  });
+
+  it("handles an empty starter graph gracefully", () => {
+    const map = buildStarterLearningMap({ nodes: [], edges: [] });
+    expect(map.nodes).toEqual([]);
+    expect(map.edges).toEqual([]);
+  });
+});
+

@@ -1,7 +1,8 @@
+import { asNonEmptyString, parseRecord } from "../../../shared/runtime-guards.js";
+import { safeFetch } from "../../outbound-fetch.js";
 import { assertSafeHttpsUrl } from "../../security.js";
 
-const DEFAULT_USER_AGENT = "PrismOar/1.0";
-const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_TIMEOUT_MS = 30_000;
 
 export interface OpenAiCompatConfig {
   readonly baseUrl: string;
@@ -58,16 +59,6 @@ export interface ChatCompletionResult {
   readonly usage: ChatUsage;
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
-function asString(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
-}
-
 function asNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
@@ -96,7 +87,7 @@ export function buildEndpointUrl(baseUrl: string, path: string): string {
  * ```
  */
 export function parseModelsResponse(payload: unknown): ModelMetadata[] {
-  const root = asRecord(payload);
+  const root = parseRecord(payload);
   const rawList = Array.isArray(root?.["data"])
     ? (root["data"] as unknown[])
     : Array.isArray(payload)
@@ -105,25 +96,25 @@ export function parseModelsResponse(payload: unknown): ModelMetadata[] {
 
   const result: ModelMetadata[] = [];
   for (const item of rawList) {
-    const rec = asRecord(item);
-    const id = asString(rec?.["id"]);
+    const rec = parseRecord(item);
+    const id = asNonEmptyString(rec?.["id"]);
     if (rec === null || id === undefined) {
       continue;
     }
-    const pricingRec = asRecord(rec["pricing"]);
+    const pricingRec = parseRecord(rec["pricing"]);
     const pricingPrompt = asNumber(pricingRec?.["prompt"]);
     const pricingCompletion = asNumber(pricingRec?.["completion"]);
     const endpointsRaw = Array.isArray(rec["endpoints"]) ? rec["endpoints"] : [];
     const endpoints = endpointsRaw
-      .map((entry) => asString(entry))
+      .map((entry) => asNonEmptyString(entry))
       .filter((entry): entry is string => entry !== undefined);
 
     result.push({
       id,
-      displayName: asString(rec["display_name"]) ?? asString(rec["name"]),
-      type: asString(rec["type"]),
-      access: asString(rec["access"]),
-      accessLabel: asString(rec["access_label"]),
+      displayName: asNonEmptyString(rec["display_name"]) ?? asNonEmptyString(rec["name"]),
+      type: asNonEmptyString(rec["type"]),
+      access: asNonEmptyString(rec["access"]),
+      accessLabel: asNonEmptyString(rec["access_label"]),
       contextLength: asNumber(rec["context_length"]),
       pricing:
         pricingPrompt !== undefined || pricingCompletion !== undefined
@@ -134,7 +125,7 @@ export function parseModelsResponse(payload: unknown): ModelMetadata[] {
       supportsImageInput: rec["supports_image_input"] === true,
       supportsAudioInput: rec["supports_audio_input"] === true,
       endpoints,
-      status: asString(rec["status"]),
+      status: asNonEmptyString(rec["status"]),
       whitelisted: typeof rec["whitelisted"] === "boolean" ? rec["whitelisted"] : undefined,
     });
   }
@@ -153,11 +144,12 @@ function normalizeChatMessages(
   }));
 }
 
-const NON_CHAT_MODEL_RE = /(?:prism|embed|embedding|rerank|tts|stt|bulbul|saaras|moderation|whisper|clef)/i;
+const NON_CHAT_MODEL_RE =
+  /(?:^|[-_/.:])(?:prism|embed|embedding|embeddings|rerank|tts|stt|bulbul|saaras|moderation|whisper|clef|dall-e|dalle|imagen|flux|stable-diffusion|midjourney|image)(?=$|[-_/.:\d])/i;
 
 /**
  * Filters a parsed /models list down to chat/completion-capable models only.
- * Excludes decision routers (e.g. sarvam-prism, clef), embeddings, audio, and moderation models.
+ * Excludes decision routers (e.g. sarvam-prism, clef), embeddings, image, audio, and moderation models.
  *
  * Example:
  * ```ts
@@ -178,10 +170,13 @@ export function filterChatModels(
     if (model.endpoints.length > 0 && !model.endpoints.some((ep) => ep.toLowerCase().includes("chat/completions"))) {
       return false;
     }
-    if (!includeProvisioned) {
-      if (model.access?.toLowerCase() === "provisioned" || model.whitelisted === false) {
+    const isProvisioned = model.access?.toLowerCase() === "provisioned";
+    if (isProvisioned) {
+      if (!includeProvisioned) {
         return false;
       }
+    } else if (model.whitelisted === false) {
+      return false;
     }
     return true;
   });
@@ -200,21 +195,25 @@ export async function fetchModels(
   fetchImpl: typeof fetch = fetch,
 ): Promise<ModelMetadata[]> {
   const endpoint = buildEndpointUrl(config.baseUrl, "/models");
-  const response = await fetchImpl(endpoint, {
-    method: "GET",
-    headers: {
-      Authorization: `Bearer ${config.apiKey}`,
-      Accept: "application/json",
-      "User-Agent": DEFAULT_USER_AGENT,
+  return safeFetch(
+    endpoint,
+    {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${config.apiKey}`,
+        Accept: "application/json",
+      },
+      timeoutMs: config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      fetchImpl,
     },
-    redirect: "manual",
-    signal: AbortSignal.timeout(config.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-  });
-  if (!response.ok) {
-    throw new Error(`Models request failed with status ${response.status}.`);
-  }
-  const payload: unknown = await response.json();
-  return parseModelsResponse(payload);
+    async (response): Promise<ModelMetadata[]> => {
+      if (!response.ok) {
+        throw new Error(`Models request failed with status ${response.status}.`);
+      }
+      const payload: unknown = await response.json();
+      return parseModelsResponse(payload);
+    },
+  );
 }
 
 /**
@@ -245,43 +244,46 @@ export async function createChatCompletion(
     bodyPayload["reasoning_effort"] = input.reasoningEffort;
   }
 
-  const response = await fetchImpl(endpoint, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${config.apiKey}`,
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      "User-Agent": DEFAULT_USER_AGENT,
+  return safeFetch(
+    endpoint,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${config.apiKey}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(bodyPayload),
+      timeoutMs: config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      fetchImpl,
     },
-    body: JSON.stringify(bodyPayload),
-    redirect: "manual",
-    signal: AbortSignal.timeout(config.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-  });
+    async (response): Promise<ChatCompletionResult> => {
+      if (!response.ok) {
+        throw new Error(`Chat completion failed with status ${response.status}.`);
+      }
 
-  if (!response.ok) {
-    throw new Error(`Chat completion failed with status ${response.status}.`);
-  }
+      const raw: unknown = await response.json();
+      const root = parseRecord(raw);
+      const choices = Array.isArray(root?.["choices"]) ? root["choices"] : [];
+      const firstChoice = parseRecord(choices[0]);
+      const message = parseRecord(firstChoice?.["message"]);
+      const content = typeof message?.["content"] === "string" ? message["content"] : "";
+      const finishReason = asNonEmptyString(firstChoice?.["finish_reason"]) ?? "stop";
+      const usageRec = parseRecord(root?.["usage"]);
+      const promptTokens = asNumber(usageRec?.["prompt_tokens"]) ?? 0;
+      const completionTokens = asNumber(usageRec?.["completion_tokens"]) ?? 0;
+      const totalTokens = asNumber(usageRec?.["total_tokens"]) ?? promptTokens + completionTokens;
 
-  const raw: unknown = await response.json();
-  const root = asRecord(raw);
-  const choices = Array.isArray(root?.["choices"]) ? root["choices"] : [];
-  const firstChoice = asRecord(choices[0]);
-  const message = asRecord(firstChoice?.["message"]);
-  const content = typeof message?.["content"] === "string" ? message["content"] : "";
-  const finishReason = asString(firstChoice?.["finish_reason"]) ?? "stop";
-  const usageRec = asRecord(root?.["usage"]);
-  const promptTokens = asNumber(usageRec?.["prompt_tokens"]) ?? 0;
-  const completionTokens = asNumber(usageRec?.["completion_tokens"]) ?? 0;
-  const totalTokens = asNumber(usageRec?.["total_tokens"]) ?? promptTokens + completionTokens;
-
-  return {
-    model: asString(root?.["model"]) ?? input.model,
-    content,
-    finishReason,
-    usage: {
-      promptTokens,
-      completionTokens,
-      totalTokens,
+      return {
+        model: asNonEmptyString(root?.["model"]) ?? input.model,
+        content,
+        finishReason,
+        usage: {
+          promptTokens,
+          completionTokens,
+          totalTokens,
+        },
+      };
     },
-  };
+  );
 }

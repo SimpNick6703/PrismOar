@@ -1,0 +1,121 @@
+import type { Hono } from "hono";
+import { errorEnvelope } from "../../../shared/api-envelope.js";
+import { asTrimmedString, parseRecord } from "../../../shared/runtime-guards.js";
+import type { AppEnv } from "../../env.js";
+import {
+  jsonResponse,
+  readBoundedJson,
+  requireCsrf,
+  requireSession,
+  setDebugInfo,
+  type AppContext,
+  type AppVariables,
+} from "../../http-utils.js";
+import { DEFAULT_TTS_BASE_URL, synthesizeSpeech } from "../../providers/ai/bulbul.js";
+import { resolveAiCredentials } from "./ai-credentials.js";
+
+const MAX_TTS_BODY_BYTES = 16 * 1024;
+const MAX_TTS_TEXT_CHARS = 2_000;
+const SAFE_OPT_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+const SAFE_LANG_RE = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,4})?$/;
+
+/**
+ * Registers the authenticated, CSRF-protected POST /api/tts route backed by Bulbul TTS.
+ */
+export function registerWorkspaceTtsRoute(
+  app: Hono<{ Bindings: AppEnv; Variables: AppVariables }>,
+): void {
+  app.post("/api/tts", async (c: AppContext) => {
+    const requestId = c.get("requestId");
+    const auth = await requireSession(c);
+    if (!auth.ok) {
+      return auth.response;
+    }
+    const csrfErr = await requireCsrf(c, auth.session);
+    if (csrfErr !== null) {
+      return csrfErr;
+    }
+    const parsed = await readBoundedJson(c, MAX_TTS_BODY_BYTES);
+    if (!parsed.ok) {
+      return parsed.response;
+    }
+    const body = parseRecord(parsed.data);
+    const text = asTrimmedString(body?.["text"]);
+    if (text.length === 0 || text.length > MAX_TTS_TEXT_CHARS) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 400,
+          responseCode: "INVALID_TTS_TEXT",
+          message: `TTS text must be between 1 and ${MAX_TTS_TEXT_CHARS} characters.`,
+          retryable: false,
+        }),
+      );
+    }
+
+    const rawVoice = asTrimmedString(body?.["voice"]);
+    const rawLanguage = asTrimmedString(body?.["language"]);
+    const rawModel = asTrimmedString(body?.["model"]);
+    const voice = rawVoice.length > 0 && SAFE_OPT_RE.test(rawVoice) ? rawVoice : undefined;
+    const language =
+      rawLanguage.length > 0 && SAFE_LANG_RE.test(rawLanguage) ? rawLanguage : undefined;
+    const model = rawModel.length > 0 && SAFE_OPT_RE.test(rawModel) ? rawModel : undefined;
+
+    const sessionKey = c.req.header("X-Sarvam-Key") ?? null;
+    const creds = await resolveAiCredentials(
+      auth.db,
+      c.env,
+      auth.session.userId,
+      sessionKey,
+      Date.now(),
+    );
+    if (creds === null) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 503,
+          responseCode: "AI_PROVIDER_UNCONFIGURED",
+          message: "No hosted or BYOK API key is configured for speech synthesis.",
+          retryable: false,
+        }),
+      );
+    }
+
+    try {
+      const ttsBaseUrl = (c.env.TTS_BASE_URL ?? DEFAULT_TTS_BASE_URL).trim() || DEFAULT_TTS_BASE_URL;
+      const speech = await synthesizeSpeech(
+        { baseUrl: ttsBaseUrl, apiKey: creds.apiKey },
+        { text, voice, language, model },
+      );
+      return new Response(speech.bytes, {
+        status: 200,
+        headers: {
+          "Content-Type": speech.contentType,
+          "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "no-store",
+        },
+      });
+    } catch (err: unknown) {
+      const errName = err instanceof Error ? err.name : "UnknownError";
+      const statusMatch =
+        err instanceof Error ? /\bstatus\s+(\d{3})\b/i.exec(err.message) : null;
+      setDebugInfo(c, {
+        stage: "tts_upstream",
+        errorName: errName,
+        ...(statusMatch?.[1] !== undefined ? { upstreamStatus: Number(statusMatch[1]) } : {}),
+      });
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 502,
+          responseCode: "TTS_UPSTREAM_FAILED",
+          message: "Speech synthesis is temporarily unavailable.",
+          retryable: true,
+        }),
+      );
+    }
+  });
+}

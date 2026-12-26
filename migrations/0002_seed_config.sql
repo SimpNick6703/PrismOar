@@ -5,6 +5,7 @@ INSERT OR IGNORE INTO app_settings (key, value_json, description, updated_by, up
   ('credits.daily_limit_inr', '100', 'Daily hosted INR credit budget per user (BYOK exempt).', 'seed', 0),
   ('credits.expires_at', '"2026-12-31T23:59:00+05:30"', 'Hosted credit expiry ISO timestamp.', 'seed', 0),
   ('postgres_sync.mode', '"disabled"', 'WAL Postgres archive sink mode: disabled | http | hyperdrive.', 'seed', 0),
+  ('postgres_sync.http_endpoint', '""', 'HTTPS endpoint URL for WAL Postgres HTTP archive sink.', 'seed', 0),
   ('observability.max_active_destinations', '3', 'Maximum concurrent enabled OTLP destinations.', 'seed', 0),
   ('audit.user_log_enabled', 'true', 'Expose scoped user activity audit log inside Settings.', 'seed', 0);
 
