@@ -48,6 +48,13 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
   const [auditLogs, setAuditLogs] = useState<readonly AuditEntry[]>([]);
   const [byokInput, setByokInput] = useState<string>(() => getSessionByokKey());
   const [saveToD1, setSaveToD1] = useState(false);
+  const [showProvisioned, setShowProvisioned] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("prismoar.showProvisionedModels") === "true";
+    } catch {
+      return false;
+    }
+  });
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   async function refreshAll(): Promise<void> {
@@ -217,6 +224,27 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
                 }
               />
               <span>Opt out of input moderation screening</span>
+            </label>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={showProvisioned}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setShowProvisioned(checked);
+                  try {
+                    window.localStorage.setItem("prismoar.showProvisionedModels", checked ? "true" : "false");
+                  } catch {
+                    // Ignore storage errors.
+                  }
+                  setStatusMsg(
+                    checked
+                      ? "Provisioned models enabled in Workspace model picker (requires BYOK access)."
+                      : "Showing serverless models only in Workspace model picker.",
+                  );
+                }}
+              />
+              <span>Show provisioned / non-serverless models (BYOK)</span>
             </label>
             <label className="starter-meta" htmlFor="doc-intel-select">
               Document intelligence provider

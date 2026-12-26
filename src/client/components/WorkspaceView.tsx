@@ -33,8 +33,12 @@ interface ThreadSummary {
   readonly lastActivityAt: number;
 }
 
+const LAST_MODEL_STORAGE_KEY = "prismoar.lastModel";
+const SHOW_PROVISIONED_STORAGE_KEY = "prismoar.showProvisionedModels";
+
 interface ModelItem {
   readonly id: string;
+  readonly displayName?: string | undefined;
   readonly contextLength?: number | undefined;
 }
 
@@ -90,7 +94,13 @@ export function WorkspaceView({
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [activeTopicTitle, setActiveTopicTitle] = useState<string>(activeBundle.title);
   const [models, setModels] = useState<readonly ModelItem[]>([]);
-  const [selectedModel, setSelectedModel] = useState<string>("sarvam-105b");
+  const [selectedModel, setSelectedModel] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(LAST_MODEL_STORAGE_KEY) ?? "sarvam-105b";
+    } catch {
+      return "sarvam-105b";
+    }
+  });
   const [credits, setCredits] = useState<CreditsSummary | null>(null);
   const [messages, setMessages] = useState<readonly LocalMessage[]>([
     {
@@ -117,19 +127,36 @@ export function WorkspaceView({
       return;
     }
     async function loadLiveWorkspace(): Promise<void> {
+      let includeProvisioned = false;
+      try {
+        includeProvisioned = window.localStorage.getItem(SHOW_PROVISIONED_STORAGE_KEY) === "true";
+      } catch {
+        includeProvisioned = false;
+      }
+      const modelsPath = includeProvisioned ? "/api/models?includeProvisioned=true" : "/api/models";
       const [thrRes, modRes, credRes] = await Promise.all([
         apiFetch<readonly ThreadSummary[]>("/api/threads"),
-        apiFetch<{ models: readonly ModelItem[] }>("/api/models"),
+        apiFetch<{ models: readonly ModelItem[] }>(modelsPath),
         apiFetch<CreditsSummary>("/api/me/credits"),
       ]);
       if (thrRes.ok && thrRes.envelope?.data) {
         setThreads(thrRes.envelope.data);
       }
       if (modRes.ok && modRes.envelope?.data?.models) {
-        setModels(modRes.envelope.data.models);
-        if (modRes.envelope.data.models[0]?.id) {
-          setSelectedModel(modRes.envelope.data.models[0].id);
-        }
+        const list = modRes.envelope.data.models;
+        setModels(list);
+        setSelectedModel((prev) => {
+          if (list.some((m) => m.id === prev)) {
+            return prev;
+          }
+          const fallback = list[0]?.id ?? prev;
+          try {
+            window.localStorage.setItem(LAST_MODEL_STORAGE_KEY, fallback);
+          } catch {
+            // Ignore storage errors.
+          }
+          return fallback;
+        });
       }
       if (credRes.ok && credRes.envelope?.data) {
         setCredits(credRes.envelope.data);
@@ -466,12 +493,20 @@ export function WorkspaceView({
             <select
               className="text-input ws-model-select"
               value={selectedModel}
-              onChange={(e) => setSelectedModel(e.target.value)}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setSelectedModel(nextId);
+                try {
+                  window.localStorage.setItem(LAST_MODEL_STORAGE_KEY, nextId);
+                } catch {
+                  // Ignore storage errors.
+                }
+              }}
               aria-label="Chat model"
             >
               {models.map((m) => (
                 <option key={m.id} value={m.id}>
-                  {m.id}
+                  {m.displayName ?? m.id}
                 </option>
               ))}
             </select>
