@@ -1,3 +1,4 @@
+import { asRecord } from "../../../shared/type-guards.js";
 import { buildEndpointUrl } from "./openai-compat.js";
 
 const DEFAULT_USER_AGENT = "PrismOar/1.0";
@@ -19,12 +20,6 @@ export interface DecisionResult {
   readonly route: string;
   readonly confidence: number;
   readonly reasoning?: string | undefined;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
 }
 
 /**

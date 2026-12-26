@@ -1,59 +1,30 @@
 import { useEffect, useState, type FormEvent, type ReactElement } from "react";
-import { formatLocalDateTime } from "../../shared/format-time.js";
-import { computeSplitDiff } from "../../shared/line-diff.js";
 import { apiFetch } from "../api.js";
+import { AdminsTab } from "./admin/AdminsTab.js";
+import { AuditDebugTab } from "./admin/AuditDebugTab.js";
+import { ObservabilityTab } from "./admin/ObservabilityTab.js";
+import { PromptsTab } from "./admin/PromptsTab.js";
+import { SettingsSecretsTab } from "./admin/SettingsSecretsTab.js";
+import type {
+  AdminAllowRow,
+  AdminTab,
+  AuditRow,
+  OtlpRow,
+  PromptRow,
+  PromptVersionRow,
+  SecretRow,
+  SettingRow,
+} from "./admin/types.js";
 
-type AdminTab = "prompts" | "settings" | "secrets" | "otlp" | "audit" | "debug" | "admins";
-
-interface PromptRow {
-  readonly slug: string;
-  readonly title: string;
-  readonly active_version_id: string | null;
-}
-
-interface PromptVersionRow {
-  readonly id: string;
-  readonly version_number: number;
-  readonly content_md: string;
-  readonly status: string;
-  readonly created_at: number;
-}
-
-interface SettingRow {
-  readonly key: string;
-  readonly value_json: string;
-  readonly description: string | null;
-}
-
-interface SecretRow {
-  readonly key: string;
-  readonly last4: string | null;
-  readonly protected: boolean;
-}
-
-interface OtlpRow {
-  readonly id: string;
-  readonly name: string;
-  readonly enabled: boolean;
-  readonly endpointUrl: string;
-  readonly authHeaderName: string;
-  readonly hasAuth: boolean;
-}
-
-interface AuditRow {
-  readonly id: string;
-  readonly actorDisplay: string;
-  readonly action: string;
-  readonly summary: string;
-  readonly requestId: string | null;
-  readonly createdAt: number;
-}
-
-interface AdminAllowRow {
-  readonly provider: string;
-  readonly provider_user_id: string;
-  readonly note: string | null;
-}
+const ADMIN_TABS: ReadonlyArray<readonly [AdminTab, string]> = [
+  ["prompts", "Prompts"],
+  ["settings", "Settings"],
+  ["secrets", "Secrets"],
+  ["otlp", "OTLP"],
+  ["audit", "Audit Logs"],
+  ["debug", "Debug"],
+  ["admins", "Admins"],
+];
 
 /**
  * Admin Console wired to server-protected /api/admin/* endpoints.
@@ -82,6 +53,17 @@ export function AdminConsole(): ReactElement {
   const [newAdminProv, setNewAdminProv] = useState("discord");
   const [newAdminId, setNewAdminId] = useState("");
 
+  async function loadPromptDetail(slug: string): Promise<void> {
+    setSelectedSlug(slug);
+    const res = await apiFetch<{ prompt: PromptRow; versions: readonly PromptVersionRow[] }>(
+      `/api/admin/prompts/${slug}`,
+    );
+    if (res.ok && res.envelope?.data) {
+      setVersions(res.envelope.data.versions);
+      setDraftMd(res.envelope.data.versions[0]?.content_md ?? "");
+    }
+  }
+
   async function loadTab(next: AdminTab): Promise<void> {
     if (next === "prompts") {
       const res = await apiFetch<readonly PromptRow[]>("/api/admin/prompts");
@@ -105,17 +87,6 @@ export function AdminConsole(): ReactElement {
     } else if (next === "admins") {
       const res = await apiFetch<readonly AdminAllowRow[]>("/api/admin/admins");
       if (res.ok && res.envelope?.data) setAdmins(res.envelope.data);
-    }
-  }
-
-  async function loadPromptDetail(slug: string): Promise<void> {
-    setSelectedSlug(slug);
-    const res = await apiFetch<{ prompt: PromptRow; versions: readonly PromptVersionRow[] }>(
-      `/api/admin/prompts/${slug}`,
-    );
-    if (res.ok && res.envelope?.data) {
-      setVersions(res.envelope.data.versions);
-      setDraftMd(res.envelope.data.versions[0]?.content_md ?? "");
     }
   }
 
@@ -225,12 +196,6 @@ export function AdminConsole(): ReactElement {
     }
   }
 
-  const latestContent = versions[0]?.content_md ?? "";
-  const diffResult = computeSplitDiff(latestContent, draftMd, {
-    hideUnchanged: true,
-    contextLines: 1,
-  });
-
   return (
     <section>
       <div className="section-title">
@@ -239,17 +204,7 @@ export function AdminConsole(): ReactElement {
       </div>
 
       <div className="hero-actions" style={{ marginBottom: "14px" }}>
-        {(
-          [
-            ["prompts", "Prompts"],
-            ["settings", "Settings"],
-            ["secrets", "Secrets"],
-            ["otlp", "OTLP"],
-            ["audit", "Audit Logs"],
-            ["debug", "Debug"],
-            ["admins", "Admins"],
-          ] as const
-        ).map(([id, label]) => (
+        {ADMIN_TABS.map(([id, label]) => (
           <button
             key={id}
             type="button"
@@ -262,239 +217,67 @@ export function AdminConsole(): ReactElement {
       </div>
 
       {tab === "prompts" && (
-        <div className="workspace-grid">
-          <div className="panel">
-            <div className="panel-head">
-              <strong>Prompts</strong>
-            </div>
-            <div className="panel-body">
-              {prompts.map((p) => (
-                <button
-                  key={p.slug}
-                  type="button"
-                  className={`file-tab${selectedSlug === p.slug ? " active" : ""}`}
-                  onClick={() => void loadPromptDetail(p.slug)}
-                >
-                  <span>{p.slug}</span>
-                  <span>{p.title}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-          <form className="panel" onSubmit={(e) => void handlePublishPrompt(e)}>
-            <div className="panel-head">
-              <strong>{selectedSlug || "Select prompt"}</strong>
-              <span className="tile-tag">v{versions[0]?.version_number ?? 0}</span>
-            </div>
-            <div className="panel-body">
-              <textarea
-                className="text-area"
-                value={draftMd}
-                onChange={(e) => setDraftMd(e.target.value)}
-                rows={8}
-              />
-              <input
-                type="text"
-                className="text-input"
-                value={changeSummary}
-                onChange={(e) => setChangeSummary(e.target.value)}
-                placeholder="Change summary..."
-              />
-              <button type="submit" className="btn btn-sm btn-primary">
-                Publish New Version
-              </button>
-              {draftMd !== latestContent && (
-                <pre className="file-preview">
-                  {diffResult.rows
-                    .filter((r) => r.kind !== "equal" && r.kind !== "collapsed")
-                    .slice(0, 20)
-                    .map((r) =>
-                      r.kind === "add"
-                        ? `+ ${r.rightText}`
-                        : r.kind === "remove"
-                          ? `- ${r.leftText}`
-                          : `~ ${r.leftText} -> ${r.rightText}`,
-                    )
-                    .join("\n")}
-                </pre>
-              )}
-            </div>
-          </form>
-        </div>
+        <PromptsTab
+          prompts={prompts}
+          selectedSlug={selectedSlug}
+          versions={versions}
+          draftMd={draftMd}
+          changeSummary={changeSummary}
+          onSelectPrompt={(slug) => void loadPromptDetail(slug)}
+          onChangeDraftMd={setDraftMd}
+          onChangeSummary={setChangeSummary}
+          onPublish={(e) => void handlePublishPrompt(e)}
+        />
       )}
 
-      {tab === "settings" && (
-        <div className="panel">
-          <div className="panel-body">
-            {settings.map((s) => (
-              <div key={s.key} className="list-row">
-                <div>
-                  <code>{s.key}</code>
-                  <div className="starter-meta">{s.description ?? ""}</div>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => {
-                    const nextVal = window.prompt(`JSON value for ${s.key}`, s.value_json);
-                    if (nextVal !== null) void handleUpdateSetting(s.key, nextVal);
-                  }}
-                >
-                  Edit ({s.value_json})
-                </button>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {tab === "secrets" && (
-        <div className="panel">
-          <form className="panel-body" onSubmit={(e) => void handleUpsertSecret(e)}>
-            <div className="compose-row">
-              <input
-                type="text"
-                className="text-input"
-                placeholder="Secret key"
-                value={secretKey}
-                onChange={(e) => setSecretKey(e.target.value)}
-              />
-              <input
-                type="password"
-                className="text-input"
-                placeholder="Secret value (write-only)"
-                value={secretVal}
-                onChange={(e) => setSecretVal(e.target.value)}
-              />
-              <button type="submit" className="btn btn-sm btn-primary">
-                Save
-              </button>
-            </div>
-            {secrets.map((sec) => (
-              <div key={sec.key} className="list-row">
-                <span>
-                  <code>{sec.key}</code> · hint: {sec.last4 ? `****${sec.last4}` : "(set)"}
-                </span>
-                <span className="tile-tag">{sec.protected ? "protected" : "editable"}</span>
-              </div>
-            ))}
-          </form>
-        </div>
+      {(tab === "settings" || tab === "secrets") && (
+        <SettingsSecretsTab
+          mode={tab}
+          settings={settings}
+          secrets={secrets}
+          secretKey={secretKey}
+          secretVal={secretVal}
+          onUpdateSetting={(key, rawJson) => void handleUpdateSetting(key, rawJson)}
+          onChangeSecretKey={setSecretKey}
+          onChangeSecretVal={setSecretVal}
+          onUpsertSecret={(e) => void handleUpsertSecret(e)}
+        />
       )}
 
       {tab === "otlp" && (
-        <div className="panel">
-          <form className="panel-body" onSubmit={(e) => void handleAddOtlp(e)}>
-            <input
-              type="text"
-              className="text-input"
-              placeholder="Destination name"
-              value={otlpName}
-              onChange={(e) => setOtlpName(e.target.value)}
-            />
-            <input
-              type="url"
-              className="text-input"
-              placeholder="https://otlp.example.com/v1/traces"
-              value={otlpUrl}
-              onChange={(e) => setOtlpUrl(e.target.value)}
-            />
-            <input
-              type="password"
-              className="text-input"
-              placeholder="Authorization header value (write-only)"
-              value={otlpAuth}
-              onChange={(e) => setOtlpAuth(e.target.value)}
-            />
-            <button type="submit" className="btn btn-sm btn-primary">
-              Add OTLP Destination
-            </button>
-            {otlp.map((d) => (
-              <div key={d.id} className="list-row">
-                <span>
-                  <strong>{d.name}</strong> · <code>{d.endpointUrl}</code> ·{" "}
-                  {d.hasAuth ? "auth set" : "no auth"}
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => void handleTestOtlp(d.id)}
-                >
-                  Test
-                </button>
-              </div>
-            ))}
-          </form>
-        </div>
+        <ObservabilityTab
+          destinations={otlp}
+          otlpName={otlpName}
+          otlpUrl={otlpUrl}
+          otlpAuth={otlpAuth}
+          onChangeName={setOtlpName}
+          onChangeUrl={setOtlpUrl}
+          onChangeAuth={setOtlpAuth}
+          onAddDestination={(e) => void handleAddOtlp(e)}
+          onTestDestination={(id) => void handleTestOtlp(id)}
+        />
       )}
 
-      {tab === "audit" && (
-        <div className="panel">
-          <div className="panel-body">
-            {auditLogs.map((a) => (
-              <div key={a.id} className="list-row">
-                <span>
-                  <strong>{a.actorDisplay}</strong> · <code>{a.action}</code> · {a.summary}
-                </span>
-                <span className="starter-meta">{formatLocalDateTime(a.createdAt)}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {tab === "debug" && (
-        <div className="panel">
-          <form className="panel-body" onSubmit={(e) => void handleLookupDebug(e)}>
-            <div className="compose-row">
-              <input
-                type="text"
-                className="text-input"
-                placeholder="Paste Request ID..."
-                value={debugId}
-                onChange={(e) => setDebugId(e.target.value)}
-              />
-              <button type="submit" className="btn btn-sm btn-primary">
-                Lookup
-              </button>
-            </div>
-            {debugJson !== null && <pre className="file-preview">{debugJson}</pre>}
-          </form>
-        </div>
+      {(tab === "audit" || tab === "debug") && (
+        <AuditDebugTab
+          mode={tab}
+          auditLogs={auditLogs}
+          debugId={debugId}
+          debugJson={debugJson}
+          onChangeDebugId={setDebugId}
+          onLookupDebug={(e) => void handleLookupDebug(e)}
+        />
       )}
 
       {tab === "admins" && (
-        <div className="panel">
-          <form className="panel-body" onSubmit={(e) => void handleAddAdmin(e)}>
-            <div className="compose-row">
-              <input
-                type="text"
-                className="text-input"
-                value={newAdminProv}
-                onChange={(e) => setNewAdminProv(e.target.value)}
-                placeholder="provider"
-              />
-              <input
-                type="text"
-                className="text-input"
-                value={newAdminId}
-                onChange={(e) => setNewAdminId(e.target.value)}
-                placeholder="provider_user_id"
-              />
-              <button type="submit" className="btn btn-sm btn-primary">
-                Add Admin
-              </button>
-            </div>
-            {admins.map((a) => (
-              <div key={`${a.provider}-${a.provider_user_id}`} className="list-row">
-                <span>
-                  <code>{a.provider}</code> · {a.provider_user_id}
-                </span>
-                <span className="starter-meta">{a.note ?? ""}</span>
-              </div>
-            ))}
-          </form>
-        </div>
+        <AdminsTab
+          admins={admins}
+          newAdminProv={newAdminProv}
+          newAdminId={newAdminId}
+          onChangeProvider={setNewAdminProv}
+          onChangeProviderUserId={setNewAdminId}
+          onAddAdmin={(e) => void handleAddAdmin(e)}
+        />
       )}
     </section>
   );

@@ -1,3 +1,4 @@
+import { asNonEmptyString, asRecord } from "../../../shared/type-guards.js";
 import { assertSafeHttpsUrl } from "../../security.js";
 
 const DEFAULT_USER_AGENT = "PrismOar/1.0";
@@ -58,16 +59,6 @@ export interface ChatCompletionResult {
   readonly usage: ChatUsage;
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
-function asString(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
-}
-
 function asNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
@@ -106,7 +97,7 @@ export function parseModelsResponse(payload: unknown): ModelMetadata[] {
   const result: ModelMetadata[] = [];
   for (const item of rawList) {
     const rec = asRecord(item);
-    const id = asString(rec?.["id"]);
+    const id = asNonEmptyString(rec?.["id"]);
     if (rec === null || id === undefined) {
       continue;
     }
@@ -115,15 +106,15 @@ export function parseModelsResponse(payload: unknown): ModelMetadata[] {
     const pricingCompletion = asNumber(pricingRec?.["completion"]);
     const endpointsRaw = Array.isArray(rec["endpoints"]) ? rec["endpoints"] : [];
     const endpoints = endpointsRaw
-      .map((entry) => asString(entry))
+      .map((entry) => asNonEmptyString(entry))
       .filter((entry): entry is string => entry !== undefined);
 
     result.push({
       id,
-      displayName: asString(rec["display_name"]) ?? asString(rec["name"]),
-      type: asString(rec["type"]),
-      access: asString(rec["access"]),
-      accessLabel: asString(rec["access_label"]),
+      displayName: asNonEmptyString(rec["display_name"]) ?? asNonEmptyString(rec["name"]),
+      type: asNonEmptyString(rec["type"]),
+      access: asNonEmptyString(rec["access"]),
+      accessLabel: asNonEmptyString(rec["access_label"]),
       contextLength: asNumber(rec["context_length"]),
       pricing:
         pricingPrompt !== undefined || pricingCompletion !== undefined
@@ -134,7 +125,7 @@ export function parseModelsResponse(payload: unknown): ModelMetadata[] {
       supportsImageInput: rec["supports_image_input"] === true,
       supportsAudioInput: rec["supports_audio_input"] === true,
       endpoints,
-      status: asString(rec["status"]),
+      status: asNonEmptyString(rec["status"]),
       whitelisted: typeof rec["whitelisted"] === "boolean" ? rec["whitelisted"] : undefined,
     });
   }
@@ -268,14 +259,14 @@ export async function createChatCompletion(
   const firstChoice = asRecord(choices[0]);
   const message = asRecord(firstChoice?.["message"]);
   const content = typeof message?.["content"] === "string" ? message["content"] : "";
-  const finishReason = asString(firstChoice?.["finish_reason"]) ?? "stop";
+  const finishReason = asNonEmptyString(firstChoice?.["finish_reason"]) ?? "stop";
   const usageRec = asRecord(root?.["usage"]);
   const promptTokens = asNumber(usageRec?.["prompt_tokens"]) ?? 0;
   const completionTokens = asNumber(usageRec?.["completion_tokens"]) ?? 0;
   const totalTokens = asNumber(usageRec?.["total_tokens"]) ?? promptTokens + completionTokens;
 
   return {
-    model: asString(root?.["model"]) ?? input.model,
+    model: asNonEmptyString(root?.["model"]) ?? input.model,
     content,
     finishReason,
     usage: {

@@ -1,3 +1,5 @@
+import { utcDateKey } from "../shared/format-time.js";
+
 export interface CreditPolicy {
   readonly dailyLimitInr: number;
   readonly expiresAtIso: string;
@@ -37,10 +39,6 @@ interface ReservationRecord {
 interface BalanceRecord {
   spentInr: number;
   reservedInr: number;
-}
-
-function utcDateKey(nowMs: number): string {
-  return new Date(nowMs).toISOString().slice(0, 10);
 }
 
 /**

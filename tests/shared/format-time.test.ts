@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatLocalDateTime, formatLocalTime } from "../../src/shared/format-time.js";
+import { formatLocalDateTime, formatLocalTime, utcDateKey } from "../../src/shared/format-time.js";
 
 describe("format-time (system local timezone)", () => {
   it("formats epoch ms and ISO strings without hardcoding UTC or offsets", () => {
@@ -33,5 +33,10 @@ describe("format-time (system local timezone)", () => {
   it("returns fallback label for invalid timestamps", () => {
     expect(formatLocalDateTime("not-a-date")).toBe("--");
     expect(formatLocalDateTime(Number.NaN)).toBe("--");
+  });
+
+  it("formats YYYY-MM-DD UTC date keys for server-side ledger partitioning", () => {
+    expect(utcDateKey(Date.UTC(2026, 11, 26, 23, 59, 59))).toBe("2026-12-26");
+    expect(utcDateKey(Date.UTC(2026, 0, 1, 0, 0, 0))).toBe("2026-01-01");
   });
 });

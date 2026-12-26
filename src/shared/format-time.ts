@@ -47,3 +47,16 @@ export function formatLocalTime(input: TimestampInput): string {
   const date = toValidDate(input);
   return date === null ? "--" : TIME_FORMATTER.format(date);
 }
+
+/**
+ * Returns a YYYY-MM-DD UTC date key for server-side daily ledger partitioning.
+ * Never use this for viewer-facing UI timestamps.
+ *
+ * Example:
+ * ```ts
+ * utcDateKey(Date.UTC(2026, 11, 26)); // "2026-12-26"
+ * ```
+ */
+export function utcDateKey(nowMs: number): string {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
