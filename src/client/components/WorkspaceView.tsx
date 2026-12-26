@@ -698,6 +698,8 @@ export function WorkspaceView({
             contentSha256: data.contentSha256,
             expiresAt: data.expiresAt,
             finalizedHeadSha: null,
+            ...(data.remoteUrl !== undefined ? { remoteUrl: data.remoteUrl } : {}),
+            ...(data.cloneToken !== undefined ? { cloneToken: data.cloneToken } : {}),
           });
         }
       } else {

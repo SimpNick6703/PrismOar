@@ -57,10 +57,15 @@ export function registerWorkspaceTtsRoute(
     const rawVoice = asTrimmedString(body?.["voice"]);
     const rawLanguage = asTrimmedString(body?.["language"]);
     const rawModel = asTrimmedString(body?.["model"]);
+    const rawPace = body?.["pace"];
     const voice = rawVoice.length > 0 && SAFE_OPT_RE.test(rawVoice) ? rawVoice : undefined;
     const language =
       rawLanguage.length > 0 && SAFE_LANG_RE.test(rawLanguage) ? rawLanguage : undefined;
     const model = rawModel.length > 0 && SAFE_OPT_RE.test(rawModel) ? rawModel : undefined;
+    const pace =
+      typeof rawPace === "number" && Number.isFinite(rawPace)
+        ? Math.max(0.5, Math.min(2.0, rawPace))
+        : undefined;
 
     const sessionKey = c.req.header("X-Sarvam-Key") ?? null;
     const creds = await resolveAiCredentials(
@@ -87,7 +92,7 @@ export function registerWorkspaceTtsRoute(
       const ttsBaseUrl = (c.env.TTS_BASE_URL ?? DEFAULT_TTS_BASE_URL).trim() || DEFAULT_TTS_BASE_URL;
       const speech = await synthesizeSpeech(
         { baseUrl: ttsBaseUrl, apiKey: creds.apiKey },
-        { text, voice, language, model },
+        { text, voice, language, model, pace },
       );
       return new Response(speech.bytes, {
         status: 200,

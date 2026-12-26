@@ -3,7 +3,7 @@ import { safeFetch } from "../../outbound-fetch.js";
 import { buildEndpointUrl } from "./openai-compat.js";
 
 export const DEFAULT_TTS_BASE_URL = "https://api.sarvam.ai";
-export const DEFAULT_TTS_MODEL = "bulbul:v3";
+export const DEFAULT_TTS_MODEL = "bulbul:v4-flash";
 export const DEFAULT_TTS_LANGUAGE = "en-IN";
 const DEFAULT_TIMEOUT_MS = 20_000;
 
@@ -28,6 +28,7 @@ export interface SpeechRequest {
   readonly voice?: string | undefined;
   readonly language?: string | undefined;
   readonly model?: string | undefined;
+  readonly pace?: number | undefined;
 }
 
 export interface SpeechResponse {
@@ -74,13 +75,9 @@ function decodeBase64Audio(raw: string): { readonly bytes: ArrayBuffer; readonly
 
 /**
  * Synthesizes speech via Sarvam Bulbul TTS (`POST /text-to-speech`).
- * Sends `api-subscription-key` and `target_language_code`; decodes JSON
- * `{ audios: [base64] }` responses as well as direct binary `audio/*` streams.
- *
- * Example:
- * ```ts
- * const audio = await synthesizeSpeech(cfg, { text: "Walk through step one.", language: "en-IN" });
- * ```
+ * Defaults to `bulbul:v4-flash` (using `language_code`, `enable_preprocessing: true`,
+ * and `output_audio_codec: "mp3"`), and supports legacy `bulbul:v3` (`target_language_code`).
+ * Decodes JSON `{ audios: [base64] }` responses as well as direct binary `audio/*` streams.
  */
 export async function synthesizeSpeech(
   config: BulbulConfig,
@@ -88,13 +85,26 @@ export async function synthesizeSpeech(
   fetchImpl: typeof fetch = fetch,
 ): Promise<SpeechResponse> {
   const endpoint = buildEndpointUrl(config.baseUrl, "/text-to-speech");
-  const payload: Record<string, string> = {
+  const model = request.model ?? DEFAULT_TTS_MODEL;
+  const languageCode = request.language ?? DEFAULT_TTS_LANGUAGE;
+  const isV4 = model.startsWith("bulbul:v4");
+
+  const payload: Record<string, string | number | boolean> = {
     text: request.text,
-    target_language_code: request.language ?? DEFAULT_TTS_LANGUAGE,
-    model: request.model ?? DEFAULT_TTS_MODEL,
+    model,
+    enable_preprocessing: true,
+    output_audio_codec: "mp3",
   };
+  if (isV4) {
+    payload["language_code"] = languageCode;
+  } else {
+    payload["target_language_code"] = languageCode;
+  }
   if (request.voice !== undefined) {
     payload["speaker"] = request.voice;
+  }
+  if (request.pace !== undefined && Number.isFinite(request.pace)) {
+    payload["pace"] = Math.max(0.5, Math.min(2.0, request.pace));
   }
 
   return safeFetch(
@@ -104,7 +114,7 @@ export async function synthesizeSpeech(
       headers: {
         "api-subscription-key": config.apiKey,
         "Content-Type": "application/json",
-        Accept: "application/json, audio/wav, audio/mpeg, audio/ogg",
+        Accept: "application/json, audio/mpeg, audio/wav, audio/ogg",
       },
       body: JSON.stringify(payload),
       timeoutMs: config.timeoutMs ?? DEFAULT_TIMEOUT_MS,

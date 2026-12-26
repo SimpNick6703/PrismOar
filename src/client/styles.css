@@ -1737,6 +1737,31 @@ a {
   word-break: break-all;
 }
 
+.ws-git-clone-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+}
+
+.ws-git-clone-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ws-git-url {
+  flex: 1 1 220px;
+  min-width: 0;
+  word-break: break-all;
+  font-size: 0.78rem;
+}
+
 .ws-msg-actions {
   display: inline-flex;
   align-items: center;

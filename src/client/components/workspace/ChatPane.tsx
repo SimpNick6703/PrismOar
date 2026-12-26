@@ -2,6 +2,7 @@ import { memo, useEffect, useState, type FormEvent, type ReactElement } from "re
 import { TTS_LANGUAGES } from "../../../shared/doc-intel.js";
 import { formatLocalDateTime } from "../../../shared/format-time.js";
 import type { WorkspaceMessage } from "../../workspace-state.js";
+import { getTtsPreferences } from "../../tts-prefs.js";
 import { FormField } from "../FormField.js";
 import { SafeMarkdown } from "../SafeMarkdown.js";
 import type { PrefillRequest } from "./parsers.js";
@@ -145,7 +146,9 @@ export function ChatPane({
   onSubmitMessage,
 }: ChatPaneProps): ReactElement {
   const { activeMessageId, status, errorMessage, toggleSpeak, stop } = useTtsPlayer();
-  const [speechLanguage, setSpeechLanguage] = useState("");
+  const [speechLanguage, setSpeechLanguage] = useState<string>(
+    () => getTtsPreferences().language,
+  );
 
   useEffect(() => {
     stop();
