@@ -697,7 +697,7 @@ export function WorkspaceView({
             branch: data.branch,
             contentSha256: data.contentSha256,
             expiresAt: data.expiresAt,
-            finalizedHeadSha: null,
+            finalizedHeadSha: data.headSha ?? null,
             ...(data.remoteUrl !== undefined ? { remoteUrl: data.remoteUrl } : {}),
             ...(data.cloneToken !== undefined ? { cloneToken: data.cloneToken } : {}),
           });

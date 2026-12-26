@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../../src/worker/crypto.js";
 import type { AppEnv } from "../../src/worker/env.js";
 import worker from "../../src/worker/index.js";
@@ -37,21 +37,46 @@ async function seedThread() {
 }
 
 describe("POST /api/threads/:id/export-git/prepare with Artifacts binding", () => {
-  it("creates an Artifacts repository and returns remoteUrl + cloneToken without storing token in D1", async () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    vi.restoreAllMocks();
+  });
+
+  it("creates repo, pushes initial commit, swaps to read-only token, and marks active in D1", async () => {
     const { harness, headers } = await seedThread();
     try {
+      globalThis.fetch = vi.fn<typeof fetch>(async (url) => {
+        expect(String(url)).toMatch(/\/git-receive-pack$/);
+        return new Response("000eunpack ok\n0017ok refs/heads/main\n0000", { status: 200 });
+      });
+
+      const revokeMock = vi.fn(async () => true);
+      const createTokenMock = vi.fn(async () => ({
+        id: "tok_read_1",
+        plaintext: "tok_readonly_secret?expires=1799999999",
+        scope: "read" as const,
+        expiresAt: "2027-01-01T00:00:00Z",
+      }));
+      const disposeMock = vi.fn();
       const createMock = vi.fn(async (name: string) => ({
         id: "repo_123",
         name,
         description: "PrismOar thread snapshot (expires in 24h)",
         defaultBranch: "main",
         remote: `https://git.artifacts.cloudflare.net/default/${name}.git`,
-        token: "tok_ephemeral_secret?expires=1799999999",
+        token: "tok_write_secret?expires=1799999999",
+      }));
+      const getMock = vi.fn(async () => ({
+        createToken: createTokenMock,
+        revokeToken: revokeMock,
+        [Symbol.dispose]: disposeMock,
       }));
       const env: AppEnv = {
         DB: harness.db,
         APP_ORIGIN: ORIGIN,
-        ARTIFACTS: { create: createMock } as unknown as Artifacts,
+        ARTIFACTS: { create: createMock, get: getMock } as unknown as Artifacts,
       };
       const res = await worker.fetch(
         new Request(`${ORIGIN}/api/threads/thr_art/export-git/prepare`, {
@@ -63,34 +88,55 @@ describe("POST /api/threads/:id/export-git/prepare with Artifacts binding", () =
       );
       expect(res.status).toBe(200);
       expect(createMock).toHaveBeenCalledTimes(1);
+      expect(createTokenMock).toHaveBeenCalledWith("read", 86_400);
+      expect(revokeMock).toHaveBeenCalledWith("tok_write_secret?expires=1799999999");
+      expect(disposeMock).toHaveBeenCalledTimes(1);
+
       const body = (await res.json()) as {
-        data: { changed: boolean; repoName: string; remoteUrl?: string; cloneToken?: string };
+        data: {
+          changed: boolean;
+          repoName: string;
+          status: string;
+          headSha: string;
+          remoteUrl?: string;
+          cloneToken?: string;
+        };
       };
       expect(body.data.changed).toBe(true);
+      expect(body.data.status).toBe("active");
+      expect(body.data.headSha).toMatch(/^[0-9a-f]{40}$/);
       expect(body.data.remoteUrl).toBe(
         `https://git.artifacts.cloudflare.net/default/${body.data.repoName}.git`,
       );
-      expect(body.data.cloneToken).toBe("tok_ephemeral_secret?expires=1799999999");
+      expect(body.data.cloneToken).toBe("tok_readonly_secret?expires=1799999999");
 
       const row = harness.sqlite
-        .prepare(`SELECT repo_name, status FROM exported_repos WHERE repo_name = ?`)
-        .get(body.data.repoName) as { repo_name: string; status: string } | undefined;
-      expect(row?.status).toBe("pending_push");
+        .prepare(`SELECT status, head_sha FROM exported_repos WHERE repo_name = ?`)
+        .get(body.data.repoName) as { status: string; head_sha: string } | undefined;
+      expect(row).toEqual({ status: "active", head_sha: body.data.headSha });
     } finally {
       harness.close();
     }
   });
 
-  it("rolls back pending_push D1 row when Artifacts.create fails", async () => {
+  it("rolls back pending_push D1 row and deletes repo when push fails", async () => {
     const { harness, headers } = await seedThread();
     try {
+      globalThis.fetch = vi.fn<typeof fetch>(async () => new Response("error", { status: 500 }));
+      const deleteMock = vi.fn(async () => undefined);
       const env: AppEnv = {
         DB: harness.db,
         APP_ORIGIN: ORIGIN,
         ARTIFACTS: {
-          create: vi.fn(async () => {
-            throw Object.assign(new Error("boom"), { code: "UPSTREAM_UNAVAILABLE" });
-          }),
+          create: vi.fn(async (name: string) => ({
+            id: "repo_fail",
+            name,
+            description: null,
+            defaultBranch: "main",
+            remote: `https://git.artifacts.cloudflare.net/default/${name}.git`,
+            token: "tok_write_fail",
+          })),
+          delete: deleteMock,
         } as unknown as Artifacts,
       };
       const res = await worker.fetch(
@@ -102,6 +148,7 @@ describe("POST /api/threads/:id/export-git/prepare with Artifacts binding", () =
         env,
       );
       expect(res.status).toBe(502);
+      expect(deleteMock).toHaveBeenCalledTimes(1);
       const countRow = harness.sqlite
         .prepare(`SELECT COUNT(*) AS cnt FROM exported_repos WHERE user_id = 'usr_art'`)
         .get() as { cnt: number };

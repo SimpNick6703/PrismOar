@@ -62,7 +62,7 @@ export function GitSnapshotPanel({
         <strong>
           {state.kind === "prepared"
             ? state.finalizedHeadSha !== null
-              ? "Git Snapshot Finalized"
+              ? "Git Snapshot Ready to Clone"
               : "Git Snapshot Prepared"
             : state.kind === "unchanged"
               ? "NO_CHANGES_TO_EXPORT"
@@ -126,10 +126,22 @@ export function GitSnapshotPanel({
                 </div>
               </div>
               <p className="starter-meta">
-                1. Clone this temporary 24h repository using the command above (uses{" "}
-                <code>http.extraHeader</code> so the token is not written to <code>.git/config</code>).
-                2. Add your exported notes, commit, and push to <code>{state.branch}</code>.
-                3. Paste the pushed commit SHA below and click <strong>Finalize</strong>.
+                {state.finalizedHeadSha !== null ? (
+                  <>
+                    Includes <code>README.md</code>, <code>learning-map.json</code>, and{" "}
+                    <code>transcript.md</code> on <code>{state.branch}</code>. Expires in 24h;{" "}
+                    uses <code>http.extraHeader</code> so the read-only token is not saved in{" "}
+                    <code>.git/config</code>.
+                  </>
+                ) : (
+                  <>
+                    1. Clone this temporary 24h repository using the command above (uses{" "}
+                    <code>http.extraHeader</code> so the token is not written to{" "}
+                    <code>.git/config</code>). 2. Add your exported notes, commit, and push to{" "}
+                    <code>{state.branch}</code>. 3. Paste the pushed commit SHA below and click{" "}
+                    <strong>Finalize</strong>.
+                  </>
+                )}
               </p>
               {copyNote !== null && (
                 <span className="starter-meta" role="status" aria-live="polite">
