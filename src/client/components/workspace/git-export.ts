@@ -27,6 +27,8 @@ export type GitExportPrepareData =
       readonly branch: string;
       readonly contentSha256: string;
       readonly expiresAt: number;
+      readonly remoteUrl?: string | undefined;
+      readonly cloneToken?: string | undefined;
     };
 
 export interface GitExportHeadData {
@@ -43,6 +45,8 @@ export type GitSnapshotState =
       readonly contentSha256: string;
       readonly expiresAt: number;
       readonly finalizedHeadSha: string | null;
+      readonly remoteUrl?: string | undefined;
+      readonly cloneToken?: string | undefined;
     }
   | {
       readonly kind: "unchanged";
@@ -67,7 +71,20 @@ export function parseGitExportPrepareResult(value: unknown): GitExportPrepareDat
   const branch = parseString(rec["branch"]);
   const expiresAt = parseFiniteNumber(rec["expiresAt"]);
   if (repoName === null || branch === null || expiresAt === null) return null;
-  return { changed: true, repoName, branch, contentSha256, expiresAt };
+  const rawRemote = parseString(rec["remoteUrl"]);
+  const remoteUrl =
+    rawRemote !== null && rawRemote.startsWith("https://") ? rawRemote : undefined;
+  const rawToken = parseString(rec["cloneToken"]);
+  const cloneToken = rawToken !== null && rawToken.length > 0 ? rawToken : undefined;
+  return {
+    changed: true,
+    repoName,
+    branch,
+    contentSha256,
+    expiresAt,
+    ...(remoteUrl !== undefined ? { remoteUrl } : {}),
+    ...(cloneToken !== undefined ? { cloneToken } : {}),
+  };
 }
 
 export function parseGitExportHeadResult(value: unknown): GitExportHeadData | null {

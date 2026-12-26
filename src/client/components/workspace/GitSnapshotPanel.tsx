@@ -11,6 +11,15 @@ export interface GitSnapshotPanelProps {
   readonly onDismiss: () => void;
 }
 
+function buildCloneCommand(remoteUrl: string, cloneToken: string | undefined): string {
+  const safeRemote = remoteUrl.replace(/["'`\r\n]/g, "");
+  if (cloneToken === undefined || cloneToken.length === 0) {
+    return `git clone "${safeRemote}"`;
+  }
+  const safeToken = cloneToken.replace(/["'`\r\n]/g, "");
+  return `git -c http.extraHeader="Authorization: Bearer ${safeToken}" clone "${safeRemote}"`;
+}
+
 export function GitSnapshotPanel({
   state,
   finalizing,
@@ -19,6 +28,16 @@ export function GitSnapshotPanel({
   onDismiss,
 }: GitSnapshotPanelProps): ReactElement {
   const [headSha, setHeadSha] = useState("");
+  const [copyNote, setCopyNote] = useState<string | null>(null);
+
+  async function copyText(text: string, label: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyNote(`${label} copied.`);
+    } catch {
+      setCopyNote(`Copy failed—select the ${label.toLowerCase()} manually.`);
+    }
+  }
 
   async function handleFinalizeSubmit(e: FormEvent): Promise<void> {
     e.preventDefault();
@@ -79,6 +98,50 @@ export function GitSnapshotPanel({
               {formatLocalDateTime(state.expiresAt)}
             </span>
           </div>
+
+          {state.remoteUrl !== undefined ? (
+            <div className="ws-git-clone-box">
+              <div className="ws-git-clone-row">
+                <code className="ws-git-url">{state.remoteUrl}</code>
+                <div className="ws-rename-actions">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void copyText(state.remoteUrl ?? "", "Remote URL")}
+                  >
+                    Copy URL
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() =>
+                      void copyText(
+                        buildCloneCommand(state.remoteUrl ?? "", state.cloneToken),
+                        "Clone command",
+                      )
+                    }
+                  >
+                    Copy git clone
+                  </button>
+                </div>
+              </div>
+              <p className="starter-meta">
+                1. Clone this temporary 24h repository using the command above (uses{" "}
+                <code>http.extraHeader</code> so the token is not written to <code>.git/config</code>).
+                2. Add your exported notes, commit, and push to <code>{state.branch}</code>.
+                3. Paste the pushed commit SHA below and click <strong>Finalize</strong>.
+              </p>
+              {copyNote !== null && (
+                <span className="starter-meta" role="status" aria-live="polite">
+                  {copyNote}
+                </span>
+              )}
+            </div>
+          ) : (
+            <p className="starter-meta">
+              Snapshot reserved in D1 without a remote URL (Artifacts binding unavailable in this environment).
+            </p>
+          )}
 
           {state.finalizedHeadSha !== null ? (
             <p className="starter-meta">

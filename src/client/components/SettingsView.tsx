@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent, type ReactElement } from "react";
 import { formatLocalDateTime } from "../../shared/format-time.js";
+import { TTS_LANGUAGES } from "../../shared/doc-intel.js";
 import {
   isNullableNumber,
   isNullableString,
@@ -15,6 +16,14 @@ import {
   getSessionAzureDocConfig,
   setSessionAzureDocConfig,
 } from "../doc-intel-session.js";
+import {
+  getTtsPreferences,
+  setTtsPreferences,
+  voicePresetsForModel,
+  type TtsModelId,
+  type TtsPreferences,
+  type TtsReadingMode,
+} from "../tts-prefs.js";
 import { FormField } from "./FormField.js";
 
 export interface CreditsData {
@@ -216,6 +225,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
   const [azureKey, setAzureKey] = useState<string>(
     () => getSessionAzureDocConfig().apiKey,
   );
+  const [ttsPrefs, setTtsPrefsState] = useState<TtsPreferences>(() => getTtsPreferences());
   const [showProvisioned, setShowProvisioned] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem("prismoar.showProvisionedModels") === "true";
@@ -243,6 +253,12 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
   useEffect(() => {
     void refreshAll();
   }, [userAuditLogEnabled]);
+
+  function updateTtsPrefs(next: TtsPreferences): void {
+    setTtsPrefsState(next);
+    setTtsPreferences(next);
+    setStatusMsg("Speech (Bulbul TTS) preferences saved.");
+  }
 
   async function handleSavePrefs(next: PreferencesData): Promise<void> {
     const res = await apiFetch("/api/me/preferences", parsePreferencesData, {
@@ -482,6 +498,120 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
             <span className="starter-meta">
               Doc AI limits: 1 file/job · 20 MB Sarvam / 10 MB Azure (28 MB base64 RAM guard) · 100 MB Worker body cap · 23 languages.
             </span>
+          </div>
+        </div>
+
+        <div className="panel">
+          <div className="panel-head">
+            <strong>Speech (Bulbul TTS)</strong>
+            <span className="tile-tag">{ttsPrefs.model}</span>
+          </div>
+          <div className="panel-body">
+            <label className="starter-meta" htmlFor="tts-model-select">
+              TTS model
+            </label>
+            <select
+              id="tts-model-select"
+              className="text-input"
+              value={ttsPrefs.model}
+              onChange={(e) => {
+                const model: TtsModelId =
+                  e.target.value === "bulbul:v3" ? "bulbul:v3" : "bulbul:v4-flash";
+                updateTtsPrefs({ ...ttsPrefs, model, voice: "" });
+              }}
+            >
+              <option value="bulbul:v4-flash">Bulbul v4 Flash (latest)</option>
+              <option value="bulbul:v3">Bulbul v3 (classic speakers)</option>
+            </select>
+
+            <label className="starter-meta" htmlFor="tts-voice-select">
+              Voice / speaker preset
+            </label>
+            <select
+              id="tts-voice-select"
+              className="text-input"
+              value={
+                voicePresetsForModel(ttsPrefs.model).some((v) => v.id === ttsPrefs.voice)
+                  ? ttsPrefs.voice
+                  : ""
+              }
+              onChange={(e) => updateTtsPrefs({ ...ttsPrefs, voice: e.target.value })}
+            >
+              {voicePresetsForModel(ttsPrefs.model).map((preset) => (
+                <option key={preset.id || "default"} value={preset.id}>
+                  {preset.label}
+                </option>
+              ))}
+            </select>
+
+            {ttsPrefs.model === "bulbul:v4-flash" && (
+              <FormField id="tts-custom-voice" label="Custom v4-flash persona ID (optional)">
+                {({ id }) => (
+                  <input
+                    id={id}
+                    type="text"
+                    className="text-input"
+                    value={ttsPrefs.voice}
+                    onChange={(e) => updateTtsPrefs({ ...ttsPrefs, voice: e.target.value.trim() })}
+                    placeholder="e.g. simran_en_customer"
+                    maxLength={64}
+                    autoComplete="off"
+                  />
+                )}
+              </FormField>
+            )}
+
+            <label className="starter-meta" htmlFor="tts-language-select">
+              Default speech language
+            </label>
+            <select
+              id="tts-language-select"
+              className="text-input"
+              value={ttsPrefs.language}
+              onChange={(e) => updateTtsPrefs({ ...ttsPrefs, language: e.target.value })}
+            >
+              <option value="">Auto (en-IN)</option>
+              {TTS_LANGUAGES.map((lang) => (
+                <option key={lang.code} value={lang.code}>
+                  {lang.nativeLabel} — {lang.label} ({lang.code})
+                </option>
+              ))}
+            </select>
+
+            <label className="starter-meta" htmlFor="tts-mode-select">
+              Reading mode for long replies
+            </label>
+            <select
+              id="tts-mode-select"
+              className="text-input"
+              value={ttsPrefs.mode}
+              onChange={(e) => {
+                const mode: TtsReadingMode =
+                  e.target.value === "headings" || e.target.value === "full"
+                    ? e.target.value
+                    : "summary";
+                updateTtsPrefs({ ...ttsPrefs, mode });
+              }}
+            >
+              <option value="summary">Smart summary + headings (recommended)</option>
+              <option value="headings">Headings &amp; sections only</option>
+              <option value="full">Full cleaned text (up to 2,000 chars)</option>
+            </select>
+
+            <label className="starter-meta" htmlFor="tts-pace-range">
+              Speech pace: {ttsPrefs.pace.toFixed(2)}x
+            </label>
+            <input
+              id="tts-pace-range"
+              type="range"
+              min={0.5}
+              max={2}
+              step={0.05}
+              value={ttsPrefs.pace}
+              onChange={(e) =>
+                updateTtsPrefs({ ...ttsPrefs, pace: Number(e.target.value) || 1.0 })
+              }
+            />
           </div>
         </div>
 

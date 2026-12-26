@@ -14,6 +14,7 @@ import {
   readBoundedJson,
   requireCsrf,
   requireSession,
+  setDebugInfo,
   type AppContext,
   type AppVariables,
 } from "../../http-utils.js";
@@ -131,12 +132,61 @@ export function registerWorkspaceGitExportRoutes(
       );
     }
 
+    let remoteUrl: string | undefined;
+    let cloneToken: string | undefined;
+    if (c.env.ARTIFACTS !== undefined) {
+      try {
+        const created = await c.env.ARTIFACTS.create(repoName, {
+          description: "PrismOar thread snapshot (expires in 24h)",
+          setDefaultBranch: "main",
+        });
+        remoteUrl = created.remote;
+        cloneToken = created.token;
+      } catch (err: unknown) {
+        const errName = err instanceof Error ? err.name : "UnknownError";
+        const errCode =
+          typeof err === "object" && err !== null && "code" in err && typeof err.code === "string"
+            ? err.code
+            : undefined;
+        setDebugInfo(c, {
+          stage: "artifacts_create",
+          errorName: errName,
+          ...(errCode !== undefined ? { artifactsCode: errCode } : {}),
+        });
+        await auth.db
+          .prepare(`DELETE FROM exported_repos WHERE repo_name = ?1 AND user_id = ?2 AND status = 'pending_push'`)
+          .bind(repoName, auth.session.userId)
+          .run();
+        return jsonResponse<null>(
+          requestId,
+          errorEnvelope({
+            requestId,
+            statusCode: 502,
+            responseCode: "ARTIFACTS_CREATE_FAILED",
+            message: "Could not provision the temporary Git snapshot repository.",
+            retryable: true,
+          }),
+        );
+      }
+    }
+
     return jsonResponse(
       requestId,
       okEnvelope({
         requestId,
-        data: { changed: true, repoName, branch: "main", contentSha256: nextHash, expiresAt: insertNow + TWENTY_FOUR_HOURS_MS },
-        message: "Git export prepared.",
+        data: {
+          changed: true,
+          repoName,
+          branch: "main",
+          contentSha256: nextHash,
+          expiresAt: insertNow + TWENTY_FOUR_HOURS_MS,
+          ...(remoteUrl !== undefined ? { remoteUrl } : {}),
+          ...(cloneToken !== undefined ? { cloneToken } : {}),
+        },
+        message:
+          remoteUrl !== undefined
+            ? "Git snapshot repository created. Clone and push your files, then finalize the commit SHA."
+            : "Git export prepared.",
       }),
     );
   });

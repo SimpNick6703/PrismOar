@@ -174,16 +174,20 @@ describe("sarvam-prism adapter", () => {
 });
 
 describe("bulbul TTS adapter", () => {
-  it("decodes Sarvam JSON audios[0] base64, allows safe binary audio, and blocks non-audio types", async () => {
+  it("defaults to bulbul:v4-flash (language_code), supports bulbul:v3 (target_language_code), and blocks non-audio types", async () => {
     const wavBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00]);
     const b64 = Buffer.from(wavBytes).toString("base64");
-    const jsonFetch = vi.fn<typeof fetch>(async (url, init) => {
+    const v4Fetch = vi.fn<typeof fetch>(async (url, init) => {
       expect(String(url)).toBe("https://api.sarvam.ai/text-to-speech");
       const headers = new Headers(init?.headers);
       expect(headers.get("api-subscription-key")).toBe("test-key");
-      const body = JSON.parse(String(init?.body)) as Record<string, string>;
-      expect(body["target_language_code"]).toBe("hi-IN");
-      expect(body["model"]).toBe("bulbul:v3");
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      expect(body["language_code"]).toBe("hi-IN");
+      expect(body["target_language_code"]).toBeUndefined();
+      expect(body["model"]).toBe("bulbul:v4-flash");
+      expect(body["enable_preprocessing"]).toBe(true);
+      expect(body["output_audio_codec"]).toBe("mp3");
+      expect(body["pace"]).toBe(1.1);
       return new Response(JSON.stringify({ audios: [b64] }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
@@ -191,20 +195,27 @@ describe("bulbul TTS adapter", () => {
     });
     const decoded = await synthesizeSpeech(
       { baseUrl: "https://api.sarvam.ai", apiKey: "test-key" },
-      { text: "नमस्ते", language: "hi-IN" },
-      jsonFetch,
+      { text: "नमस्ते", language: "hi-IN", pace: 1.1 },
+      v4Fetch,
     );
     expect(decoded.contentType).toBe("audio/wav");
     expect(Array.from(new Uint8Array(decoded.bytes))).toEqual(Array.from(wavBytes));
 
-    const audioBytes = new Uint8Array([1, 2, 3, 4]);
-    const okFetch = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(audioBytes, { status: 200, headers: { "Content-Type": "audio/mpeg" } }),
-    );
+    const v3Fetch = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      expect(body["target_language_code"]).toBe("en-IN");
+      expect(body["language_code"]).toBeUndefined();
+      expect(body["model"]).toBe("bulbul:v3");
+      expect(body["speaker"]).toBe("priya");
+      return new Response(new Uint8Array([1, 2, 3, 4]), {
+        status: 200,
+        headers: { "Content-Type": "audio/mpeg" },
+      });
+    });
     const audio = await synthesizeSpeech(
       { baseUrl: "https://api.sarvam.ai", apiKey: "test-key" },
-      { text: "Hello" },
-      okFetch,
+      { text: "Hello", model: "bulbul:v3", voice: "priya" },
+      v3Fetch,
     );
     expect(audio.contentType).toBe("audio/mpeg");
     expect(audio.headers["X-Content-Type-Options"]).toBe("nosniff");
