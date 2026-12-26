@@ -165,25 +165,48 @@ export async function expireTransientRecords(db: D1Database, nowMs = Date.now())
 }
 
 /**
- * Conditionally flushes aged log/history rows strictly when synced_seq <= last_synced_seq.
+ * Conditionally flushes aged log/history rows strictly when synced_seq <= last_synced_seq,
+ * and purges expired threads in bounded batches (unconditionally when archive sync is disabled,
+ * or only after WAL archival when sync is enabled).
  * Live config, identity, prompt, and settings tables are never age-flushed.
  */
 export async function flushAgedSyncedRows(
   db: D1Database,
   flushAfterDays = 30,
   nowMs = Date.now(),
+  syncMode = "disabled",
+  maxExpiredThreads = 100,
 ): Promise<number> {
   const safeDays = Math.max(15, Math.min(365, Math.floor(flushAfterDays)));
+  const safeThreadLimit = Math.max(1, Math.min(500, Math.floor(maxExpiredThreads)));
   const cutoff = nowMs - safeDays * DAY_MS;
+  let deleted = 0;
+
+  if (syncMode === "disabled") {
+    const expiredThreadsRes = await db
+      .prepare(
+        `DELETE FROM threads
+         WHERE id IN (
+           SELECT id FROM threads
+           WHERE expires_at <= ?1
+           ORDER BY expires_at ASC
+           LIMIT ?2
+         )`,
+      )
+      .bind(nowMs, safeThreadLimit)
+      .run();
+    deleted += expiredThreadsRes.meta.changes ?? 0;
+  }
+
   const state = await db
     .prepare(`SELECT last_synced_seq FROM wal_sync_state WHERE id = 1`)
     .first<{ last_synced_seq: number }>();
   const lastSeq = state?.last_synced_seq ?? 0;
   if (lastSeq <= 0) {
-    return 0;
+    return deleted;
   }
 
-  const results = await db.batch([
+  const stmts: D1PreparedStatement[] = [
     db
       .prepare(`DELETE FROM request_logs WHERE created_at < ?1 AND synced_seq IS NOT NULL AND synced_seq <= ?2`)
       .bind(cutoff, lastSeq),
@@ -193,12 +216,26 @@ export async function flushAgedSyncedRows(
     db
       .prepare(`DELETE FROM audit_logs WHERE created_at < ?1 AND synced_seq IS NOT NULL AND synced_seq <= ?2`)
       .bind(cutoff, lastSeq),
-    db
-      .prepare(`DELETE FROM threads WHERE expires_at <= ?1 AND synced_seq IS NOT NULL AND synced_seq <= ?2`)
-      .bind(nowMs, lastSeq),
-  ]);
+  ];
 
-  return results.reduce((sum, res) => sum + (res.meta.changes ?? 0), 0);
+  if (syncMode !== "disabled") {
+    stmts.push(
+      db
+        .prepare(
+          `DELETE FROM threads
+           WHERE id IN (
+             SELECT id FROM threads
+             WHERE expires_at <= ?1 AND synced_seq IS NOT NULL AND synced_seq <= ?2
+             ORDER BY expires_at ASC
+             LIMIT ?3
+           )`,
+        )
+        .bind(nowMs, lastSeq, safeThreadLimit),
+    );
+  }
+
+  const results = await db.batch(stmts);
+  return deleted + results.reduce((sum, res) => sum + (res.meta.changes ?? 0), 0);
 }
 
 /**

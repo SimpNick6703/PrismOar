@@ -83,10 +83,9 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
 
     if (c.req.method.toUpperCase() === "OPTIONS") {
       const headers = new Headers();
-      applySecurityHeaders(headers, requestId);
       const allowed = applyCorsHeaders(headers, origin, c.env);
       if (!allowed) {
-        return jsonResponse<null>(
+        const deniedRes = jsonResponse<null>(
           requestId,
           errorEnvelope({
             requestId,
@@ -96,7 +95,10 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
             retryable: false,
           }),
         );
+        applySecurityHeaders(deniedRes.headers, requestId);
+        return deniedRes;
       }
+      applySecurityHeaders(headers, requestId);
       headers.set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
       headers.set(
         "Access-Control-Allow-Headers",
@@ -130,7 +132,6 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
       const headers = new Headers({
         "Content-Type": "application/json; charset=utf-8",
       });
-      applySecurityHeaders(headers, requestId);
       return new Response(null, { status: 200, headers });
     }
 
@@ -219,7 +220,6 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
       "Set-Cookie",
       buildSetCookie(OAUTH_STATE_COOKIE, rawState, OAUTH_STATE_TTL_SECONDS, true),
     );
-    applySecurityHeaders(headers, requestId);
     return new Response(null, { status: 302, headers });
   });
 
@@ -255,7 +255,6 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
     ) {
       const headers = new Headers({ "Content-Type": "application/json; charset=utf-8" });
       headers.append("Set-Cookie", clearCookie(OAUTH_STATE_COOKIE, true));
-      applySecurityHeaders(headers, requestId);
       return new Response(
         JSON.stringify(
           errorEnvelope({
@@ -283,7 +282,6 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
     if (consumed === null) {
       const headers = new Headers({ "Content-Type": "application/json; charset=utf-8" });
       headers.append("Set-Cookie", clearCookie(OAUTH_STATE_COOKIE, true));
-      applySecurityHeaders(headers, requestId);
       return new Response(
         JSON.stringify(
           errorEnvelope({
@@ -304,7 +302,6 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
     } catch {
       const headers = new Headers({ "Content-Type": "application/json; charset=utf-8" });
       headers.append("Set-Cookie", clearCookie(OAUTH_STATE_COOKIE, true));
-      applySecurityHeaders(headers, requestId);
       return new Response(
         JSON.stringify(
           errorEnvelope({
@@ -373,7 +370,6 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
       "Set-Cookie",
       buildSetCookie(CSRF_COOKIE, rawCsrf, SESSION_TTL_SECONDS, false),
     );
-    applySecurityHeaders(headers, requestId);
     return new Response(null, { status: 302, headers });
   });
 
@@ -407,7 +403,6 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
     const headers = new Headers({ "Content-Type": "application/json; charset=utf-8" });
     headers.append("Set-Cookie", clearCookie(SESSION_COOKIE, true));
     headers.append("Set-Cookie", clearCookie(CSRF_COOKIE, false));
-    applySecurityHeaders(headers, requestId);
     return new Response(
       JSON.stringify(
         okEnvelope({
@@ -640,7 +635,7 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
 
   app.onError((_err: Error, c: AppContext) => {
     const requestId = c.get("requestId") ?? resolveRequestId(null);
-    return jsonResponse<null>(
+    const res = jsonResponse<null>(
       requestId,
       errorEnvelope({
         requestId,
@@ -650,6 +645,8 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
         retryable: true,
       }),
     );
+    applySecurityHeaders(res.headers, requestId);
+    return res;
   });
 
   return app;
@@ -695,9 +692,9 @@ async function resolvePostgresSyncAuthToken(
 const worker = {
   async fetch(request: Request, env?: AppEnv): Promise<Response> {
     const method = request.method.toUpperCase();
-    const requestId = resolveRequestId(request.headers.get("X-Request-Id"));
     if (method === "TRACE" || method === "TRACK" || method === "CONNECT") {
-      return jsonResponse<null>(
+      const requestId = resolveRequestId(request.headers.get("X-Request-Id"));
+      const res = jsonResponse<null>(
         requestId,
         errorEnvelope({
           requestId,
@@ -709,6 +706,8 @@ const worker = {
         }),
         { Allow: "GET, HEAD" },
       );
+      applySecurityHeaders(res.headers, requestId);
+      return res;
     }
     return app.fetch(request, env ?? {});
   },
@@ -744,7 +743,8 @@ const worker = {
       if (controller.cron === "0 * * * *") {
         const flushDaysRaw = await getAppSetting(db, "postgres_sync.flush_after_days");
         const flushDays = typeof flushDaysRaw === "number" ? flushDaysRaw : 30;
-        await flushAgedSyncedRows(db, flushDays, nowMs);
+        const resolvedSyncMode = typeof mode === "string" ? mode : "disabled";
+        await flushAgedSyncedRows(db, flushDays, nowMs, resolvedSyncMode);
         await expireExportedRepos(db, 20, nowMs);
       }
     };

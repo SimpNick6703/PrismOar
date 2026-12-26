@@ -10,7 +10,6 @@
 export interface AppEnv {
   readonly DB?: D1Database;
   readonly ARTIFACTS?: Artifacts;
-  readonly ASSETS?: Fetcher;
   readonly APP_ORIGIN?: string;
   readonly ENVIRONMENT?: string;
   readonly CORS_ALLOWED_ORIGINS?: string;

@@ -1,0 +1,293 @@
+import { describe, expect, it, vi } from "vitest";
+import { PostgresHttpSink } from "../../src/worker/archive/archive-sink.js";
+import { exchangeOAuthCode } from "../../src/worker/auth.js";
+import {
+  buildOtlpTracePayload,
+  exportToDestinations,
+} from "../../src/worker/observability/otlp-exporter.js";
+import {
+  DEFAULT_USER_AGENT,
+  cancelResponseBody,
+  clampOutboundTimeoutMs,
+  isReservedOutboundHeader,
+  safeFetch,
+} from "../../src/worker/outbound-fetch.js";
+import { synthesizeSpeech } from "../../src/worker/providers/ai/bulbul.js";
+import {
+  createChatCompletion,
+  fetchModels,
+} from "../../src/worker/providers/ai/openai-compat.js";
+import { routeDecision } from "../../src/worker/providers/ai/sarvam-prism.js";
+import { githubAuthProvider } from "../../src/worker/providers/auth/github.js";
+import type { OAuthProviderConfig } from "../../src/worker/providers/auth/provider.js";
+import { moderateInput } from "../../src/worker/providers/moderation/openai-moderation.js";
+
+interface TrackedStreamResponse {
+  readonly response: Response;
+  readonly isCanceled: () => boolean;
+}
+
+function createTrackedResponse(
+  bodyText: string,
+  init: ResponseInit = {},
+): TrackedStreamResponse {
+  let canceled = false;
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(bodyText));
+      controller.close();
+    },
+    cancel() {
+      canceled = true;
+    },
+  });
+  return {
+    response: new Response(stream, init),
+    isCanceled: () => canceled,
+  };
+}
+
+describe("safeFetch and outbound response body hygiene", () => {
+  it("enforces SSRF checks, redirect: manual, clamped timeout, and non-overridable User-Agent", async () => {
+    await expect(
+      safeFetch("http://example.com/insecure", {}, () => "ok"),
+    ).rejects.toThrow();
+    await expect(
+      safeFetch("https://127.0.0.1/internal", {}, () => "ok"),
+    ).rejects.toThrow();
+
+    expect(clampOutboundTimeoutMs(undefined, 5_000)).toBe(5_000);
+    expect(clampOutboundTimeoutMs(-10, 5_000)).toBe(5_000);
+    expect(clampOutboundTimeoutMs(Number.NaN, 5_000)).toBe(5_000);
+    expect(clampOutboundTimeoutMs(999_999)).toBe(60_000);
+    expect(clampOutboundTimeoutMs(250)).toBe(250);
+
+    expect(isReservedOutboundHeader("User-Agent")).toBe(true);
+    expect(isReservedOutboundHeader("  user-agent ")).toBe(true);
+    expect(isReservedOutboundHeader("CONTENT-TYPE")).toBe(true);
+    expect(isReservedOutboundHeader("Host")).toBe(true);
+    expect(isReservedOutboundHeader("Authorization")).toBe(false);
+
+    const tracked = createTrackedResponse("unused", { status: 200 });
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get("User-Agent")).toBe(DEFAULT_USER_AGENT);
+      expect(headers.get("Host")).toBeNull();
+      expect(headers.get("X-Trace")).toBe("abc");
+      expect(init?.redirect).toBe("manual");
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+      return tracked.response;
+    });
+
+    const result = await safeFetch(
+      "https://api.example.com/v1/test",
+      {
+        method: "POST",
+        headers: {
+          "user-agent": "Spoofed/9.9",
+          host: "evil.example.com",
+          "X-Trace": "abc",
+        },
+        body: "{}",
+        timeoutMs: 2_000,
+        fetchImpl: fetchMock,
+      },
+      (res) => res.status,
+    );
+
+    expect(result).toBe(200);
+    expect(tracked.isCanceled()).toBe(true);
+  });
+
+  it("swallows cancellation errors in cancelResponseBody", async () => {
+    const failingStream = new ReadableStream<Uint8Array>({
+      cancel() {
+        return Promise.reject(new Error("already closed"));
+      },
+    });
+    const res = new Response(failingStream, { status: 200 });
+    await expect(cancelResponseBody(res)).resolves.toBeUndefined();
+  });
+
+  it("cancels unread response bodies in exportToDestinations on both 2xx and non-2xx", async () => {
+    const okTracked = createTrackedResponse("ok", { status: 200 });
+    const errTracked = createTrackedResponse("err", { status: 502 });
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (url) => {
+      return String(url).includes("ok.example.com")
+        ? okTracked.response
+        : errTracked.response;
+    });
+
+    const payload = buildOtlpTracePayload({
+      traceId: "0123456789abcdef0123456789abcdef",
+      spanId: "0123456789abcdef",
+      name: "test.span",
+      requestId: "req-1",
+      startTimeUnixNano: "100",
+      endTimeUnixNano: "200",
+      attributes: {},
+    });
+
+    const results = await exportToDestinations(
+      [
+        { id: "ok", endpointUrl: "https://ok.example.com/v1/traces", authHeaderName: "Authorization" },
+        { id: "err", endpointUrl: "https://err.example.com/v1/traces", authHeaderName: "Authorization" },
+      ],
+      payload,
+      5,
+      fetchMock,
+    );
+
+    expect(results[0]?.ok).toBe(true);
+    expect(results[1]?.ok).toBe(false);
+    expect(okTracked.isCanceled()).toBe(true);
+    expect(errTracked.isCanceled()).toBe(true);
+  });
+
+  it("cancels unread response bodies in PostgresHttpSink.pushBatch on 2xx and non-2xx", async () => {
+    const okTracked = createTrackedResponse("{}", { status: 200 });
+    const errTracked = createTrackedResponse("fail", { status: 500 });
+    const row = {
+      seq: 1,
+      tableName: "threads",
+      rowPk: "t1",
+      op: "UPSERT" as const,
+      payloadJson: "{}",
+      createdAt: 1,
+    };
+
+    const okSink = new PostgresHttpSink(
+      { endpointUrl: "https://archive.example.com/wal", authToken: "wal-secret-token" },
+      vi.fn<typeof fetch>().mockResolvedValue(okTracked.response),
+    );
+    const okRes = await okSink.pushBatch([row]);
+    expect(okRes.ok).toBe(true);
+    expect(okTracked.isCanceled()).toBe(true);
+
+    const errSink = new PostgresHttpSink(
+      { endpointUrl: "https://archive.example.com/wal", authToken: "wal-secret-token" },
+      vi.fn<typeof fetch>().mockResolvedValue(errTracked.response),
+    );
+    const errRes = await errSink.pushBatch([row]);
+    expect(errRes.ok).toBe(false);
+    expect(errTracked.isCanceled()).toBe(true);
+  });
+
+  it("cancels unread error response bodies in exchangeOAuthCode", async () => {
+    const cfg: OAuthProviderConfig = {
+      id: "github",
+      displayName: "GitHub",
+      enabled: true,
+      usePkce: true,
+      clientId: "cid",
+      clientSecret: "csec",
+      redirectUri: "https://prismoar.example.com/auth/github/callback",
+      authorizeUrl: "https://github.com/login/oauth/authorize",
+      tokenUrl: "https://github.com/login/oauth/access_token",
+      userInfoUrl: "https://api.github.com/user",
+      scopes: ["read:user"],
+    };
+
+    const tokenErr = createTrackedResponse("bad code", { status: 400 });
+    await expect(
+      exchangeOAuthCode(
+        githubAuthProvider,
+        cfg,
+        "code1",
+        "verifier1",
+        vi.fn<typeof fetch>().mockResolvedValueOnce(tokenErr.response),
+      ),
+    ).rejects.toThrow("OAuth token exchange failed (400).");
+    expect(tokenErr.isCanceled()).toBe(true);
+
+    const tokenOk = createTrackedResponse(JSON.stringify({ access_token: "tok" }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+    const infoErr = createTrackedResponse("denied", { status: 401 });
+    await expect(
+      exchangeOAuthCode(
+        githubAuthProvider,
+        cfg,
+        "code2",
+        "verifier2",
+        vi
+          .fn<typeof fetch>()
+          .mockResolvedValueOnce(tokenOk.response)
+          .mockResolvedValueOnce(infoErr.response),
+      ),
+    ).rejects.toThrow("OAuth profile fetch failed (401).");
+    expect(tokenOk.response.bodyUsed).toBe(true);
+    expect(infoErr.isCanceled()).toBe(true);
+  });
+
+  it("cancels unread error bodies across OpenAI-compat, Bulbul, Sarvam Prism, and Moderation", async () => {
+    const modelsErr = createTrackedResponse("down", { status: 503 });
+    await expect(
+      fetchModels(
+        { baseUrl: "https://ai.example.com/v1", apiKey: "k" },
+        vi.fn<typeof fetch>().mockResolvedValue(modelsErr.response),
+      ),
+    ).rejects.toThrow("Models request failed with status 503.");
+    expect(modelsErr.isCanceled()).toBe(true);
+
+    const chatErr = createTrackedResponse("rate limited", { status: 429 });
+    await expect(
+      createChatCompletion(
+        { baseUrl: "https://ai.example.com/v1", apiKey: "k" },
+        { model: "m1", messages: [{ role: "user", content: "hi" }] },
+        vi.fn<typeof fetch>().mockResolvedValue(chatErr.response),
+      ),
+    ).rejects.toThrow("Chat completion failed with status 429.");
+    expect(chatErr.isCanceled()).toBe(true);
+
+    const ttsStatusErr = createTrackedResponse("tts err", { status: 500 });
+    await expect(
+      synthesizeSpeech(
+        { baseUrl: "https://tts.example.com/v1", apiKey: "k" },
+        { text: "hello" },
+        vi.fn<typeof fetch>().mockResolvedValue(ttsStatusErr.response),
+      ),
+    ).rejects.toThrow("TTS request failed with status 500.");
+    expect(ttsStatusErr.isCanceled()).toBe(true);
+
+    const ttsMimeErr = createTrackedResponse("<html>nope</html>", {
+      status: 200,
+      headers: { "Content-Type": "text/html" },
+    });
+    await expect(
+      synthesizeSpeech(
+        { baseUrl: "https://tts.example.com/v1", apiKey: "k" },
+        { text: "hello" },
+        vi.fn<typeof fetch>().mockResolvedValue(ttsMimeErr.response),
+      ),
+    ).rejects.toThrow("Unsupported audio content type: text/html");
+    expect(ttsMimeErr.isCanceled()).toBe(true);
+
+    const prismErr = createTrackedResponse("prism err", { status: 502 });
+    await expect(
+      routeDecision(
+        { baseUrl: "https://prism.example.com/v1", apiKey: "k" },
+        { input: "help", candidates: ["a", "b"] },
+        vi.fn<typeof fetch>().mockResolvedValue(prismErr.response),
+      ),
+    ).rejects.toThrow("Prism decision request failed with status 502.");
+    expect(prismErr.isCanceled()).toBe(true);
+
+    const modErr = createTrackedResponse("mod err", { status: 500 });
+    const modRes = await moderateInput(
+      {
+        baseUrl: "https://mod.example.com/v1",
+        apiKey: "k",
+        model: "omni-moderation-latest",
+        failMode: "closed",
+      },
+      "hello",
+      vi.fn<typeof fetch>().mockResolvedValue(modErr.response),
+    );
+    expect(modRes.statusCode).toBe(503);
+    expect(modRes.degraded).toBe(true);
+    expect(modErr.isCanceled()).toBe(true);
+  });
+});
