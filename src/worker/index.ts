@@ -21,6 +21,7 @@ import {
   seedInitialAdmins,
   verifyCsrfAndOrigin,
 } from "./auth.js";
+import { DisabledArchiveSink, PostgresHttpSink } from "./archive/archive-sink.js";
 import { generateOpaqueToken, sha256Hex } from "./crypto.js";
 import type { AppEnv } from "./env.js";
 import {
@@ -30,6 +31,13 @@ import {
   type AppContext,
   type AppVariables,
 } from "./http-utils.js";
+import {
+  expireExportedRepos,
+  expireTransientRecords,
+  flushAgedSyncedRows,
+  syncWalBatch,
+} from "./maintenance.js";
+import { getAppSetting } from "./settings-store.js";
 import { buildAuthorizationUrl } from "./providers/auth/registry.js";
 import { registerAdminRoutes } from "./routes/admin.js";
 import { registerWorkspaceRoutes } from "./routes/workspace.js";
@@ -668,8 +676,37 @@ const worker = {
     return app.fetch(request, env ?? {});
   },
 
-  async scheduled(): Promise<void> {
-    // Scheduled maintenance jobs are registered in Task 7.
+  async scheduled(
+    controller: ScheduledController,
+    env: AppEnv,
+    ctx: ExecutionContext,
+  ): Promise<void> {
+    if (env.DB === undefined) {
+      return;
+    }
+    const db = env.DB;
+    const nowMs = Date.now();
+    const runTask = async (): Promise<void> => {
+      const mode = await getAppSetting(db, "postgres_sync.mode");
+      const endpointRaw = await getAppSetting(db, "postgres_sync.http_endpoint");
+      const sink =
+        mode === "http" && typeof endpointRaw === "string" && endpointRaw.length > 0
+          ? new PostgresHttpSink({ endpointUrl: endpointRaw })
+          : new DisabledArchiveSink();
+
+      await expireTransientRecords(db, nowMs);
+      if (mode === "http") {
+        await syncWalBatch(db, sink, 50, nowMs);
+      }
+
+      if (controller.cron === "0 * * * *") {
+        const flushDaysRaw = await getAppSetting(db, "postgres_sync.flush_after_days");
+        const flushDays = typeof flushDaysRaw === "number" ? flushDaysRaw : 30;
+        await flushAgedSyncedRows(db, flushDays, nowMs);
+        await expireExportedRepos(db, 20, nowMs);
+      }
+    };
+    ctx.waitUntil(runTask());
   },
 };
 
