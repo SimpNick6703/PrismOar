@@ -29,6 +29,8 @@ export function buildCspHeader(extraConnectOrigins: readonly string[] = []): str
   ].join("; ");
 }
 
+export const STRICT_TRANSPORT_SECURITY_HEADER = "max-age=31536000; includeSubDomains";
+
 /**
  * Applies baseline security headers and request correlation ID to a response.
  */
@@ -38,6 +40,7 @@ export function applySecurityHeaders(headers: Headers, requestId: string): void 
   headers.set("X-Frame-Options", "DENY");
   headers.set("Referrer-Policy", "no-referrer");
   headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  headers.set("Strict-Transport-Security", STRICT_TRANSPORT_SECURITY_HEADER);
   headers.set("Cache-Control", "no-store");
   headers.set("Content-Security-Policy", buildCspHeader());
 }
@@ -135,6 +138,10 @@ export async function requireAdmin(
   return auth;
 }
 
+export type BoundedTextResult =
+  | { readonly ok: true; readonly text: string }
+  | { readonly ok: false; readonly response: Response };
+
 export type BoundedJsonResult<T> =
   | { readonly ok: true; readonly data: T | null }
   | { readonly ok: false; readonly response: Response };
@@ -155,14 +162,13 @@ function payloadTooLargeResponse(requestId: string, maxBytes: number): Response 
 }
 
 /**
- * Reads and parses a JSON request body while enforcing a strict byte limit.
+ * Reads a UTF-8 request body while enforcing a strict byte limit.
  * Rejects with HTTP 413 PAYLOAD_TOO_LARGE when Content-Length or streamed bytes exceed maxBytes.
- * Returns { ok: true, data: null } for empty or malformed JSON so route validators keep 400 behavior.
  */
-export async function readBoundedJson<T = Record<string, unknown>>(
+export async function readBoundedText(
   c: AppContext,
   maxBytes: number,
-): Promise<BoundedJsonResult<T>> {
+): Promise<BoundedTextResult> {
   const requestId = c.get("requestId");
   const contentLengthHeader = c.req.header("Content-Length");
   if (contentLengthHeader !== undefined) {
@@ -174,7 +180,7 @@ export async function readBoundedJson<T = Record<string, unknown>>(
 
   const stream = c.req.raw.body;
   if (stream === null) {
-    return { ok: true, data: null };
+    return { ok: true, text: "" };
   }
 
   const reader = stream.getReader();
@@ -198,13 +204,13 @@ export async function readBoundedJson<T = Record<string, unknown>>(
       chunks.push(value);
     }
   } catch {
-    return { ok: true, data: null };
+    return { ok: true, text: "" };
   } finally {
     reader.releaseLock();
   }
 
   if (totalBytes === 0) {
-    return { ok: true, data: null };
+    return { ok: true, text: "" };
   }
 
   const merged = new Uint8Array(totalBytes);
@@ -214,12 +220,27 @@ export async function readBoundedJson<T = Record<string, unknown>>(
     offset += chunk.byteLength;
   }
 
-  const text = JSON_TEXT_DECODER.decode(merged);
-  if (text.trim().length === 0) {
+  return { ok: true, text: JSON_TEXT_DECODER.decode(merged) };
+}
+
+/**
+ * Reads and parses a JSON request body while enforcing a strict byte limit.
+ * Rejects with HTTP 413 PAYLOAD_TOO_LARGE when Content-Length or streamed bytes exceed maxBytes.
+ * Returns { ok: true, data: null } for empty or malformed JSON so route validators keep 400 behavior.
+ */
+export async function readBoundedJson<T = Record<string, unknown>>(
+  c: AppContext,
+  maxBytes: number,
+): Promise<BoundedJsonResult<T>> {
+  const bounded = await readBoundedText(c, maxBytes);
+  if (!bounded.ok) {
+    return bounded;
+  }
+  if (bounded.text.trim().length === 0) {
     return { ok: true, data: null };
   }
   try {
-    return { ok: true, data: JSON.parse(text) as T };
+    return { ok: true, data: JSON.parse(bounded.text) as T };
   } catch {
     return { ok: true, data: null };
   }

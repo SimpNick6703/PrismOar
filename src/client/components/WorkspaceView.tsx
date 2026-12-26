@@ -632,10 +632,6 @@ export function WorkspaceView({
               <svg
                 className="ws-pan-svg"
                 viewBox={`0 0 ${canvasW} ${canvasH}`}
-                style={{
-                  transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-                  transformOrigin: "center center",
-                }}
                 role="img"
                 aria-label="Interactive state-machine learning map"
               >
@@ -651,6 +647,10 @@ export function WorkspaceView({
                     <path d="M 0 0 L 8 4 L 0 8 z" fill="var(--text-dim)" />
                   </marker>
                 </defs>
+
+                <g
+                  transform={`translate(${pan.x + canvasW / 2} ${pan.y + canvasH / 2}) scale(${zoom}) translate(${-canvasW / 2} ${-canvasH / 2})`}
+                >
 
                 {learningMap.edges.map((edge) => {
                   const from = nodeCoords.get(edge.src);
@@ -714,7 +714,7 @@ export function WorkspaceView({
                           setSelectedNodeId(node.id);
                         }
                       }}
-                      style={{ cursor: "pointer" }}
+                      className="ws-map-node"
                     >
                       <rect
                         x={pos.x - 68}
@@ -757,6 +757,7 @@ export function WorkspaceView({
                     </g>
                   );
                 })}
+                </g>
               </svg>
             </div>
             <div className="ws-map-footer">

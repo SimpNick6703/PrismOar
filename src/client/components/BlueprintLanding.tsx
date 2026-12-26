@@ -184,7 +184,7 @@ export function BlueprintLanding({
 
       {signedIn && recentPaths.length > 0 && (
         <div className="recent-compact">
-          <div className="starter-meta" style={{ marginBottom: "8px" }}>
+          <div className="starter-meta recent-heading">
             Recent paths
           </div>
           <div className="suggestion-list">

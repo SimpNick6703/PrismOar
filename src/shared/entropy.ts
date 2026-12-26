@@ -8,17 +8,27 @@
  * ```
  */
 export function shannonEntropy(weights: readonly number[]): number {
-  const positives = weights.filter((w) => Number.isFinite(w) && w > 0);
+  const positives = weights.filter((w) => typeof w === "number" && Number.isFinite(w) && w > 0);
   if (positives.length <= 1) {
     return 0;
   }
-  const sum = positives.reduce((acc, w) => acc + w, 0);
-  if (sum <= 0) {
+  let maxWeight = 0;
+  for (const w of positives) {
+    if (w > maxWeight) {
+      maxWeight = w;
+    }
+  }
+  if (maxWeight <= 0) {
     return 0;
   }
-  return positives.reduce((acc, w) => {
+  const scaled = positives.map((w) => w / maxWeight);
+  const sum = scaled.reduce((acc, w) => acc + w, 0);
+  if (!Number.isFinite(sum) || sum <= 0) {
+    return 0;
+  }
+  return scaled.reduce((acc, w) => {
     const p = w / sum;
-    return acc - p * Math.log2(p);
+    return p > 0 ? acc - p * Math.log2(p) : acc;
   }, 0);
 }
 
@@ -31,7 +41,7 @@ export function shannonEntropy(weights: readonly number[]): number {
  * ```
  */
 export function normalizedEntropy(weights: readonly number[]): number {
-  const positives = weights.filter((w) => Number.isFinite(w) && w > 0);
+  const positives = weights.filter((w) => typeof w === "number" && Number.isFinite(w) && w > 0);
   if (positives.length <= 1) {
     return 0;
   }

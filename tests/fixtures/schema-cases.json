@@ -25,7 +25,11 @@
     { "name": "traversal nested", "path": "nodes/../../etc/passwd.txt", "valid": false, "code": "PATH_TRAVERSAL" },
     { "name": "traversal windows", "path": "nodes\\..\\secret.md", "valid": false, "code": "PATH_TRAVERSAL" },
     { "name": "leading slash", "path": "/abs/file.md", "valid": false, "code": "PATH_TRAVERSAL" },
-    { "name": "empty path", "path": "", "valid": false, "code": "INVALID_PATH" }
+    { "name": "empty path", "path": "", "valid": false, "code": "INVALID_PATH" },
+    { "name": "newline in directory segment", "path": "notes\n/foo.md", "valid": false, "code": "PATH_TRAVERSAL" },
+    { "name": "trailing newline in filename", "path": "notes/foo.md\n", "valid": false, "code": "PATH_TRAVERSAL" },
+    { "name": "bom only path", "path": "\ufeff", "valid": false, "code": "INVALID_PATH" },
+    { "name": "ascii control char path", "path": "\u001f", "valid": false, "code": "PATH_TRAVERSAL" }
   ],
   "lineCountCases": [
     { "name": "empty string", "text": "", "lines": 0 },
@@ -76,6 +80,109 @@
       ],
       "valid": false,
       "code": "CYCLE_DETECTED"
+    },
+    {
+      "name": "bom node id",
+      "mode": "diagnose",
+      "nodes": [{ "id": "\ufeff", "label": "BOM Node", "kind": "symptom" }],
+      "edges": [],
+      "valid": false,
+      "code": "INVALID_NODE_ID"
+    },
+    {
+      "name": "control char node id",
+      "mode": "diagnose",
+      "nodes": [{ "id": "\u001f", "label": "Control Node", "kind": "symptom" }],
+      "edges": [],
+      "valid": false,
+      "code": "INVALID_NODE_ID"
+    }
+  ],
+  "bundleCases": [
+    {
+      "name": "valid starter bundle",
+      "id": "starter-1",
+      "title": "Starter Bundle",
+      "mode": "diagnose",
+      "valid": true
+    },
+    {
+      "name": "unsupported bundle mode",
+      "id": "bad-mode-1",
+      "title": "Bad Mode",
+      "mode": "bogus_mode",
+      "valid": false,
+      "code": "INVALID_MODE"
+    },
+    {
+      "name": "bom bundle id",
+      "id": "\ufeff",
+      "title": "Valid Title",
+      "mode": "diagnose",
+      "valid": false,
+      "code": "INVALID_METADATA"
+    },
+    {
+      "name": "control char bundle title",
+      "id": "valid-id",
+      "title": "Bad\u001fTitle",
+      "mode": "quest",
+      "valid": false,
+      "code": "INVALID_METADATA"
+    }
+  ],
+  "entropyCases": [
+    { "name": "overflow pair", "weights": [1e308, 1e308], "shannon": 1.0, "normalized": 1.0 },
+    { "name": "mixed extreme scales", "weights": [1e308, 1e-308], "shannon": 0.0, "normalized": 0.0 },
+    { "name": "uniform four", "weights": [0.25, 0.25, 0.25, 0.25], "shannon": 2.0, "normalized": 1.0 }
+  ],
+  "creditPolicyCases": [
+    {
+      "name": "active future expiry",
+      "dailyLimitInr": 100,
+      "expiresAtIso": "2026-12-31T23:59:00+05:30",
+      "nowIso": "2026-12-26T10:00:00Z",
+      "allowed": true
+    },
+    {
+      "name": "expired timestamp",
+      "dailyLimitInr": 100,
+      "expiresAtIso": "2026-01-01T00:00:00Z",
+      "nowIso": "2026-12-26T10:00:00Z",
+      "allowed": false,
+      "responseCode": "HOSTED_CREDITS_EXPIRED"
+    },
+    {
+      "name": "exact expiry boundary",
+      "dailyLimitInr": 100,
+      "expiresAtIso": "2026-12-26T10:00:00Z",
+      "nowIso": "2026-12-26T10:00:00Z",
+      "allowed": false,
+      "responseCode": "HOSTED_CREDITS_EXPIRED"
+    },
+    {
+      "name": "blank expiry",
+      "dailyLimitInr": 100,
+      "expiresAtIso": "   ",
+      "nowIso": "2026-12-26T10:00:00Z",
+      "allowed": false,
+      "responseCode": "HOSTED_CREDITS_DISABLED"
+    },
+    {
+      "name": "zero daily limit",
+      "dailyLimitInr": 0,
+      "expiresAtIso": "2026-12-31T23:59:00+05:30",
+      "nowIso": "2026-12-26T10:00:00Z",
+      "allowed": false,
+      "responseCode": "HOSTED_CREDITS_DISABLED"
+    },
+    {
+      "name": "negative daily limit",
+      "dailyLimitInr": -5,
+      "expiresAtIso": "2026-12-31T23:59:00+05:30",
+      "nowIso": "2026-12-26T10:00:00Z",
+      "allowed": false,
+      "responseCode": "HOSTED_CREDITS_DISABLED"
     }
   ]
 }
