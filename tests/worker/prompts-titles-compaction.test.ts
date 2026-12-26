@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { renderPromptTemplate } from "../../src/worker/prompts.js";
-import { buildFallbackTitle, generateThreadTitle, sanitizeTitle } from "../../src/worker/titles.js";
+import {
+  DEFAULT_TITLE_PROMPT_MD,
+  buildFallbackTitle,
+  generateThreadTitle,
+  sanitizeManualTitle,
+  sanitizeTitle,
+} from "../../src/worker/titles.js";
 import {
   computeCompactionThreshold,
   estimateTokens,
@@ -35,12 +41,36 @@ describe("thread titles", () => {
     expect(buildFallbackTitle("   ")).toBe("New learning thread");
   });
 
+  it("strips regional flags, skin-tone modifiers, keycap sequences, and subdivision tags while preserving plain ASCII", () => {
+    expect(sanitizeTitle("Deploy \u{1F1FA}\u{1F1F8} edge worker")).toBe("Deploy edge worker");
+    expect(sanitizeTitle("Wave \u{1F44B}\u{1F3FD} team")).toBe("Wave team");
+    expect(sanitizeTitle("Step 1\u{FE0F}\u{20E3} and #\u{20E3} done")).toBe("Step and done");
+    expect(
+      sanitizeTitle("Region \u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F} check"),
+    ).toBe("Region check");
+    expect(sanitizeTitle("\u{1F1FA}\u{1F1F8}\u{1F3FD}1\u{FE0F}\u{20E3}")).toBe("");
+    expect(buildFallbackTitle("\u{1F1FA}\u{1F1F8}1\u{FE0F}\u{20E3}")).toBe("New learning thread");
+    expect(sanitizeTitle("Issue #42 * 100")).toBe("Issue #42 * 100");
+  });
+
+  it("sanitizes manual titles up to 80 chars and exports DEFAULT_TITLE_PROMPT_MD with no-emoji rule", () => {
+    const longTitle = "Cloudflare Workers D1 SQLite state machine verification across multiple learning threads \u{1F1FA}\u{1F1F8} 1\u{FE0F}\u{20E3}";
+    const cleaned = sanitizeManualTitle(longTitle, 80);
+    expect(cleaned.length).toBeLessThanOrEqual(80);
+    expect(cleaned).not.toContain("\u{1F1FA}");
+    expect(cleaned).not.toContain("\u{20E3}");
+    expect(sanitizeManualTitle("\u{1F680}\u{1F1FA}\u{1F1F8}")).toBe("");
+
+    expect(DEFAULT_TITLE_PROMPT_MD).toContain("no emojis");
+    expect(DEFAULT_TITLE_PROMPT_MD).toContain("{{first_message}}");
+  });
+
   it("uses low reasoning effort and falls back cleanly on upstream failure", async () => {
     const failFetch = vi.fn<typeof fetch>().mockRejectedValue(new Error("timeout"));
     const result = await generateThreadTitle(
       { baseUrl: "https://api.sarvam.ai/v2", apiKey: "test-key", model: "sarvam-105b" },
       "Compare Hyperdrive versus HTTP Postgres sync",
-      "Return short title:\n{{first_message}}",
+      DEFAULT_TITLE_PROMPT_MD,
       failFetch,
     );
     expect(result.source).toBe("fallback");

@@ -28,6 +28,111 @@ function splitNormalizedLines(text: string): readonly string[] {
   return trimmed.length === 0 ? [] : trimmed.split("\n");
 }
 
+export const MAX_LCS_CELLS = 2_000_000;
+
+function buildLinearFallbackRows(
+  leftLines: readonly string[],
+  rightLines: readonly string[],
+): { readonly rows: readonly SplitDiffRow[]; readonly changedCount: number } {
+  const m = leftLines.length;
+  const n = rightLines.length;
+
+  let prefix = 0;
+  while (prefix < m && prefix < n && leftLines[prefix] === rightLines[prefix]) {
+    prefix += 1;
+  }
+
+  let suffix = 0;
+  while (
+    suffix < m - prefix &&
+    suffix < n - prefix &&
+    leftLines[m - 1 - suffix] === rightLines[n - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+
+  const rows: SplitDiffRow[] = [];
+  let changedCount = 0;
+
+  for (let i = 0; i < prefix; i += 1) {
+    const text = leftLines[i] ?? "";
+    rows.push({
+      kind: "equal",
+      leftLine: i + 1,
+      rightLine: i + 1,
+      leftText: text,
+      rightText: text,
+    });
+  }
+
+  const leftMidCount = m - prefix - suffix;
+  const rightMidCount = n - prefix - suffix;
+  const midMax = Math.max(leftMidCount, rightMidCount);
+
+  for (let k = 0; k < midMax; k += 1) {
+    const hasLeft = k < leftMidCount;
+    const hasRight = k < rightMidCount;
+    const li = prefix + k;
+    const ri = prefix + k;
+
+    if (hasLeft && hasRight) {
+      const leftText = leftLines[li] ?? "";
+      const rightText = rightLines[ri] ?? "";
+      if (leftText === rightText) {
+        rows.push({
+          kind: "equal",
+          leftLine: li + 1,
+          rightLine: ri + 1,
+          leftText,
+          rightText,
+        });
+      } else {
+        changedCount += 1;
+        rows.push({
+          kind: "change",
+          leftLine: li + 1,
+          rightLine: ri + 1,
+          leftText,
+          rightText,
+        });
+      }
+    } else if (hasLeft) {
+      changedCount += 1;
+      rows.push({
+        kind: "remove",
+        leftLine: li + 1,
+        rightLine: null,
+        leftText: leftLines[li] ?? "",
+        rightText: "",
+      });
+    } else if (hasRight) {
+      changedCount += 1;
+      rows.push({
+        kind: "add",
+        leftLine: null,
+        rightLine: ri + 1,
+        leftText: "",
+        rightText: rightLines[ri] ?? "",
+      });
+    }
+  }
+
+  for (let k = 0; k < suffix; k += 1) {
+    const li = m - suffix + k;
+    const ri = n - suffix + k;
+    const text = leftLines[li] ?? "";
+    rows.push({
+      kind: "equal",
+      leftLine: li + 1,
+      rightLine: ri + 1,
+      leftText: text,
+      rightText: text,
+    });
+  }
+
+  return { rows, changedCount };
+}
+
 function buildRawRows(
   leftLines: readonly string[],
   rightLines: readonly string[],
@@ -35,11 +140,18 @@ function buildRawRows(
   const m = leftLines.length;
   const n = rightLines.length;
 
+  if (m * n > MAX_LCS_CELLS) {
+    return buildLinearFallbackRows(leftLines, rightLines);
+  }
+
   // Classic LCS DP table so mid-file insertions/deletions do not shift downstream lines.
   const dp: Uint32Array[] = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
   for (let i = m - 1; i >= 0; i -= 1) {
-    const row = dp[i]!;
-    const nextRow = dp[i + 1]!;
+    const row = dp[i];
+    const nextRow = dp[i + 1];
+    if (row === undefined || nextRow === undefined) {
+      continue;
+    }
     const leftVal = leftLines[i];
     for (let j = n - 1; j >= 0; j -= 1) {
       if (leftVal === rightLines[j]) {
@@ -119,7 +231,7 @@ function foldUnchangedRows(
   contextLines: number,
 ): readonly SplitDiffRow[] {
   const visible = new Array<boolean>(rows.length).fill(false);
-  const ctx = Math.max(0, contextLines);
+  const ctx = Number.isFinite(contextLines) ? Math.max(0, Math.floor(contextLines)) : 0;
 
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i];

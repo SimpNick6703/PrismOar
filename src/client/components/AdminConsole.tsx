@@ -238,7 +238,7 @@ export function AdminConsole(): ReactElement {
         {status !== null && <span className="starter-meta">{status}</span>}
       </div>
 
-      <div className="hero-actions" style={{ marginBottom: "14px" }}>
+      <div className="hero-actions admin-tab-bar">
         {(
           [
             ["prompts", "Prompts"],

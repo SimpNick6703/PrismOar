@@ -6,7 +6,6 @@ import {
   type FormEvent,
   type PointerEvent,
   type ReactElement,
-  type WheelEvent,
 } from "react";
 import type { CartridgeBundle } from "../../shared/cartridge-schema.js";
 import { formatLocalDateTime } from "../../shared/format-time.js";
@@ -16,6 +15,16 @@ import {
   type LearningNode,
 } from "../../shared/learning-map.js";
 import { apiFetch } from "../api.js";
+import {
+  clampZoom,
+  formatSubmitError,
+  isMapNodeTarget,
+  resolveModelsRefreshFailure,
+  resolveSelectedModel,
+  rollbackFailedMessage,
+  type WorkspaceMessage,
+  type WorkspaceModelItem,
+} from "../workspace-state.js";
 import { SafeMarkdown } from "./SafeMarkdown.js";
 
 interface WorkspaceViewProps {
@@ -41,22 +50,9 @@ interface ThreadSummary {
 const LAST_MODEL_STORAGE_KEY = "prismoar.lastModel";
 const SHOW_PROVISIONED_STORAGE_KEY = "prismoar.showProvisionedModels";
 
-interface ModelItem {
-  readonly id: string;
-  readonly displayName?: string | undefined;
-  readonly contextLength?: number | undefined;
-}
-
 interface CreditsSummary {
   readonly percentUsed: number;
   readonly byokSaved: boolean;
-}
-
-interface LocalMessage {
-  readonly id: string;
-  readonly role: "user" | "system" | "assistant";
-  readonly text: string;
-  readonly createdAtMs: number;
 }
 
 function nodeStroke(kind: LearningNode["kind"], status: LearningNode["status"]): string {
@@ -103,12 +99,13 @@ export function WorkspaceView({
   const [searchQuery, setSearchQuery] = useState("");
   const [searchNote, setSearchNote] = useState<string | null>(null);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [lastRequestId, setLastRequestId] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [threads, setThreads] = useState<readonly ThreadSummary[]>([]);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [activeTopicTitle, setActiveTopicTitle] = useState<string>(activeBundle.title);
-  const [models, setModels] = useState<readonly ModelItem[]>([]);
+  const [models, setModels] = useState<readonly WorkspaceModelItem[]>([]);
   const [selectedModel, setSelectedModel] = useState<string>(() => {
     try {
       return window.localStorage.getItem(LAST_MODEL_STORAGE_KEY) ?? "sarvam-105b";
@@ -116,8 +113,10 @@ export function WorkspaceView({
       return "sarvam-105b";
     }
   });
+  const selectedModelRef = useRef<string>(selectedModel);
+  selectedModelRef.current = selectedModel;
   const [credits, setCredits] = useState<CreditsSummary | null>(null);
-  const [messages, setMessages] = useState<readonly LocalMessage[]>([
+  const [messages, setMessages] = useState<readonly WorkspaceMessage[]>([
     {
       id: "init-1",
       role: "system",
@@ -131,6 +130,7 @@ export function WorkspaceView({
   // Pan & zoom state for the interactive state-machine canvas
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState<{ readonly x: number; readonly y: number }>({ x: 0, y: 0 });
+  const panViewportRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{
     active: boolean;
     startX: number;
@@ -143,6 +143,7 @@ export function WorkspaceView({
     if (!signedIn) {
       return;
     }
+    let cancelled = false;
     async function loadLiveWorkspace(): Promise<void> {
       let includeProvisioned = false;
       try {
@@ -151,36 +152,71 @@ export function WorkspaceView({
         includeProvisioned = false;
       }
       const modelsPath = includeProvisioned ? "/api/models?includeProvisioned=true" : "/api/models";
-      const [thrRes, modRes, credRes] = await Promise.all([
-        apiFetch<readonly ThreadSummary[]>("/api/threads"),
-        apiFetch<{ models: readonly ModelItem[] }>(modelsPath),
-        apiFetch<CreditsSummary>("/api/me/credits"),
-      ]);
-      if (thrRes.ok && thrRes.envelope?.data) {
-        setThreads(thrRes.envelope.data);
-      }
-      if (modRes.ok && modRes.envelope?.data?.models) {
-        const list = modRes.envelope.data.models;
-        setModels(list);
-        setSelectedModel((prev) => {
-          if (list.some((m) => m.id === prev)) {
-            return prev;
+      try {
+        const [thrRes, modRes, credRes] = await Promise.all([
+          apiFetch<readonly ThreadSummary[]>("/api/threads"),
+          apiFetch<{ models: readonly WorkspaceModelItem[] }>(modelsPath),
+          apiFetch<CreditsSummary>("/api/me/credits"),
+        ]);
+        if (cancelled) {
+          return;
+        }
+        if (thrRes.ok && thrRes.envelope?.data) {
+          setThreads(thrRes.envelope.data);
+        }
+        if (modRes.ok && modRes.envelope?.data?.models) {
+          const list = modRes.envelope.data.models;
+          setModels(list);
+          const resolved = resolveSelectedModel(selectedModelRef.current, list);
+          setSelectedModel(resolved.selectedModel);
+          if (resolved.shouldPersist) {
+            try {
+              window.localStorage.setItem(LAST_MODEL_STORAGE_KEY, resolved.selectedModel);
+            } catch {
+              // Ignore storage errors.
+            }
           }
-          const fallback = list[0]?.id ?? prev;
-          try {
-            window.localStorage.setItem(LAST_MODEL_STORAGE_KEY, fallback);
-          } catch {
-            // Ignore storage errors.
-          }
-          return fallback;
-        });
-      }
-      if (credRes.ok && credRes.envelope?.data) {
-        setCredits(credRes.envelope.data);
+        } else {
+          const failed = resolveModelsRefreshFailure(modRes.envelope?.message);
+          setModels(failed.models);
+          setSelectedModel(failed.selectedModel);
+          setWorkspaceError(failed.errorMessage);
+        }
+        if (credRes.ok && credRes.envelope?.data) {
+          setCredits(credRes.envelope.data);
+        }
+      } catch (err: unknown) {
+        if (cancelled) {
+          return;
+        }
+        const failed = resolveModelsRefreshFailure(
+          formatSubmitError(err, "Failed to load workspace data."),
+        );
+        setModels(failed.models);
+        setSelectedModel(failed.selectedModel);
+        setWorkspaceError(failed.errorMessage);
       }
     }
     void loadLiveWorkspace();
+    return () => {
+      cancelled = true;
+    };
   }, [signedIn]);
+
+  useEffect(() => {
+    const viewport = panViewportRef.current;
+    if (viewport === null) {
+      return;
+    }
+    const onWheel = (e: globalThis.WheelEvent): void => {
+      e.preventDefault();
+      setZoom((prev) => clampZoom(prev, e.deltaY));
+    };
+    viewport.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      viewport.removeEventListener("wheel", onWheel);
+    };
+  }, []);
 
   useEffect(() => {
     if (pendingTopic !== null && pendingTopic.trim().length > 0) {
@@ -284,14 +320,8 @@ export function WorkspaceView({
     return { nodeCoords: coords, canvasW: w, canvasH: h };
   }, [learningMap, orientation]);
 
-  function handleWheel(e: WheelEvent<HTMLDivElement>): void {
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.12 : 0.89;
-    setZoom((prev) => Math.max(0.45, Math.min(2.5, Number((prev * factor).toFixed(2)))));
-  }
-
   function handlePointerDown(e: PointerEvent<HTMLDivElement>): void {
-    if ((e.target as HTMLElement).closest("[data-map-node='true']") !== null) {
+    if (isMapNodeTarget(e.target)) {
       return;
     }
     dragRef.current = {
@@ -413,6 +443,8 @@ export function WorkspaceView({
     }
 
     setSending(true);
+    setWorkspaceError(null);
+    let optimisticId: string | null = null;
     try {
       let threadId = activeThreadId;
       if (threadId === null) {
@@ -421,16 +453,19 @@ export function WorkspaceView({
           body: JSON.stringify({ mode: activeBundle.mode, starterId: activeBundle.id }),
         });
         if (!created.ok || !created.envelope?.data) {
-          setExportStatus(created.envelope?.message ?? "Could not create thread.");
+          setWorkspaceError(created.envelope?.message ?? "Could not create thread.");
           return;
         }
-        threadId = created.envelope.data.id;
+        const createdThread = created.envelope.data;
+        threadId = createdThread.id;
         setActiveThreadId(threadId);
         setActiveTopicTitle(trimmed.slice(0, 48));
-        setThreads((prev) => [created.envelope!.data!, ...prev]);
+        setThreads((prev) => [createdThread, ...prev]);
       }
 
-      setMessages((prev) => [...prev, { id: `u-${now}`, role: "user", text: trimmed, createdAtMs: now }]);
+      optimisticId = `u-${now}`;
+      const currentOptimisticId = optimisticId;
+      setMessages((prev) => [...prev, { id: currentOptimisticId, role: "user", text: trimmed, createdAtMs: now }]);
       setInput("");
       const chosenMeta = models.find((m) => m.id === selectedModel);
       const activeNode = learningMap.nodes.find((n) => n.id === selectedNodeId);
@@ -459,8 +494,17 @@ export function WorkspaceView({
           prev.map((t) => (t.id === threadId ? { ...t, title: nextTitle } : t)),
         );
       } else {
-        setExportStatus(turnRes.envelope?.message ?? "Turn failed.");
+        setMessages((prev) => rollbackFailedMessage(prev, currentOptimisticId));
+        setInput(trimmed);
+        setWorkspaceError(turnRes.envelope?.message ?? "Turn failed. Please try again.");
       }
+    } catch (err: unknown) {
+      if (optimisticId !== null) {
+        const failedId = optimisticId;
+        setMessages((prev) => rollbackFailedMessage(prev, failedId));
+        setInput(trimmed);
+      }
+      setWorkspaceError(formatSubmitError(err, "Network error while sending message."));
     } finally {
       setSending(false);
     }
@@ -580,6 +624,20 @@ export function WorkspaceView({
         </div>
       </div>
 
+      {workspaceError !== null && (
+        <div className="ws-error-banner" role="alert">
+          <span>{workspaceError}</span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setWorkspaceError(null)}
+            aria-label="Dismiss error"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       <div className={`ws-workbench${leftCollapsed ? " no-left" : ""}`}>
         {!leftCollapsed && (
           <aside className="ws-col ws-sidebar">
@@ -680,8 +738,8 @@ export function WorkspaceView({
             </div>
 
             <div
+              ref={panViewportRef}
               className="ws-pan-viewport"
-              onWheel={handleWheel}
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
@@ -690,10 +748,6 @@ export function WorkspaceView({
               <svg
                 className="ws-pan-svg"
                 viewBox={`0 0 ${canvasW} ${canvasH}`}
-                style={{
-                  transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-                  transformOrigin: "center center",
-                }}
                 role="img"
                 aria-label="Interactive state-machine learning map"
               >
@@ -709,6 +763,10 @@ export function WorkspaceView({
                     <path d="M 0 0 L 8 4 L 0 8 z" fill="var(--text-dim)" />
                   </marker>
                 </defs>
+
+                <g
+                  transform={`translate(${pan.x + canvasW / 2} ${pan.y + canvasH / 2}) scale(${zoom}) translate(${-canvasW / 2} ${-canvasH / 2})`}
+                >
 
                 {learningMap.edges.map((edge) => {
                   const from = nodeCoords.get(edge.src);
@@ -772,7 +830,7 @@ export function WorkspaceView({
                           handleSelectMapNode(node.id);
                         }
                       }}
-                      style={{ cursor: "pointer" }}
+                      className="ws-map-node"
                     >
                       <rect
                         x={pos.x - 68}
@@ -815,6 +873,7 @@ export function WorkspaceView({
                     </g>
                   );
                 })}
+                </g>
               </svg>
             </div>
             <div className="ws-map-footer">

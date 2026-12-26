@@ -8,6 +8,7 @@ import {
   validateSafeDocPath,
   type CartridgeBundle,
   type GraphDefinition,
+  type LearningModeId,
 } from "../../src/shared/cartridge-schema.js";
 import { listModes, getModePlugin } from "../../src/shared/modes/registry.js";
 
@@ -40,6 +41,15 @@ interface GraphCase {
   readonly code?: string;
 }
 
+interface BundleCase {
+  readonly name: string;
+  readonly id: string;
+  readonly title: string;
+  readonly mode: string;
+  readonly valid: boolean;
+  readonly code?: string;
+}
+
 interface SchemaFixtures {
   readonly limits: {
     readonly maxFileBytes: number;
@@ -54,6 +64,7 @@ interface SchemaFixtures {
   readonly modes: readonly string[];
   readonly binarySamples: readonly BinarySample[];
   readonly graphCases: readonly GraphCase[];
+  readonly bundleCases: readonly BundleCase[];
 }
 
 const fixtures = rawFixtures as SchemaFixtures;
@@ -128,6 +139,26 @@ describe("cartridge-schema parity validator", () => {
     for (const tc of fixtures.graphCases) {
       const graph: GraphDefinition = { nodes: tc.nodes, edges: tc.edges };
       const result = validateGraph(graph);
+      expect(result.valid, tc.name).toBe(tc.valid);
+      if (!tc.valid && tc.code !== undefined) {
+        expect(result.code, tc.name).toBe(tc.code);
+      }
+    }
+  });
+
+  it("validates bundle metadata and learning modes identically to shared fixtures", () => {
+    for (const tc of fixtures.bundleCases) {
+      const bundle: CartridgeBundle = {
+        id: tc.id,
+        title: tc.title,
+        mode: tc.mode as LearningModeId,
+        graph: {
+          nodes: [{ id: "start", label: "Start", kind: "symptom" }],
+          edges: [],
+        },
+        files: [],
+      };
+      const result = validateBundle(bundle);
       expect(result.valid, tc.name).toBe(tc.valid);
       if (!tc.valid && tc.code !== undefined) {
         expect(result.code, tc.name).toBe(tc.code);

@@ -339,8 +339,13 @@ a {
   gap: 16px;
 }
 
+.settings-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 @media (max-width: 960px) {
-  .tile-grid {
+  .tile-grid,
+  .settings-grid {
     grid-template-columns: 1fr;
   }
 }
@@ -626,6 +631,14 @@ a {
   gap: 12px;
 }
 
+.diff-editor-label {
+  margin-bottom: 6px;
+}
+
+.diff-table-wrap {
+  overflow-x: auto;
+}
+
 @media (max-width: 820px) {
   .diff-editors {
     grid-template-columns: 1fr;
@@ -808,19 +821,40 @@ a {
   color: var(--text);
 }
 
-.meter-track {
+.credit-progress {
+  appearance: none;
+  -webkit-appearance: none;
   width: 100%;
   height: 10px;
   border-radius: 999px;
-  background: var(--bg-inset);
   border: 1px solid var(--border);
+  background: var(--bg-inset);
   overflow: hidden;
+  display: block;
 }
 
-.meter-fill {
-  height: 100%;
+.credit-progress::-webkit-progress-bar {
+  background: var(--bg-inset);
+  border-radius: 999px;
+}
+
+.credit-progress::-webkit-progress-value {
   background: var(--accent);
+  border-radius: 999px;
   transition: width 180ms ease;
+}
+
+.credit-progress::-moz-progress-bar {
+  background: var(--accent);
+  border-radius: 999px;
+}
+
+.settings-audit-panel {
+  margin-top: 16px;
+}
+
+.admin-tab-bar {
+  margin-bottom: 14px;
 }
 
 .check-row {
@@ -1013,6 +1047,10 @@ a {
   padding-top: 16px;
   border-top: 1px solid var(--border);
   text-align: left;
+}
+
+.recent-heading {
+  margin-bottom: 8px;
 }
 
 .ws-shell {
@@ -1225,6 +1263,10 @@ a {
   max-width: none;
 }
 
+.ws-map-node {
+  cursor: pointer;
+}
+
 .ws-map-footer {
   padding: 8px 14px;
   border-top: 1px solid var(--border);
@@ -1361,6 +1403,39 @@ a {
   border: 1px solid var(--border);
   border-radius: 4px;
   padding: 1px 5px;
+}
+
+.md-code-block {
+  margin: 4px 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  line-height: 1.45;
+}
+
+.md-code-block code {
+  font-family: inherit;
+  font-size: inherit;
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+
+.ws-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--coral);
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  color: var(--text);
+  font-size: 0.84rem;
 }
 
 .md-table-wrap {
