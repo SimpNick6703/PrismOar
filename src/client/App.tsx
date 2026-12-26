@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactElement } from "react";
+import { useEffect, useRef, useState, type MouseEvent, type ReactElement } from "react";
 import type { CartridgeBundle } from "../shared/cartridge-schema.js";
 import { formatLocalTime } from "../shared/format-time.js";
 import {
@@ -19,8 +19,12 @@ import { SettingsView } from "./components/SettingsView.js";
 import { SplitDiffDemo } from "./components/SplitDiffDemo.js";
 import { WorkspaceView } from "./components/WorkspaceView.js";
 import { apiFetch, readCookie } from "./api.js";
-
-type RouteTab = "overview" | "workspace" | "diff" | "settings" | "admin" | "privacy" | "terms";
+import {
+  isUnmodifiedPrimaryClick,
+  pathToRoute,
+  routeToPath,
+  type RouteTab,
+} from "./routes.js";
 
 interface HealthState {
   readonly status: "loading" | "ok" | "error";
@@ -134,14 +138,7 @@ function parseHealthPayload(value: unknown): { readonly status: "ok" } | null {
 }
 
 function initialRoute(): RouteTab {
-  const path = window.location.pathname;
-  if (path === "/privacy") return "privacy";
-  if (path === "/terms") return "terms";
-  if (path === "/workspace") return "workspace";
-  if (path === "/diff") return "diff";
-  if (path === "/settings") return "settings";
-  if (path === "/admin") return "admin";
-  return "overview";
+  return pathToRoute(window.location.pathname);
 }
 
 /**
@@ -173,6 +170,14 @@ export function App(): ReactElement {
     requestId: null,
     checkedAt: null,
   });
+
+  useEffect(() => {
+    const onPopState = (): void => {
+      setRoute(pathToRoute(window.location.pathname));
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -305,8 +310,18 @@ export function App(): ReactElement {
 
   function navigate(next: RouteTab): void {
     setRoute(next);
-    const nextPath = next === "overview" ? "/" : `/${next}`;
-    window.history.replaceState(null, "", nextPath);
+    const nextPath = routeToPath(next);
+    if (window.location.pathname !== nextPath) {
+      window.history.pushState(null, "", nextPath);
+    }
+  }
+
+  function handleNavClick(event: MouseEvent<HTMLAnchorElement>, next: RouteTab): void {
+    if (!isUnmodifiedPrimaryClick(event)) {
+      return;
+    }
+    event.preventDefault();
+    navigate(next);
   }
 
   function handleOpenStarter(bundle: CartridgeBundle): void {
@@ -348,10 +363,14 @@ export function App(): ReactElement {
       )}
 
       <header className="topbar">
-        <button type="button" className="brand" onClick={() => navigate("overview")}>
+        <a
+          href="/"
+          className="brand"
+          onClick={(event) => handleNavClick(event, "overview")}
+        >
           <img src="/favicon.svg" alt="" width="28" height="28" className="brand-mark-img" />
           <span>PrismOar</span>
-        </button>
+        </a>
 
         <nav className="nav-tabs" aria-label="Primary navigation">
           {(
@@ -365,14 +384,15 @@ export function App(): ReactElement {
               ["terms", "Terms"],
             ] as const
           ).map(([id, label]) => (
-            <button
+            <a
               key={id}
-              type="button"
+              href={routeToPath(id)}
               className={`nav-btn${route === id ? " active" : ""}`}
-              onClick={() => navigate(id)}
+              aria-current={route === id ? "page" : undefined}
+              onClick={(event) => handleNavClick(event, id)}
             >
               {label}
-            </button>
+            </a>
           ))}
         </nav>
 
