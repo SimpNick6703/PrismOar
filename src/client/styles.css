@@ -747,6 +747,47 @@ a {
   color: var(--sage);
 }
 
+.view-as-ribbon {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 6px 16px;
+  background: var(--change-soft);
+  border-bottom: 1px solid var(--amber);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+}
+
+.auth-control {
+  position: relative;
+}
+
+.auth-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  min-width: 210px;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 50;
+}
+
+.auth-popover a {
+  text-decoration: none;
+  color: var(--text);
+}
+
 .footer {
   padding: 16px 24px;
   border-top: 1px solid var(--border);
