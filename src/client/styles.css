@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #161619;
   --bg-elev: #17171a;
   --bg-panel: #1e1e21;
@@ -27,6 +28,7 @@
 }
 
 [data-theme="light"] {
+  color-scheme: light;
   --bg: #f4f4f6;
   --bg-elev: #fdfcfe;
   --bg-panel: #efeff2;
@@ -235,7 +237,7 @@ a {
   width: 100%;
   max-width: 1240px;
   margin: 0 auto;
-  padding: 28px 24px 80px;
+  padding: 28px 24px 108px;
 }
 
 .hero {
@@ -347,6 +349,8 @@ a {
   border: 1px solid var(--border);
   background: var(--bg-elev);
   box-shadow: var(--shadow);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .tile-head {
@@ -526,6 +530,8 @@ a {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .panel-head {

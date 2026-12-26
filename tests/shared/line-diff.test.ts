@@ -29,4 +29,14 @@ describe("line-diff split viewer", () => {
     expect(folded.rows.some((r) => r.kind === "collapsed")).toBe(true);
     expect(folded.rows.length).toBeLessThan(expanded.rows.length);
   });
+
+  it("aligns mid-file insertions with LCS so following lines stay equal", () => {
+    const left = "line 1\nline 2\nline 3\nline 4\nline 5";
+    const right = "line 1\nline 2\ninserted line\nline 3\nline 4\nline 5";
+    const result = computeSplitDiff(left, right, { hideUnchanged: false, contextLines: 2 });
+
+    expect(result.changedCount).toBe(1);
+    expect(result.rows.filter((r) => r.kind === "add")).toHaveLength(1);
+    expect(result.rows.filter((r) => r.kind === "equal")).toHaveLength(5);
+  });
 });

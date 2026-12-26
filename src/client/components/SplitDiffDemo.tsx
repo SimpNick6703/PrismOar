@@ -72,7 +72,7 @@ export function SplitDiffDemo(): ReactElement {
             className={`btn btn-sm${hideUnchanged ? " btn-primary" : ""}`}
             onClick={() => setHideUnchanged((prev) => !prev)}
           >
-            {hideUnchanged ? "Showing changes only" : "Hide unchanged lines"}
+            {hideUnchanged ? "Show all lines" : "Hide unchanged lines"}
           </button>
         </div>
       </div>

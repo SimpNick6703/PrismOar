@@ -263,9 +263,9 @@ export function App(): ReactElement {
             <span className={`health-dot${health.status === "error" ? " err" : ""}`} />
             <span>
               {health.status === "loading"
-                ? "api: checking"
+                ? "api: checking..."
                 : health.status === "ok"
-                  ? `api: ok${health.checkedAt !== null ? ` · ${health.checkedAt}` : ""}`
+                  ? `api: ok${health.checkedAt !== null ? ` · checked ${health.checkedAt}` : ""}`
                   : "api: error"}
             </span>
           </button>
@@ -371,7 +371,7 @@ export function App(): ReactElement {
       </main>
 
       <footer className="footer">
-        <span>PrismOar · MIT License · Local system time display</span>
+        <span>PrismOar · MIT License · Interactive skill-learning workspace</span>
         <span>
           <a href="/llms.md">llms.md</a> · <a href="/robots.txt">robots.txt</a> ·{" "}
           <a href="/api/health">/api/health</a>
