@@ -209,7 +209,7 @@ export function App(): ReactElement {
 
       <header className="topbar">
         <button type="button" className="brand" onClick={() => navigate("overview")}>
-          <span className="brand-mark">PO</span>
+          <img src="/favicon.svg" alt="" width="28" height="28" className="brand-mark-img" />
           <span>PrismOar</span>
         </button>
 
