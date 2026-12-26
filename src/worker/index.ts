@@ -1,9 +1,8 @@
-import { Hono, type Context } from "hono";
+import { Hono } from "hono";
 import {
   errorEnvelope,
   okEnvelope,
   resolveRequestId,
-  type ApiEnvelope,
 } from "../shared/api-envelope.js";
 import {
   AUTH_REGISTRY,
@@ -24,52 +23,22 @@ import {
 } from "./auth.js";
 import { generateOpaqueToken, sha256Hex } from "./crypto.js";
 import type { AppEnv } from "./env.js";
+import {
+  applySecurityHeaders,
+  buildCspHeader,
+  jsonResponse,
+  type AppContext,
+  type AppVariables,
+} from "./http-utils.js";
 import { buildAuthorizationUrl } from "./providers/auth/registry.js";
+import { registerAdminRoutes } from "./routes/admin.js";
+import { registerWorkspaceRoutes } from "./routes/workspace.js";
 import { isAllowedOrigin } from "./security.js";
 
-interface AppVariables {
-  requestId: string;
-}
-
-type AppContext = Context<{ Bindings: AppEnv; Variables: AppVariables }>;
+export { buildCspHeader };
 
 interface HealthPayload {
   readonly status: "ok";
-}
-
-/**
- * Builds the default strict Content Security Policy without unsafe script directives
- * or wildcard HTTPS connect-src origins.
- *
- * Example:
- * ```ts
- * const csp = buildCspHeader(["https://example.artifacts.cloudflare.net"]);
- * ```
- */
-export function buildCspHeader(extraConnectOrigins: readonly string[] = []): string {
-  const connectSources = ["'self'", ...extraConnectOrigins].join(" ");
-  return [
-    "default-src 'self'",
-    "script-src 'self'",
-    "style-src 'self'",
-    "img-src 'self' data: https://cdn.discordapp.com https://avatars.githubusercontent.com",
-    "font-src 'self'",
-    `connect-src ${connectSources}`,
-    "object-src 'none'",
-    "base-uri 'self'",
-    "frame-ancestors 'none'",
-    "form-action 'self'",
-  ].join("; ");
-}
-
-function applySecurityHeaders(headers: Headers, requestId: string): void {
-  headers.set("X-Request-Id", requestId);
-  headers.set("X-Content-Type-Options", "nosniff");
-  headers.set("X-Frame-Options", "DENY");
-  headers.set("Referrer-Policy", "no-referrer");
-  headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
-  headers.set("Cache-Control", "no-store");
-  headers.set("Content-Security-Policy", buildCspHeader());
 }
 
 function applyCorsHeaders(headers: Headers, origin: string | null, env: AppEnv): boolean {
@@ -89,26 +58,6 @@ function applyCorsHeaders(headers: Headers, origin: string | null, env: AppEnv):
   headers.set("Access-Control-Allow-Credentials", "true");
   headers.set("Vary", "Origin");
   return true;
-}
-
-function jsonResponse<TData>(
-  requestId: string,
-  payload: ApiEnvelope<TData>,
-  extraHeaders?: Readonly<Record<string, string>>,
-): Response {
-  const headers = new Headers({
-    "Content-Type": "application/json; charset=utf-8",
-  });
-  applySecurityHeaders(headers, requestId);
-  if (extraHeaders !== undefined) {
-    for (const [name, value] of Object.entries(extraHeaders)) {
-      headers.set(name, value);
-    }
-  }
-  return new Response(JSON.stringify(payload), {
-    status: payload.statusCode,
-    headers,
-  });
 }
 
 function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
@@ -652,6 +601,9 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
       }),
     );
   });
+
+  registerWorkspaceRoutes(app);
+  registerAdminRoutes(app);
 
   app.notFound((c: AppContext) => {
     const requestId = c.get("requestId") ?? resolveRequestId(null);

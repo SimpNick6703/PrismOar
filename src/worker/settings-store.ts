@@ -1,0 +1,88 @@
+import type { CreditPolicy } from "./credits.js";
+
+const PROTECTED_SECRET_KEYS = new Set<string>([
+  "CREDENTIAL_ENCRYPTION_KEY",
+  "API_AUTH_SECRET",
+  "OAUTH_DISCORD_CLIENT_SECRET",
+  "OAUTH_GITHUB_CLIENT_SECRET",
+]);
+
+/**
+ * Returns the trailing 4 characters as a non-sensitive secret hint (or empty string if short).
+ */
+export function maskSecretHint(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length < 4) {
+    return "";
+  }
+  return trimmed.slice(-4);
+}
+
+/**
+ * Returns true when a secret key is protected from deletion via the Admin UI to prevent lockout.
+ */
+export function isProtectedSecretKey(key: string): boolean {
+  return PROTECTED_SECRET_KEYS.has(key);
+}
+
+/**
+ * Reads a JSON-encoded runtime setting from app_settings or returns the provided fallback.
+ */
+export async function getAppSetting(
+  db: D1Database,
+  key: string,
+): Promise<unknown> {
+  const row = await db
+    .prepare(`SELECT value_json FROM app_settings WHERE key = ?1`)
+    .bind(key)
+    .first<{ value_json: string }>();
+  if (row === null) {
+    return undefined;
+  }
+  try {
+    return JSON.parse(row.value_json) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Writes a runtime setting to app_settings.
+ */
+export async function setAppSetting(
+  db: D1Database,
+  key: string,
+  value: unknown,
+  actorUserId: string,
+  nowMs = Date.now(),
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO app_settings (key, value_json, updated_by, updated_at)
+       VALUES (?1, ?2, ?3, ?4)
+       ON CONFLICT(key) DO UPDATE SET
+         value_json = excluded.value_json,
+         updated_by = excluded.updated_by,
+         updated_at = excluded.updated_at`,
+    )
+    .bind(key, JSON.stringify(value), actorUserId, nowMs)
+    .run();
+}
+
+/**
+ * Reads the dynamic hosted credit policy from D1 app_settings without hardcoding limits.
+ */
+export async function getCreditPolicy(
+  db: D1Database,
+  nowMs = Date.now(),
+): Promise<CreditPolicy> {
+  const [limitRaw, expiresRaw] = await Promise.all([
+    getAppSetting(db, "credits.daily_limit_inr"),
+    getAppSetting(db, "credits.expires_at"),
+  ]);
+  return {
+    dailyLimitInr: typeof limitRaw === "number" && Number.isFinite(limitRaw) ? limitRaw : 0,
+    expiresAtIso: typeof expiresRaw === "string" ? expiresRaw : "",
+    nowMs,
+  };
+}
