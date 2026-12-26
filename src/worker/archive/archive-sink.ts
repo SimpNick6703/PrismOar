@@ -1,6 +1,5 @@
-import { assertSafeHttpsUrl } from "../security.js";
+import { safeFetch } from "../outbound-fetch.js";
 
-const DEFAULT_USER_AGENT = "PrismOar/1.0";
 const DEFAULT_TIMEOUT_MS = 5_000;
 
 export interface WalOutboxRow {
@@ -62,31 +61,34 @@ export class PostgresHttpSink implements ArchiveSink {
       };
     }
     try {
-      const safeUrl = assertSafeHttpsUrl(this.config.endpointUrl).toString();
-      const headers: Record<string, string> = {
+      const headers = new Headers({
         "Content-Type": "application/json",
         Accept: "application/json",
-        "User-Agent": DEFAULT_USER_AGENT,
         Authorization: `Bearer ${authToken}`,
-      };
-      const response = await this.fetchImpl(safeUrl, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ rows }),
-        redirect: "manual",
-        signal: AbortSignal.timeout(this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS),
       });
-      if (!response.ok) {
-        return {
-          ok: false,
-          error: `Archive sink returned HTTP ${response.status}.`,
-        };
-      }
-      const lastRow = rows[rows.length - 1];
-      return {
-        ok: true,
-        syncedUpToSeq: lastRow?.seq,
-      };
+      return await safeFetch(
+        this.config.endpointUrl,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ rows }),
+          timeoutMs: this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+          fetchImpl: this.fetchImpl,
+        },
+        (response): ArchivePushResult => {
+          if (!response.ok) {
+            return {
+              ok: false,
+              error: `Archive sink returned HTTP ${response.status}.`,
+            };
+          }
+          const lastRow = rows[rows.length - 1];
+          return {
+            ok: true,
+            syncedUpToSeq: lastRow?.seq,
+          };
+        },
+      );
     } catch (err: unknown) {
       return {
         ok: false,

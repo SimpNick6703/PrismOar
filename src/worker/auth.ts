@@ -1,5 +1,6 @@
 import { generateOpaqueToken, sha256Hex } from "./crypto.js";
 import type { AppEnv } from "./env.js";
+import { safeFetch } from "./outbound-fetch.js";
 import { discordAuthProvider } from "./providers/auth/discord.js";
 import { githubAuthProvider } from "./providers/auth/github.js";
 import type {
@@ -333,9 +334,10 @@ export async function exchangeOAuthCode(
   config: OAuthProviderConfig,
   code: string,
   pkceVerifier: string | null,
+  fetchImpl: typeof fetch = fetch,
 ): Promise<ExternalIdentity> {
-  const tokenUrl = assertSafeHttpsUrl(config.tokenUrl);
-  const userInfoUrl = assertSafeHttpsUrl(config.userInfoUrl);
+  const tokenUrl = assertSafeHttpsUrl(config.tokenUrl).toString();
+  const userInfoUrl = assertSafeHttpsUrl(config.userInfoUrl).toString();
 
   const form = new URLSearchParams({
     grant_type: "authorization_code",
@@ -348,28 +350,25 @@ export async function exchangeOAuthCode(
     form.set("code_verifier", pkceVerifier);
   }
 
-  const tokenController = new AbortController();
-  const tokenTimer = setTimeout(() => tokenController.abort(), 8000);
-  let tokenJson: Record<string, unknown>;
-  try {
-    const tokenRes = await fetch(tokenUrl.toString(), {
+  const tokenJson = await safeFetch(
+    tokenUrl,
+    {
       method: "POST",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
         Accept: "application/json",
-        "User-Agent": "PrismOar/1.0",
       },
       body: form.toString(),
-      redirect: "manual",
-      signal: tokenController.signal,
-    });
-    if (!tokenRes.ok) {
-      throw new Error(`OAuth token exchange failed (${tokenRes.status}).`);
-    }
-    tokenJson = (await tokenRes.json()) as Record<string, unknown>;
-  } finally {
-    clearTimeout(tokenTimer);
-  }
+      timeoutMs: 8_000,
+      fetchImpl,
+    },
+    async (tokenRes): Promise<Record<string, unknown>> => {
+      if (!tokenRes.ok) {
+        throw new Error(`OAuth token exchange failed (${tokenRes.status}).`);
+      }
+      return (await tokenRes.json()) as Record<string, unknown>;
+    },
+  );
 
   const accessToken =
     typeof tokenJson["access_token"] === "string" ? tokenJson["access_token"] : "";
@@ -377,27 +376,25 @@ export async function exchangeOAuthCode(
     throw new Error("OAuth provider returned no access token.");
   }
 
-  const infoController = new AbortController();
-  const infoTimer = setTimeout(() => infoController.abort(), 8000);
-  try {
-    const infoRes = await fetch(userInfoUrl.toString(), {
+  return safeFetch(
+    userInfoUrl,
+    {
       method: "GET",
       headers: {
         Authorization: `Bearer ${accessToken}`,
         Accept: "application/json",
-        "User-Agent": "PrismOar/1.0",
       },
-      redirect: "manual",
-      signal: infoController.signal,
-    });
-    if (!infoRes.ok) {
-      throw new Error(`OAuth profile fetch failed (${infoRes.status}).`);
-    }
-    const profileJson = (await infoRes.json()) as Record<string, unknown>;
-    return provider.mapProfile(profileJson);
-  } finally {
-    clearTimeout(infoTimer);
-  }
+      timeoutMs: 8_000,
+      fetchImpl,
+    },
+    async (infoRes): Promise<ExternalIdentity> => {
+      if (!infoRes.ok) {
+        throw new Error(`OAuth profile fetch failed (${infoRes.status}).`);
+      }
+      const profileJson = (await infoRes.json()) as Record<string, unknown>;
+      return provider.mapProfile(profileJson);
+    },
+  );
 }
 
 /**
