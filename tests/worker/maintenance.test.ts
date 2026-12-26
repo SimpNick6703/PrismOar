@@ -7,6 +7,7 @@ import { encryptWithAad } from "../../src/worker/crypto.js";
 import worker from "../../src/worker/index.js";
 import {
   computeBackoffMs,
+  expireExportedRepos,
   expireTransientRecords,
   flushAgedSyncedRows,
 } from "../../src/worker/maintenance.js";
@@ -557,5 +558,201 @@ describe("expired thread cleanup in maintenance", () => {
     } finally {
       testDb.close();
     }
+  });
+});
+
+interface RecordedQuery {
+  readonly sql: string;
+  readonly params: readonly unknown[];
+}
+
+function createMaintenanceMockDb(options: {
+  readonly lastSyncedSeq?: number;
+  readonly expiredRepos?: readonly string[];
+  readonly settings?: Readonly<Record<string, string>>;
+  readonly batchChanges?: readonly number[];
+}): {
+  readonly db: D1Database;
+  readonly prepared: RecordedQuery[];
+  readonly batches: Array<readonly RecordedQuery[]>;
+  readonly runs: RecordedQuery[];
+} {
+  const prepared: RecordedQuery[] = [];
+  const batches: Array<readonly RecordedQuery[]> = [];
+  const runs: RecordedQuery[] = [];
+
+  const db = {
+    prepare(sql: string) {
+      const makeBound = (params: readonly unknown[]) => {
+        const entry: RecordedQuery = { sql, params };
+        prepared.push(entry);
+        return {
+          __entry: entry,
+          async first<T>() {
+            if (sql.includes("FROM wal_sync_state")) {
+              return { last_synced_seq: options.lastSyncedSeq ?? 0 } as unknown as T;
+            }
+            if (sql.includes("FROM app_settings")) {
+              const key = String(params[0] ?? "");
+              const valueJson = options.settings?.[key];
+              if (valueJson === undefined) {
+                return null;
+              }
+              return { value_json: valueJson } as unknown as T;
+            }
+            return null;
+          },
+          async all<T>() {
+            if (sql.includes("FROM exported_repos")) {
+              return {
+                results: (options.expiredRepos ?? []).map((repo_name) => ({
+                  repo_name,
+                })) as unknown as T[],
+              };
+            }
+            return { results: [] as T[] };
+          },
+          async run() {
+            runs.push(entry);
+            return { success: true, meta: { changes: 1 } };
+          },
+        };
+      };
+      return {
+        ...makeBound([]),
+        bind(...params: unknown[]) {
+          return makeBound(params);
+        },
+      };
+    },
+    async batch(statements: ReadonlyArray<{ readonly __entry?: RecordedQuery }>) {
+      const entries = statements
+        .map((stmt) => stmt.__entry)
+        .filter((item): item is RecordedQuery => item !== undefined);
+      batches.push(entries);
+      return statements.map((_, idx) => ({
+        success: true,
+        results: [],
+        meta: { changes: options.batchChanges?.[idx] ?? 1 },
+      }));
+    },
+  } as unknown as D1Database;
+
+  return { db, prepared, batches, runs };
+}
+
+describe("bounded maintenance queries", () => {
+  it("bounds transient record deletes with clamped LIMIT subqueries while preserving atomic reservation reclamation", async () => {
+    const mock = createMaintenanceMockDb({});
+    await expireTransientRecords(mock.db, 1_700_000_000_000, 5_000);
+
+    expect(mock.batches).toHaveLength(1);
+    const statements = mock.batches[0] ?? [];
+    expect(statements).toHaveLength(4);
+
+    for (const stmt of statements) {
+      expect(stmt.sql).toContain("LIMIT ?2");
+      expect(stmt.params).toEqual([1_700_000_000_000, 1_000]);
+    }
+    expect(statements[0]?.sql).toContain("DELETE FROM oauth_states");
+    expect(statements[1]?.sql).toContain("DELETE FROM sessions");
+    expect(statements[2]?.sql).toContain("DELETE FROM byok_credentials");
+    expect(statements[3]?.sql).toContain("WHERE rowid IN");
+  });
+
+  it("bounds all 4 aged flush deletes and caps threads separately for cascade safety", async () => {
+    const mock = createMaintenanceMockDb({
+      lastSyncedSeq: 42,
+      batchChanges: [10, 20, 5, 2],
+    });
+    const nowMs = 1_700_000_000_000;
+    const flushed = await flushAgedSyncedRows(mock.db, 30, nowMs, "http", 500, 500);
+
+    expect(flushed).toBe(37);
+    expect(mock.batches).toHaveLength(1);
+    const statements = mock.batches[0] ?? [];
+    expect(statements).toHaveLength(4);
+
+    for (const stmt of statements) {
+      expect(stmt.sql).toContain("LIMIT ?3");
+    }
+    expect(statements[0]?.params[2]).toBe(500);
+    expect(statements[1]?.params[2]).toBe(500);
+    expect(statements[2]?.params[2]).toBe(500);
+    expect(statements[3]?.sql).toContain("DELETE FROM threads");
+    expect(statements[3]?.params[2]).toBe(50);
+  });
+
+  it("collapses expireExportedRepos into one parameterized IN (...) UPDATE", async () => {
+    const mock = createMaintenanceMockDb({
+      expiredRepos: ["repo-a", "repo-b", "repo-c"],
+    });
+    const updated = await expireExportedRepos(mock.db, 20, 1_700_000_000_000);
+
+    expect(updated).toBe(3);
+    expect(mock.batches).toHaveLength(0);
+    expect(mock.runs).toHaveLength(1);
+    expect(mock.runs[0]?.sql).toBe(
+      "UPDATE exported_repos SET status = 'expired' WHERE repo_name IN (?1, ?2, ?3)",
+    );
+    expect(mock.runs[0]?.params).toEqual(["repo-a", "repo-b", "repo-c"]);
+  });
+});
+
+describe("scheduled cron dispatch isolation", () => {
+  async function runScheduled(cron: string, db: D1Database): Promise<void> {
+    const tasks: Array<Promise<unknown>> = [];
+    const controller = {
+      cron,
+      scheduledTime: 1_700_000_000_000,
+      noRetry() {
+        return;
+      },
+    } as unknown as ScheduledController;
+    const ctx = {
+      waitUntil(promise: Promise<unknown>) {
+        tasks.push(promise);
+      },
+      passThroughOnException() {
+        return;
+      },
+    } as unknown as ExecutionContext;
+    await worker.scheduled(controller, { DB: db }, ctx);
+    await Promise.all(tasks);
+  }
+
+  it("runs only 5-minute transient cleanup on */5 * * * *", async () => {
+    const mock = createMaintenanceMockDb({
+      settings: {
+        "postgres_sync.mode": '"disabled"',
+      },
+    });
+    await runScheduled("*/5 * * * *", mock.db);
+
+    const allSql = mock.prepared.map((q) => q.sql).join("\n");
+    expect(allSql).toContain("DELETE FROM oauth_states");
+    expect(allSql).toContain("DELETE FROM sessions");
+    expect(allSql).not.toContain("FROM wal_sync_state");
+    expect(allSql).not.toContain("FROM exported_repos");
+    expect(mock.prepared.some((q) => q.params[0] === "postgres_sync.flush_after_days")).toBe(false);
+  });
+
+  it("runs only hourly flush and repo expiration on 0 * * * *", async () => {
+    const mock = createMaintenanceMockDb({
+      lastSyncedSeq: 15,
+      expiredRepos: ["repo-1"],
+      settings: {
+        "postgres_sync.flush_after_days": "30",
+      },
+    });
+    await runScheduled("0 * * * *", mock.db);
+
+    const allSql = mock.prepared.map((q) => q.sql).join("\n");
+    expect(allSql).toContain("DELETE FROM request_logs");
+    expect(allSql).toContain("UPDATE exported_repos SET status = 'expired' WHERE repo_name IN (?1)");
+    expect(allSql).not.toContain("DELETE FROM oauth_states");
+    expect(allSql).not.toContain("DELETE FROM sessions");
+    expect(mock.prepared.some((q) => q.params[0] === "postgres_sync.mode")).toBe(true);
+    expect(mock.prepared.some((q) => q.params[0] === "postgres_sync.http_endpoint")).toBe(false);
   });
 });

@@ -8,9 +8,11 @@ import {
   sanitizeTitle,
 } from "../../src/worker/titles.js";
 import {
+  buildThreadScopedFtsQuery,
   computeCompactionThreshold,
   estimateTokens,
   sanitizeFtsQuery,
+  searchTranscriptFts,
   shouldCompactOnPromptSend,
 } from "../../src/worker/compaction.js";
 
@@ -121,5 +123,68 @@ describe("compaction helpers", () => {
       '"cloudflare" "worker" "AND" "1102" "OR" "cpu"',
     );
     expect(sanitizeFtsQuery("!!!")).toBe("");
+  });
+
+  it("builds thread-scoped FTS5 MATCH queries and strips quotes from threadId", () => {
+    expect(buildThreadScopedFtsQuery("thr_abc-123", "worker timeout")).toBe(
+      'thread_id:"thr_abc-123" AND content_text:("worker" "timeout")',
+    );
+    expect(buildThreadScopedFtsQuery('thr_"quoted"', "timeout")).toBe(
+      'thread_id:"thr_quoted" AND content_text:("timeout")',
+    );
+    expect(buildThreadScopedFtsQuery("thr_1", "!!!")).toBe("");
+    expect(buildThreadScopedFtsQuery('  """  ', "timeout")).toBe("");
+  });
+
+  it("queries external-content messages_fts via rowid join and content-only bm25 weights", async () => {
+    const recorded: Array<{ sql: string; params: readonly unknown[] }> = [];
+    const mockDb = {
+      prepare(sql: string) {
+        return {
+          bind(...params: unknown[]) {
+            recorded.push({ sql, params });
+            return {
+              async all<T>() {
+                return {
+                  results: [
+                    {
+                      message_id: "msg_1",
+                      role: "user",
+                      snippet: "Investigating [timeout] errors",
+                      created_at: 1700000000000,
+                      rank: -1.25,
+                    },
+                  ] as unknown as T[],
+                };
+              },
+            };
+          },
+        };
+      },
+    } as unknown as D1Database;
+
+    const hits = await searchTranscriptFts(mockDb, "thr_abc-123", "timeout", 15);
+    expect(hits).toEqual([
+      {
+        messageId: "msg_1",
+        role: "user",
+        snippet: "Investigating [timeout] errors",
+        createdAt: 1700000000000,
+        rank: -1.25,
+      },
+    ]);
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0]?.sql).toContain("JOIN messages m ON m.rowid = messages_fts.rowid");
+    expect(recorded[0]?.sql).toContain("WHERE messages_fts MATCH ?1 AND m.thread_id = ?2");
+    expect(recorded[0]?.sql).toContain("bm25(messages_fts, 1.0, 0.0)");
+    expect(recorded[0]?.params).toEqual([
+      'thread_id:"thr_abc-123" AND content_text:("timeout")',
+      "thr_abc-123",
+      15,
+    ]);
+
+    const emptyHits = await searchTranscriptFts(mockDb, "thr_abc-123", "   ", 10);
+    expect(emptyHits).toEqual([]);
+    expect(recorded).toHaveLength(1);
   });
 });
