@@ -99,11 +99,11 @@ export async function syncWalBatch(
   return { syncedCount: rows.length };
 }
 
-const EXPIRED_RESERVATION_BATCH_LIMIT = 100;
+const EXPIRED_RESERVATION_BATCH_LIMIT = 50;
 
 /**
  * Cleans expired short-lived auth states, sessions, 15d BYOK keys, idempotency keys,
- * and stale credit reservations while reclaiming reserved_inr on credit_balances.
+ * and stale credit reservations while reclaiming reserved_inr on credit_balances atomically.
  */
 export async function expireTransientRecords(db: D1Database, nowMs = Date.now()): Promise<void> {
   await db.batch([
@@ -134,47 +134,34 @@ export async function expireTransientRecords(db: D1Database, nowMs = Date.now())
     return;
   }
 
-  const releaseResults = await db.batch(
-    rows.map((row) =>
-      db
-        .prepare(`UPDATE credit_reservations SET status = 'released' WHERE id = ?1 AND status = 'reserved'`)
-        .bind(row.id),
-    ),
-  );
-
-  const decrements = new Map<string, { readonly userId: string; readonly usageDate: string; amount: number }>();
-  for (let i = 0; i < rows.length; i += 1) {
-    const row = rows[i];
-    const res = releaseResults[i];
-    if (row === undefined || (res?.meta.changes ?? 0) !== 1) {
-      continue;
-    }
+  const releaseBatch: D1PreparedStatement[] = [];
+  for (const row of rows) {
     const est = Number.isFinite(row.estimated_inr) && row.estimated_inr > 0 ? row.estimated_inr : 0;
-    if (est <= 0) {
-      continue;
-    }
-    const key = `${row.user_id}:${row.usage_date}`;
-    const existing = decrements.get(key);
-    if (existing !== undefined) {
-      existing.amount += est;
-    } else {
-      decrements.set(key, { userId: row.user_id, usageDate: row.usage_date, amount: est });
-    }
-  }
-
-  if (decrements.size > 0) {
-    await db.batch(
-      Array.from(decrements.values()).map((entry) =>
+    if (est > 0) {
+      releaseBatch.push(
         db
           .prepare(
             `UPDATE credit_balances
-             SET reserved_inr = ROUND(MAX(0, reserved_inr - ?1), 4), updated_at = ?2
-             WHERE user_id = ?3 AND usage_date = ?4`,
+             SET reserved_inr = ROUND(MAX(0, reserved_inr - ?1), 4),
+                 updated_at = ?2
+             WHERE user_id = ?3
+               AND usage_date = ?4
+               AND EXISTS (
+                 SELECT 1 FROM credit_reservations
+                 WHERE id = ?5 AND status = 'reserved'
+               )`,
           )
-          .bind(entry.amount, nowMs, entry.userId, entry.usageDate),
-      ),
+          .bind(est, nowMs, row.user_id, row.usage_date, row.id),
+      );
+    }
+    releaseBatch.push(
+      db
+        .prepare(`UPDATE credit_reservations SET status = 'released' WHERE id = ?1 AND status = 'reserved'`)
+        .bind(row.id),
     );
   }
+
+  await db.batch(releaseBatch);
 }
 
 /**

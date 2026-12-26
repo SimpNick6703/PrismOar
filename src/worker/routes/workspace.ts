@@ -44,6 +44,50 @@ const MAX_ACTIVE_NODE_CONTEXT_CHARS = 500;
 const MAX_MODEL_ID_LENGTH = 128;
 const MODEL_ID_RE = /^[A-Za-z0-9._:/-]+$/;
 const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]+/g;
+const HOSTED_MODELS_CACHE_TTL_MS = 5 * 60_000;
+const MAX_HOSTED_MODELS_CACHE_ENTRIES = 16;
+
+interface HostedModelsCacheEntry {
+  readonly modelIds: ReadonlySet<string>;
+  readonly expiresAt: number;
+}
+
+const hostedModelsCache = new Map<string, HostedModelsCacheEntry>();
+
+/**
+ * Clears the in-memory hosted model allowlist cache (intended for deterministic tests).
+ */
+export function clearHostedModelsCache(): void {
+  hostedModelsCache.clear();
+}
+
+function getCachedHostedModelIds(baseUrl: string, nowMs: number): ReadonlySet<string> | null {
+  const entry = hostedModelsCache.get(baseUrl);
+  if (entry === undefined) {
+    return null;
+  }
+  if (entry.expiresAt <= nowMs) {
+    hostedModelsCache.delete(baseUrl);
+    return null;
+  }
+  return entry.modelIds;
+}
+
+function setCachedHostedModelIds(
+  baseUrl: string,
+  modelIds: readonly string[],
+  nowMs: number,
+): ReadonlySet<string> {
+  if (hostedModelsCache.size >= MAX_HOSTED_MODELS_CACHE_ENTRIES && !hostedModelsCache.has(baseUrl)) {
+    hostedModelsCache.clear();
+  }
+  const idSet = new Set<string>(modelIds);
+  hostedModelsCache.set(baseUrl, {
+    modelIds: idSet,
+    expiresAt: nowMs + HOSTED_MODELS_CACHE_TTL_MS,
+  });
+  return idSet;
+}
 
 function computeActualInr(totalTokens: number): number {
   const safeTokens = Number.isFinite(totalTokens) && totalTokens > 0 ? totalTokens : 0;
@@ -206,6 +250,11 @@ export function registerWorkspaceRoutes(
       const allModels = await fetchModels({ baseUrl: creds.baseUrl, apiKey: creds.apiKey });
       let models = filterChatModels(allModels, includeProvisioned);
       if (creds.source === "hosted") {
+        setCachedHostedModelIds(
+          creds.baseUrl,
+          models.map((model) => model.id),
+          Date.now(),
+        );
         const hostedAllowed = await getHostedAllowedModels(auth.db);
         if (hostedAllowed !== null) {
           const allowSet = new Set<string>(hostedAllowed);
@@ -719,20 +768,27 @@ export function registerWorkspaceRoutes(
               });
             }
           } else if (selectedModel !== creds.preferredModel) {
-            let allowedModels: readonly { readonly id: string }[];
-            try {
-              const allModels = await fetchModels({ baseUrl: creds.baseUrl, apiKey: creds.apiKey });
-              allowedModels = filterChatModels(allModels, false);
-            } catch {
-              return errorEnvelope({
-                requestId,
-                statusCode: 502,
-                responseCode: "MODELS_UPSTREAM_FAILED",
-                message: "Could not verify selected model against hosted allowlist.",
-                retryable: true,
-              });
+            let allowedModelIds = getCachedHostedModelIds(creds.baseUrl, now);
+            if (allowedModelIds === null) {
+              try {
+                const allModels = await fetchModels({ baseUrl: creds.baseUrl, apiKey: creds.apiKey });
+                const allowedModels = filterChatModels(allModels, false);
+                allowedModelIds = setCachedHostedModelIds(
+                  creds.baseUrl,
+                  allowedModels.map((model) => model.id),
+                  now,
+                );
+              } catch {
+                return errorEnvelope({
+                  requestId,
+                  statusCode: 502,
+                  responseCode: "MODELS_UPSTREAM_FAILED",
+                  message: "Could not verify selected model against hosted allowlist.",
+                  retryable: true,
+                });
+              }
             }
-            if (!allowedModels.some((model) => model.id === selectedModel)) {
+            if (!allowedModelIds.has(selectedModel)) {
               return errorEnvelope({
                 requestId,
                 statusCode: 403,
@@ -765,7 +821,7 @@ export function registerWorkspaceRoutes(
               retryable: false,
             });
           }
-          const [, reserveUpdate] = await auth.db.batch([
+          const reserveBatchResults = await auth.db.batch([
             auth.db
               .prepare(
                 `INSERT OR IGNORE INTO credit_balances (user_id, usage_date, spent_inr, reserved_inr, updated_at)
@@ -782,6 +838,7 @@ export function registerWorkspaceRoutes(
               )
               .bind(estimatedInr, now, auth.session.userId, usageDate, policy.dailyLimitInr),
           ]);
+          const reserveUpdate = reserveBatchResults.at(-1);
           if ((reserveUpdate?.meta.changes ?? 0) !== 1) {
             return errorEnvelope({
               requestId,
@@ -952,14 +1009,26 @@ export function registerWorkspaceRoutes(
             );
           }
 
-          let actualInr = 0;
-          const settleStmtIndex = reservationId !== null ? batchStmts.length : -1;
           if (reservationId !== null) {
             const mainTokens = Number.isFinite(completion.usage.totalTokens)
               ? Math.max(0, completion.usage.totalTokens)
               : 0;
-            actualInr = computeActualInr(mainTokens + auxiliaryTokensUsed);
+            const actualInr = computeActualInr(mainTokens + auxiliaryTokensUsed);
             batchStmts.push(
+              auth.db
+                .prepare(
+                  `UPDATE credit_balances
+                   SET reserved_inr = ROUND(MAX(0, reserved_inr - ?1), 4),
+                       spent_inr = ROUND(spent_inr + ?2, 4),
+                       updated_at = ?3
+                   WHERE user_id = ?4
+                     AND usage_date = ?5
+                     AND EXISTS (
+                       SELECT 1 FROM credit_reservations
+                       WHERE id = ?6 AND status = 'reserved'
+                     )`,
+                )
+                .bind(estimatedInr, actualInr, endNow, auth.session.userId, usageDate, reservationId),
               auth.db
                 .prepare(
                   `UPDATE credit_reservations
@@ -971,19 +1040,6 @@ export function registerWorkspaceRoutes(
           }
 
           const batchResults = await auth.db.batch(batchStmts);
-
-          if (settleStmtIndex >= 0 && (batchResults[settleStmtIndex]?.meta.changes ?? 0) === 1) {
-            await auth.db
-              .prepare(
-                `UPDATE credit_balances
-                 SET reserved_inr = ROUND(MAX(0, reserved_inr - ?1), 4),
-                     spent_inr = ROUND(spent_inr + ?2, 4),
-                     updated_at = ?3
-                 WHERE user_id = ?4 AND usage_date = ?5`,
-              )
-              .bind(estimatedInr, actualInr, endNow, auth.session.userId, usageDate)
-              .run();
-          }
 
           if (titleStmtIndex >= 0 && (batchResults[titleStmtIndex]?.meta.changes ?? 0) === 0) {
             const latestThread = await auth.db
@@ -1020,45 +1076,52 @@ export function registerWorkspaceRoutes(
             const errNow = Date.now();
             if (auxiliaryTokensUsed > 0) {
               const incurredInr = computeActualInr(auxiliaryTokensUsed);
-              const settleErrRes = await auth.db
-                .prepare(
-                  `UPDATE credit_reservations
-                   SET status = 'settled', actual_inr = ?1
-                   WHERE id = ?2 AND status = 'reserved'`,
-                )
-                .bind(incurredInr, reservationId)
-                .run();
-              if ((settleErrRes.meta.changes ?? 0) === 1) {
-                await auth.db
+              await auth.db.batch([
+                auth.db
                   .prepare(
                     `UPDATE credit_balances
                      SET reserved_inr = ROUND(MAX(0, reserved_inr - ?1), 4),
                          spent_inr = ROUND(spent_inr + ?2, 4),
                          updated_at = ?3
-                     WHERE user_id = ?4 AND usage_date = ?5`,
+                     WHERE user_id = ?4
+                       AND usage_date = ?5
+                       AND EXISTS (
+                         SELECT 1 FROM credit_reservations
+                         WHERE id = ?6 AND status = 'reserved'
+                       )`,
                   )
-                  .bind(estimatedInr, incurredInr, errNow, auth.session.userId, usageDate)
-                  .run();
-              }
+                  .bind(estimatedInr, incurredInr, errNow, auth.session.userId, usageDate, reservationId),
+                auth.db
+                  .prepare(
+                    `UPDATE credit_reservations
+                     SET status = 'settled', actual_inr = ?1
+                     WHERE id = ?2 AND status = 'reserved'`,
+                  )
+                  .bind(incurredInr, reservationId),
+              ]);
             } else {
-              const releaseRes = await auth.db
-                .prepare(
-                  `UPDATE credit_reservations
-                   SET status = 'released'
-                   WHERE id = ?1 AND status = 'reserved'`,
-                )
-                .bind(reservationId)
-                .run();
-              if ((releaseRes.meta.changes ?? 0) === 1) {
-                await auth.db
+              await auth.db.batch([
+                auth.db
                   .prepare(
                     `UPDATE credit_balances
-                     SET reserved_inr = ROUND(MAX(0, reserved_inr - ?1), 4), updated_at = ?2
-                     WHERE user_id = ?3 AND usage_date = ?4`,
+                     SET reserved_inr = ROUND(MAX(0, reserved_inr - ?1), 4),
+                         updated_at = ?2
+                     WHERE user_id = ?3
+                       AND usage_date = ?4
+                       AND EXISTS (
+                         SELECT 1 FROM credit_reservations
+                         WHERE id = ?5 AND status = 'reserved'
+                       )`,
                   )
-                  .bind(estimatedInr, errNow, auth.session.userId, usageDate)
-                  .run();
-              }
+                  .bind(estimatedInr, errNow, auth.session.userId, usageDate, reservationId),
+                auth.db
+                  .prepare(
+                    `UPDATE credit_reservations
+                     SET status = 'released'
+                     WHERE id = ?1 AND status = 'reserved'`,
+                  )
+                  .bind(reservationId),
+              ]);
             }
           }
           return errorEnvelope({

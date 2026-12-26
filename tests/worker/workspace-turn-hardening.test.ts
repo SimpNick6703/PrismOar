@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../../src/worker/crypto.js";
 import type { AppEnv } from "../../src/worker/env.js";
 import worker from "../../src/worker/index.js";
+import { clearHostedModelsCache } from "../../src/worker/routes/workspace.js";
 import { createSqliteD1Harness } from "./helpers/sqlite-d1.js";
 
 const BASE_URL = "https://prismoar.example.com";
@@ -85,6 +86,7 @@ function makeTurnRequest(
 }
 
 afterEach(() => {
+  clearHostedModelsCache();
   vi.restoreAllMocks();
 });
 
@@ -481,5 +483,97 @@ describe("workspace turn & model security hardening", () => {
     );
     expect(byokTurnRes.status).toBe(200);
     expect(completionCalls).toBe(1);
+  });
+
+  it("caches hosted serverless models across turns when ai.hosted_allowed_models is unset", async () => {
+    const harness = await createTestHarness();
+    let modelsCalls = 0;
+    let completionCalls = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/models")) {
+        modelsCalls += 1;
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: "sarvam-105b", type: "chat", access: "serverless", whitelisted: true, endpoints: ["/v2/chat/completions"] },
+              { id: "sarvam-m", type: "chat", access: "serverless", whitelisted: true, endpoints: ["/v2/chat/completions"] },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/chat/completions")) {
+        completionCalls += 1;
+        return new Response(
+          JSON.stringify({
+            model: "sarvam-m",
+            choices: [{ message: { content: "Cached model reply." }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const firstTurn = await worker.fetch(
+      makeTurnRequest(harness, { message: "first turn", model: "sarvam-m" }),
+      harness.env,
+    );
+    expect(firstTurn.status).toBe(200);
+    expect(modelsCalls).toBe(1);
+
+    const secondTurn = await worker.fetch(
+      makeTurnRequest(harness, { message: "second turn", model: "sarvam-m" }),
+      harness.env,
+    );
+    expect(secondTurn.status).toBe(200);
+    expect(modelsCalls).toBe(1);
+    expect(completionCalls).toBe(2);
+  });
+
+  it("atomically guards credit_balances when reservation was already released before settlement or error cleanup", async () => {
+    const harness = await createTestHarness();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/chat/completions")) {
+        // Simulate cron releasing the in-flight reservation while upstream is slow.
+        harness.sqlite
+          .prepare(`UPDATE credit_reservations SET status = 'released' WHERE user_id = ? AND status = 'reserved'`)
+          .run(harness.userId);
+        harness.sqlite
+          .prepare(`UPDATE credit_balances SET reserved_inr = 0 WHERE user_id = ?`)
+          .run(harness.userId);
+        return new Response(
+          JSON.stringify({
+            model: "sarvam-105b",
+            choices: [{ message: { content: "Late reply." }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 100, completion_tokens: 100, total_tokens: 200 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const res = await worker.fetch(
+      makeTurnRequest(harness, { message: "slow turn" }),
+      harness.env,
+    );
+    expect(res.status).toBe(200);
+
+    const bal = harness.sqlite
+      .prepare(`SELECT spent_inr, reserved_inr FROM credit_balances WHERE user_id = ?`)
+      .get(harness.userId) as { spent_inr: number; reserved_inr: number };
+    expect(bal.reserved_inr).toBe(0);
+    expect(bal.spent_inr).toBe(0);
+
+    const reservation = harness.sqlite
+      .prepare(`SELECT status FROM credit_reservations WHERE user_id = ?`)
+      .get(harness.userId) as { status: string };
+    expect(reservation.status).toBe("released");
   });
 });
