@@ -255,7 +255,7 @@ export function App(): ReactElement {
             className="health-pill"
             title={
               health.requestId !== null
-                ? `Request ID: ${health.requestId} (click to re-ping)`
+                ? `Request ID: ${health.requestId}${health.checkedAt !== null ? ` · checked ${health.checkedAt}` : ""} (click to re-ping)`
                 : "Click to re-ping /api/health"
             }
             onClick={() => void checkHealth()}
@@ -265,7 +265,7 @@ export function App(): ReactElement {
               {health.status === "loading"
                 ? "api: checking..."
                 : health.status === "ok"
-                  ? `api: ok${health.checkedAt !== null ? ` · checked ${health.checkedAt}` : ""}`
+                  ? "api: ok"
                   : "api: error"}
             </span>
           </button>
