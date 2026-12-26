@@ -8,6 +8,9 @@ interface WorkspaceViewProps {
   readonly activeBundle: CartridgeBundle;
   readonly onSelectBundle: (bundle: CartridgeBundle) => void;
   readonly signedIn?: boolean;
+  readonly initialThreadId?: string | null;
+  readonly pendingTopic?: string | null;
+  readonly onClearLaunchState?: () => void;
 }
 
 interface ThreadSummary {
@@ -70,6 +73,9 @@ export function WorkspaceView({
   activeBundle,
   onSelectBundle,
   signedIn = false,
+  initialThreadId = null,
+  pendingTopic = null,
+  onClearLaunchState,
 }: WorkspaceViewProps): ReactElement {
   const [selectedNodeId, setSelectedNodeId] = useState<string>(
     activeBundle.graph.nodes[0]?.id ?? "",
@@ -113,6 +119,25 @@ export function WorkspaceView({
     }
     void loadLiveWorkspace();
   }, [signedIn]);
+
+  useEffect(() => {
+    if (pendingTopic !== null && pendingTopic.trim().length > 0) {
+      setInput(pendingTopic);
+      setActiveThreadId(null);
+      setMessages([
+        {
+          id: `topic-${Date.now()}`,
+          role: "system",
+          text: `Ready to start your path on "${pendingTopic}". Press Send to begin.`,
+          createdAtMs: Date.now(),
+        },
+      ]);
+      onClearLaunchState?.();
+    } else if (signedIn && initialThreadId !== null) {
+      void handleOpenThread(initialThreadId);
+      onClearLaunchState?.();
+    }
+  }, [pendingTopic, initialThreadId, signedIn]);
 
   async function handleOpenThread(threadId: string): Promise<void> {
     const res = await apiFetch<{

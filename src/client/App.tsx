@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactElement } from "react";
 import type { ApiEnvelope } from "../shared/api-envelope.js";
 import type { CartridgeBundle } from "../shared/cartridge-schema.js";
 import { formatLocalTime } from "../shared/format-time.js";
-import { BlueprintLanding } from "./components/BlueprintLanding.js";
+import { BlueprintLanding, type RecentPathSummary } from "./components/BlueprintLanding.js";
 import { AdminConsole } from "./components/AdminConsole.js";
 import { CircuitMiniGame } from "./components/CircuitMiniGame.js";
 import { LegalPages } from "./components/LegalPages.js";
@@ -71,6 +71,9 @@ export function App(): ReactElement {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [starters, setStarters] = useState<readonly CartridgeBundle[]>([]);
   const [activeBundle, setActiveBundle] = useState<CartridgeBundle | null>(null);
+  const [recentPaths, setRecentPaths] = useState<readonly RecentPathSummary[]>([]);
+  const [pendingTopic, setPendingTopic] = useState<string | null>(null);
+  const [launchThreadId, setLaunchThreadId] = useState<string | null>(null);
   const [providers, setProviders] = useState<readonly AuthProviderInfo[]>([]);
   const [me, setMe] = useState<MePayload | null>(null);
   const [authMenuOpen, setAuthMenuOpen] = useState(false);
@@ -125,9 +128,22 @@ export function App(): ReactElement {
       }
       if (meRes.ok) {
         const meEnv = (await meRes.json()) as ApiEnvelope<MePayload>;
-        setMe(meEnv.success ? meEnv.data : null);
+        const activeMe = meEnv.success ? meEnv.data : null;
+        setMe(activeMe);
+        if (activeMe !== null) {
+          const thrRes = await fetch("/api/threads?limit=6");
+          if (thrRes.ok) {
+            const thrEnv = (await thrRes.json()) as ApiEnvelope<readonly RecentPathSummary[]>;
+            if (thrEnv.success && thrEnv.data !== null) {
+              setRecentPaths(thrEnv.data);
+            }
+          }
+        } else {
+          setRecentPaths([]);
+        }
       } else {
         setMe(null);
+        setRecentPaths([]);
       }
     } catch {
       setMe(null);
@@ -202,6 +218,24 @@ export function App(): ReactElement {
 
   function handleOpenStarter(bundle: CartridgeBundle): void {
     setActiveBundle(bundle);
+    setPendingTopic(null);
+    setLaunchThreadId(null);
+    navigate("workspace");
+  }
+
+  function handleStartCustomPath(topic: string, mode: CartridgeBundle["mode"]): void {
+    const match = starters.find((s) => s.mode === mode) ?? starters[0] ?? null;
+    if (match !== null) {
+      setActiveBundle(match);
+    }
+    setLaunchThreadId(null);
+    setPendingTopic(topic);
+    navigate("workspace");
+  }
+
+  function handleOpenRecentPath(threadId: string): void {
+    setPendingTopic(null);
+    setLaunchThreadId(threadId);
     navigate("workspace");
   }
 
@@ -346,6 +380,10 @@ export function App(): ReactElement {
         {route === "overview" && (
           <BlueprintLanding
             starters={starters}
+            signedIn={me !== null}
+            recentPaths={recentPaths}
+            onStartCustomPath={handleStartCustomPath}
+            onOpenRecentPath={handleOpenRecentPath}
             onOpenStarter={handleOpenStarter}
             onOpenDiff={() => navigate("diff")}
           />
@@ -356,6 +394,12 @@ export function App(): ReactElement {
             activeBundle={activeBundle}
             onSelectBundle={setActiveBundle}
             signedIn={me !== null}
+            initialThreadId={launchThreadId}
+            pendingTopic={pendingTopic}
+            onClearLaunchState={() => {
+              setPendingTopic(null);
+              setLaunchThreadId(null);
+            }}
           />
         )}
         {route === "workspace" && activeBundle === null && (

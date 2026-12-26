@@ -1,9 +1,21 @@
-import { useState, type ReactElement } from "react";
+import { useState, type FormEvent, type ReactElement } from "react";
 import type { CartridgeBundle } from "../../shared/cartridge-schema.js";
 import { normalizedEntropy } from "../../shared/entropy.js";
+import { formatLocalDateTime } from "../../shared/format-time.js";
+
+export interface RecentPathSummary {
+  readonly id: string;
+  readonly title: string;
+  readonly mode: string;
+  readonly lastActivityAt: number;
+}
 
 interface BlueprintLandingProps {
   readonly starters: readonly CartridgeBundle[];
+  readonly signedIn: boolean;
+  readonly recentPaths: readonly RecentPathSummary[];
+  readonly onStartCustomPath: (topic: string, mode: CartridgeBundle["mode"]) => void;
+  readonly onOpenRecentPath: (threadId: string) => void;
   readonly onOpenStarter: (bundle: CartridgeBundle) => void;
   readonly onOpenDiff: () => void;
 }
@@ -72,17 +84,32 @@ const CHECKPOINTS: readonly CheckpointStep[] = [
  */
 export function BlueprintLanding({
   starters,
+  signedIn,
+  recentPaths,
+  onStartCustomPath,
+  onOpenRecentPath,
   onOpenStarter,
   onOpenDiff,
 }: BlueprintLandingProps): ReactElement {
   const [weights, setWeights] = useState<readonly [number, number, number]>([55, 30, 15]);
   const [activeFileIdx, setActiveFileIdx] = useState(0);
   const [stepIdx, setStepIdx] = useState(1);
+  const [customTopic, setCustomTopic] = useState("");
+  const [customMode, setCustomMode] = useState<CartridgeBundle["mode"]>("guided_chat");
 
   const entropy = normalizedEntropy(weights);
   const totalWeight = weights.reduce((acc, w) => acc + w, 0) || 1;
   const activeFile = PREVIEW_FILES[activeFileIdx] ?? PREVIEW_FILES[0];
   const activeStep = CHECKPOINTS[stepIdx] ?? CHECKPOINTS[0];
+
+  function handleCustomSubmit(e: FormEvent): void {
+    e.preventDefault();
+    const trimmed = customTopic.trim();
+    if (trimmed.length === 0) {
+      return;
+    }
+    onStartCustomPath(trimmed, customMode);
+  }
 
   function updateWeight(idx: 0 | 1 | 2, value: number): void {
     setWeights((prev) => {
@@ -102,14 +129,44 @@ export function BlueprintLanding({
           <span className="eyebrow">Interactive Learning Workspace</span>
           <h1>Think in branches, not scrolling walls of chat.</h1>
           <p>
-            Learn outage debugging and system design step by step. Explore branching
-            decision paths, compare Markdown prompt edits with real split diffs, and
-            export clean documentation snapshots anytime.
+            Learn outage debugging and system design step by step. Type any topic
+            to start a new learning path, or pick one of the starter scenarios below.
           </p>
+          <form className="compose-row" style={{ marginBottom: "12px" }} onSubmit={handleCustomSubmit}>
+            <input
+              type="text"
+              className="text-input"
+              aria-label="What do you want to learn?"
+              value={customTopic}
+              onChange={(e) => setCustomTopic(e.target.value)}
+              placeholder="What do you want to learn? (e.g., Design a rate limiter, Debug Postgres locks)"
+            />
+            <button type="submit" className="btn btn-primary" disabled={customTopic.trim().length === 0}>
+              Start Learning Path
+            </button>
+          </form>
+          <div className="hero-actions" style={{ marginBottom: "16px" }}>
+            {(
+              [
+                ["guided_chat", "Guided Chat"],
+                ["diagnose", "Diagnose"],
+                ["quest", "Quest"],
+              ] as const
+            ).map(([modeId, modeLabel]) => (
+              <button
+                key={modeId}
+                type="button"
+                className={`btn btn-sm${customMode === modeId ? " btn-primary" : ""}`}
+                onClick={() => setCustomMode(modeId)}
+              >
+                {modeLabel}
+              </button>
+            ))}
+          </div>
           <div className="hero-actions">
             <button
               type="button"
-              className="btn btn-primary"
+              className="btn btn-sm"
               disabled={starters[0] === undefined}
               onClick={() => {
                 if (starters[0] !== undefined) {
@@ -119,12 +176,70 @@ export function BlueprintLanding({
             >
               Open Starter Workspace
             </button>
-            <button type="button" className="btn" onClick={onOpenDiff}>
+            <button type="button" className="btn btn-sm" onClick={onOpenDiff}>
               Try Split Diff Viewer
             </button>
           </div>
         </div>
       </header>
+
+      {signedIn && (
+        <>
+          <div className="section-title">
+            <h2>Your Recent Paths</h2>
+            <span className="section-sub">
+              {recentPaths.length > 0 ? "pick up where you left off" : "no saved paths yet — start one above"}
+            </span>
+          </div>
+          {recentPaths.length > 0 && (
+            <div className="tile-grid">
+              {recentPaths.slice(0, 6).map((path) => (
+                <div className="starter-card" key={path.id}>
+                  <div>
+                    <span className="tile-tag">{path.mode}</span>
+                    <h3>{path.title}</h3>
+                    <p className="starter-meta">{formatLocalDateTime(path.lastActivityAt)}</p>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => onOpenRecentPath(path.id)}
+                  >
+                    Continue Path
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+
+      <div className="section-title">
+        <h2>Starter Paths</h2>
+        <span className="section-sub">recommended starting points</span>
+      </div>
+
+      <div className="tile-grid">
+        {starters.map((bundle) => (
+          <div className="starter-card" key={bundle.id}>
+            <div>
+              <span className="tile-tag">{bundle.mode}</span>
+              <h3>{bundle.title}</h3>
+              <p className="starter-meta">
+                {bundle.graph.nodes.length} nodes · {bundle.graph.edges.length} edges ·{" "}
+                {bundle.files.length} text files
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => onOpenStarter(bundle)}
+            >
+              Launch in Workspace
+            </button>
+          </div>
+        ))}
+      </div>
 
       <div className="section-title">
         <h2>Interactive Blueprint Primitives</h2>
@@ -257,33 +372,6 @@ export function BlueprintLanding({
             </button>
           </div>
         </div>
-      </div>
-
-      <div className="section-title">
-        <h2>Starter Paths</h2>
-        <span className="section-sub">loaded from /starters/*.json</span>
-      </div>
-
-      <div className="tile-grid">
-        {starters.map((bundle) => (
-          <div className="starter-card" key={bundle.id}>
-            <div>
-              <span className="tile-tag">{bundle.mode}</span>
-              <h3>{bundle.title}</h3>
-              <p className="starter-meta">
-                {bundle.graph.nodes.length} nodes · {bundle.graph.edges.length} edges ·{" "}
-                {bundle.files.length} text files
-              </p>
-            </div>
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={() => onOpenStarter(bundle)}
-            >
-              Launch in Workspace
-            </button>
-          </div>
-        ))}
       </div>
     </section>
   );
