@@ -1,8 +1,54 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
+from pathlib import Path
+from typing import NotRequired, TypedDict
 
-from prism_tools.credits import evaluate_credit_policy, percent_used
+from prism_tools.credits import InMemoryCreditLedger, evaluate_credit_policy, percent_used
+from prism_tools.protocols import CreditLedger, CreditPolicy
+
+FIXTURE_PATH = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "schema-cases.json"
+
+
+class CreditPolicyCaseFixture(TypedDict):
+    name: str
+    dailyLimitInr: float
+    expiresAtIso: str
+    nowIso: str
+    allowed: bool
+    responseCode: NotRequired[str]
+
+
+def _load_credit_cases() -> list[CreditPolicyCaseFixture]:
+    parsed: object = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    assert isinstance(parsed, dict)
+    raw_cases = parsed["creditPolicyCases"]
+    assert isinstance(raw_cases, list)
+    cases: list[CreditPolicyCaseFixture] = []
+    for item in raw_cases:
+        assert isinstance(item, dict)
+        name = item["name"]
+        limit = item["dailyLimitInr"]
+        expires = item["expiresAtIso"]
+        now_iso = item["nowIso"]
+        allowed = item["allowed"]
+        assert isinstance(name, str)
+        assert isinstance(limit, (int, float)) and not isinstance(limit, bool)
+        assert isinstance(expires, str)
+        assert isinstance(now_iso, str)
+        assert isinstance(allowed, bool)
+        case: CreditPolicyCaseFixture = {
+            "name": name,
+            "dailyLimitInr": float(limit),
+            "expiresAtIso": expires,
+            "nowIso": now_iso,
+            "allowed": allowed,
+        }
+        if "responseCode" in item and isinstance(item["responseCode"], str):
+            case["responseCode"] = item["responseCode"]
+        cases.append(case)
+    return cases
 
 
 def test_credit_policy_fail_closed_and_percent_used() -> None:
@@ -13,6 +59,57 @@ def test_credit_policy_fail_closed_and_percent_used() -> None:
     assert evaluate_credit_policy(100.0, "2025-01-01T00:00:00Z", now) is False
     assert evaluate_credit_policy(100.0, "2026-12-31T23:59:00+05:30", now) is True
 
+    # Python booleans must not coerce to 1 / 0.
+    assert evaluate_credit_policy(True, "2026-12-31T23:59:00+05:30", now) is False
+    assert evaluate_credit_policy(False, "2026-12-31T23:59:00+05:30", now) is False
+    assert percent_used(True, 100.0) == 0.0
+    assert percent_used(25.0, True) == 100.0
+
     assert percent_used(25.0, 100.0) == 25.0
     assert percent_used(150.0, 100.0) == 100.0
     assert percent_used(10.0, 0.0) == 100.0
+
+
+def test_credit_policy_matches_shared_fixtures() -> None:
+    ledger: CreditLedger = InMemoryCreditLedger()
+    assert isinstance(ledger, CreditLedger)
+
+    for case in _load_credit_cases():
+        now = datetime.fromisoformat(case["nowIso"])
+        assert evaluate_credit_policy(case["dailyLimitInr"], case["expiresAtIso"], now) is case[
+            "allowed"
+        ], case["name"]
+
+        policy: CreditPolicy = {
+            "daily_limit_inr": case["dailyLimitInr"],
+            "expires_at_iso": case["expiresAtIso"],
+            "now": now,
+        }
+        check = ledger.evaluate_policy(policy)
+        assert check["allowed"] is case["allowed"], case["name"]
+        expected_code = case.get("responseCode")
+        if not case["allowed"] and expected_code is not None:
+            assert check.get("response_code") == expected_code, case["name"]
+
+
+def test_in_memory_credit_ledger_lifecycle() -> None:
+    ledger: CreditLedger = InMemoryCreditLedger()
+    policy: CreditPolicy = {
+        "daily_limit_inr": 100.0,
+        "expires_at_iso": "2026-12-31T23:59:00+05:30",
+        "now": datetime(2026, 12, 26, 10, 0, tzinfo=UTC),
+    }
+
+    r1 = ledger.reserve({"user_id": "usr_1", "estimated_inr": 60.0, "policy": policy})
+    assert r1["ok"] is True
+    reservation_id = r1.get("reservation_id")
+    assert reservation_id is not None
+
+    r2 = ledger.reserve({"user_id": "usr_1", "estimated_inr": 50.0, "policy": policy})
+    assert r2["ok"] is False
+    assert r2.get("response_code") == "DAILY_CREDIT_LIMIT_REACHED"
+
+    assert ledger.settle(reservation_id, 45.0) is True
+    assert ledger.settle(reservation_id, 45.0) is False
+    assert ledger.release(reservation_id) is False
+    assert abs(ledger.get_percent_used("usr_1", policy)["percent_used"] - 45.0) < 1e-6
