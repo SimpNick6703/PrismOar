@@ -38,5 +38,77 @@ describe("line-diff split viewer", () => {
     expect(result.changedCount).toBe(1);
     expect(result.rows.filter((r) => r.kind === "add")).toHaveLength(1);
     expect(result.rows.filter((r) => r.kind === "equal")).toHaveLength(5);
+    expect(result.rows[2]).toEqual({
+      kind: "add",
+      leftLine: null,
+      rightLine: 3,
+      leftText: "",
+      rightText: "inserted line",
+    });
+    expect(result.rows[3]).toEqual({
+      kind: "equal",
+      leftLine: 3,
+      rightLine: 4,
+      leftText: "line 3",
+      rightText: "line 3",
+    });
+  });
+
+  it("handles identical large inputs via prefix trimming with zero changes", () => {
+    const lines = Array.from({ length: 2000 }, (_, i) => `prompt line ${i + 1}`);
+    const text = lines.join("\n");
+    const result = computeSplitDiff(text, text, { hideUnchanged: false, contextLines: 2 });
+
+    expect(result.changedCount).toBe(0);
+    expect(result.rows).toHaveLength(2000);
+    expect(result.rows[0]?.leftLine).toBe(1);
+    expect(result.rows[1999]?.leftLine).toBe(2000);
+    expect(result.rows[1999]?.rightLine).toBe(2000);
+  });
+
+  it("preserves exact 1-based line numbers across bounded Myers path for 1,200-line scattered edits", () => {
+    const leftArr = Array.from({ length: 1200 }, (_, i) => `row-${i + 1}`);
+    const rightArr = [...leftArr];
+    // Edit near start and near end so trimmed middle slice exceeds 250,000 DP cells.
+    rightArr[10] = "row-11-edited";
+    rightArr.splice(600, 0, "row-inserted-mid");
+    rightArr[1190] = "row-1190-edited";
+
+    const start = performance.now();
+    const result = computeSplitDiff(leftArr.join("\n"), rightArr.join("\n"), {
+      hideUnchanged: false,
+      contextLines: 2,
+    });
+    const elapsedMs = performance.now() - start;
+
+    expect(result.changedCount).toBe(3);
+    expect(result.rows.filter((r) => r.kind === "change")).toHaveLength(2);
+    expect(result.rows.filter((r) => r.kind === "add")).toHaveLength(1);
+    expect(result.rows.filter((r) => r.kind === "equal")).toHaveLength(1198);
+    expect(result.rows[result.rows.length - 1]?.leftLine).toBe(1200);
+    expect(result.rows[result.rows.length - 1]?.rightLine).toBe(1201);
+    expect(elapsedMs).toBeLessThan(100);
+  });
+
+  it("falls back to bounded linear-space diff for 2,000 completely divergent lines", () => {
+    const leftText = Array.from({ length: 2000 }, (_, i) => `old-line-${i + 1}`).join("\n");
+    const rightText = Array.from({ length: 2000 }, (_, i) => `new-line-${i + 1}`).join("\n");
+
+    const start = performance.now();
+    const result = computeSplitDiff(leftText, rightText, { hideUnchanged: false, contextLines: 2 });
+    const elapsedMs = performance.now() - start;
+
+    expect(result.rows).toHaveLength(2000);
+    expect(result.changedCount).toBe(2000);
+    expect(result.rows[0]).toEqual({
+      kind: "change",
+      leftLine: 1,
+      rightLine: 1,
+      leftText: "old-line-1",
+      rightText: "new-line-1",
+    });
+    expect(result.rows[1999]?.leftLine).toBe(2000);
+    expect(result.rows[1999]?.rightLine).toBe(2000);
+    expect(elapsedMs).toBeLessThan(100);
   });
 });

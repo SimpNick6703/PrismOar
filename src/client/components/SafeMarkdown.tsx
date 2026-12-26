@@ -1,4 +1,4 @@
-import { type ReactElement, type ReactNode } from "react";
+import { memo, type ReactElement, type ReactNode } from "react";
 
 interface SafeMarkdownProps {
   readonly text: string;
@@ -52,7 +52,7 @@ function splitTableCells(line: string): string[] {
  * Lightweight XSS-safe Markdown renderer (zero dangerouslySetInnerHTML).
  * Formats headings, bold text, inline code, tables, bullet lists, ordered lists, and paragraphs.
  */
-export function SafeMarkdown({ text }: SafeMarkdownProps): ReactElement {
+export const SafeMarkdown = memo(function SafeMarkdown({ text }: SafeMarkdownProps): ReactElement {
   const normalized = text
     .replace(/\s+(#{2,3}\s+)/g, "\n$1")
     .replace(/\s+-\s+(?=\*\*|[A-Z0-9])/g, "\n- ");
@@ -186,4 +186,4 @@ export function SafeMarkdown({ text }: SafeMarkdownProps): ReactElement {
   flushLists("end");
 
   return <div className="md-prose">{blocks}</div>;
-}
+});

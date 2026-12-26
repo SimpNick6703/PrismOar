@@ -1,20 +1,42 @@
-import { useEffect, useState, type ReactElement } from "react";
+import {
+  Component,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ErrorInfo,
+  type ReactElement,
+  type ReactNode,
+} from "react";
 import type { ApiEnvelope } from "../shared/api-envelope.js";
 import type { CartridgeBundle } from "../shared/cartridge-schema.js";
 import { formatLocalTime } from "../shared/format-time.js";
 import { BlueprintLanding, type RecentPathSummary } from "./components/BlueprintLanding.js";
-import { AdminConsole } from "./components/AdminConsole.js";
 import { CircuitMiniGame } from "./components/CircuitMiniGame.js";
-import { LegalPages } from "./components/LegalPages.js";
-import { SettingsView } from "./components/SettingsView.js";
-import { SplitDiffDemo } from "./components/SplitDiffDemo.js";
-import { WorkspaceView } from "./components/WorkspaceView.js";
 import { readCookie } from "./api.js";
 
-type RouteTab = "overview" | "workspace" | "diff" | "settings" | "admin" | "privacy" | "terms";
+const AdminConsole = lazy(() =>
+  import("./components/AdminConsole.js").then((mod) => ({ default: mod.AdminConsole })),
+);
+const LegalPages = lazy(() =>
+  import("./components/LegalPages.js").then((mod) => ({ default: mod.LegalPages })),
+);
+const SettingsView = lazy(() =>
+  import("./components/SettingsView.js").then((mod) => ({ default: mod.SettingsView })),
+);
+const SplitDiffDemo = lazy(() =>
+  import("./components/SplitDiffDemo.js").then((mod) => ({ default: mod.SplitDiffDemo })),
+);
+const WorkspaceView = lazy(() =>
+  import("./components/WorkspaceView.js").then((mod) => ({ default: mod.WorkspaceView })),
+);
+
+export type RouteTab = "overview" | "workspace" | "diff" | "settings" | "admin" | "privacy" | "terms";
 
 interface HealthState {
-  readonly status: "loading" | "ok" | "error";
+  readonly status: "idle" | "loading" | "ok" | "error";
   readonly requestId: string | null;
   readonly checkedAt: string | null;
 }
@@ -45,6 +67,13 @@ const STARTER_PATHS: readonly string[] = [
   "/starters/auth-edge-security.json",
 ];
 
+/**
+ * Returns true for static legal routes served with zero Worker CPU.
+ */
+export function isStaticLegalRoute(route: RouteTab): boolean {
+  return route === "privacy" || route === "terms";
+}
+
 function initialRoute(): RouteTab {
   const path = window.location.pathname;
   if (path === "/privacy") return "privacy";
@@ -54,6 +83,55 @@ function initialRoute(): RouteTab {
   if (path === "/settings") return "settings";
   if (path === "/admin") return "admin";
   return "overview";
+}
+
+interface RouteErrorBoundaryProps {
+  readonly resetKey: string;
+  readonly children: ReactNode;
+}
+
+interface RouteErrorBoundaryState {
+  readonly hasError: boolean;
+}
+
+class RouteErrorBoundary extends Component<RouteErrorBoundaryProps, RouteErrorBoundaryState> {
+  public override state: RouteErrorBoundaryState = { hasError: false };
+
+  public static getDerivedStateFromError(): RouteErrorBoundaryState {
+    return { hasError: true };
+  }
+
+  public override componentDidUpdate(prevProps: RouteErrorBoundaryProps): void {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  public override componentDidCatch(_error: Error, _info: ErrorInfo): void {
+    // Handled gracefully by fallback UI.
+  }
+
+  public override render(): ReactNode {
+    if (this.state.hasError) {
+      return (
+        <div className="panel" role="alert">
+          <div className="panel-body">
+            <p className="starter-meta">
+              Could not load this view. A new deployment may be available or the network request failed.
+            </p>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => this.setState({ hasError: false })}
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 /**
@@ -72,85 +150,29 @@ export function App(): ReactElement {
   const [starters, setStarters] = useState<readonly CartridgeBundle[]>([]);
   const [activeBundle, setActiveBundle] = useState<CartridgeBundle | null>(null);
   const [recentPaths, setRecentPaths] = useState<readonly RecentPathSummary[]>([]);
+  const [threadsLoaded, setThreadsLoaded] = useState(false);
   const [pendingTopic, setPendingTopic] = useState<string | null>(null);
   const [launchThreadId, setLaunchThreadId] = useState<string | null>(null);
   const [providers, setProviders] = useState<readonly AuthProviderInfo[]>([]);
   const [me, setMe] = useState<MePayload | null>(null);
   const [authMenuOpen, setAuthMenuOpen] = useState(false);
-  const [health, setHealth] = useState<HealthState>({
-    status: "loading",
+  const [health, setHealth] = useState<HealthState>(() => ({
+    status: isStaticLegalRoute(initialRoute()) ? "idle" : "loading",
     requestId: null,
     checkedAt: null,
-  });
+  }));
+
+  const shellInitializedRef = useRef(false);
+  const providersLoadedRef = useRef(false);
+  const startersRequestedRef = useRef(false);
+  const recentThreadsRequestedRef = useRef(false);
+  const pendingModeRef = useRef<CartridgeBundle["mode"] | null>(null);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
 
-  useEffect(() => {
-    let active = true;
-    async function loadStarters(): Promise<void> {
-      try {
-        const responses = await Promise.all(
-          STARTER_PATHS.map(async (url) => {
-            const res = await fetch(url);
-            if (!res.ok) {
-              throw new Error(`Failed to fetch ${url}`);
-            }
-            return (await res.json()) as CartridgeBundle;
-          }),
-        );
-        if (active) {
-          setStarters(responses);
-          setActiveBundle((prev) => prev ?? responses[0] ?? null);
-        }
-      } catch {
-        // Leave starters empty if offline.
-      }
-    }
-    void loadStarters();
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  async function loadAuth(): Promise<void> {
-    try {
-      const [provRes, meRes] = await Promise.all([
-        fetch("/auth/providers"),
-        fetch("/api/me"),
-      ]);
-      if (provRes.ok) {
-        const provEnv = (await provRes.json()) as ApiEnvelope<readonly AuthProviderInfo[]>;
-        if (provEnv.success && provEnv.data !== null) {
-          setProviders(provEnv.data);
-        }
-      }
-      if (meRes.ok) {
-        const meEnv = (await meRes.json()) as ApiEnvelope<MePayload>;
-        const activeMe = meEnv.success ? meEnv.data : null;
-        setMe(activeMe);
-        if (activeMe !== null) {
-          const thrRes = await fetch("/api/threads?limit=6");
-          if (thrRes.ok) {
-            const thrEnv = (await thrRes.json()) as ApiEnvelope<readonly RecentPathSummary[]>;
-            if (thrEnv.success && thrEnv.data !== null) {
-              setRecentPaths(thrEnv.data);
-            }
-          }
-        } else {
-          setRecentPaths([]);
-        }
-      } else {
-        setMe(null);
-        setRecentPaths([]);
-      }
-    } catch {
-      setMe(null);
-    }
-  }
-
-  async function checkHealth(): Promise<void> {
+  const checkHealth = useCallback(async (): Promise<void> => {
     setHealth((prev) => ({ ...prev, status: "loading" }));
     try {
       const res = await fetch("/api/health");
@@ -167,12 +189,140 @@ export function App(): ReactElement {
         checkedAt: formatLocalTime(Date.now()),
       });
     }
-  }
+  }, []);
 
+  const refreshMe = useCallback(async (): Promise<MePayload | null> => {
+    try {
+      const meRes = await fetch("/api/me");
+      if (meRes.ok) {
+        const meEnv = (await meRes.json()) as ApiEnvelope<MePayload>;
+        const activeMe = meEnv.success ? meEnv.data : null;
+        setMe(activeMe);
+        if (activeMe === null) {
+          setRecentPaths([]);
+          setThreadsLoaded(false);
+          recentThreadsRequestedRef.current = false;
+        }
+        return activeMe;
+      }
+      setMe(null);
+      setRecentPaths([]);
+      setThreadsLoaded(false);
+      recentThreadsRequestedRef.current = false;
+      return null;
+    } catch {
+      setMe(null);
+      return null;
+    }
+  }, []);
+
+  const loadAuth = useCallback(async (): Promise<void> => {
+    try {
+      const shouldFetchProviders = !providersLoadedRef.current;
+      const [provRes, activeMe] = await Promise.all([
+        shouldFetchProviders ? fetch("/auth/providers") : Promise.resolve(null),
+        refreshMe(),
+      ]);
+      if (provRes !== null && provRes.ok) {
+        const provEnv = (await provRes.json()) as ApiEnvelope<readonly AuthProviderInfo[]>;
+        if (provEnv.success && provEnv.data !== null) {
+          setProviders(provEnv.data);
+          providersLoadedRef.current = true;
+        }
+      }
+      if (activeMe === null) {
+        setRecentPaths([]);
+        setThreadsLoaded(false);
+      }
+    } catch {
+      setMe(null);
+    }
+  }, [refreshMe]);
+
+  // Lazily initialize health and auth only on non-static routes.
   useEffect(() => {
+    if (isStaticLegalRoute(route) || shellInitializedRef.current) {
+      return;
+    }
+    shellInitializedRef.current = true;
     void checkHealth();
     void loadAuth();
-  }, []);
+  }, [route, checkHealth, loadAuth]);
+
+  // Fetch recent thread summaries only when signed in on the overview route.
+  useEffect(() => {
+    if (route !== "overview" || me === null || threadsLoaded || recentThreadsRequestedRef.current) {
+      return;
+    }
+    recentThreadsRequestedRef.current = true;
+    let active = true;
+    async function loadRecentPaths(): Promise<void> {
+      try {
+        const thrRes = await fetch("/api/threads?limit=6");
+        if (active && thrRes.ok) {
+          const thrEnv = (await thrRes.json()) as ApiEnvelope<readonly RecentPathSummary[]>;
+          if (thrEnv.success && thrEnv.data !== null) {
+            setRecentPaths(thrEnv.data);
+            setThreadsLoaded(true);
+            return;
+          }
+        }
+      } catch {
+        // Leave recent paths empty if offline.
+      }
+      if (active) {
+        recentThreadsRequestedRef.current = false;
+      }
+    }
+    void loadRecentPaths();
+    return () => {
+      active = false;
+    };
+  }, [route, me, threadsLoaded]);
+
+  // Lazily load starter cartridge bundles only when entering the workspace route.
+  useEffect(() => {
+    if (route !== "workspace" || startersRequestedRef.current) {
+      return;
+    }
+    startersRequestedRef.current = true;
+    let active = true;
+    async function loadStarters(): Promise<void> {
+      try {
+        const responses = await Promise.all(
+          STARTER_PATHS.map(async (url) => {
+            const res = await fetch(url);
+            if (!res.ok) {
+              throw new Error(`Failed to fetch ${url}`);
+            }
+            return (await res.json()) as CartridgeBundle;
+          }),
+        );
+        if (active) {
+          setStarters(responses);
+          const desiredMode = pendingModeRef.current;
+          pendingModeRef.current = null;
+          setActiveBundle((prev) => {
+            if (prev !== null) {
+              return prev;
+            }
+            if (desiredMode !== null) {
+              return responses.find((s) => s.mode === desiredMode) ?? responses[0] ?? null;
+            }
+            return responses[0] ?? null;
+          });
+        }
+      } catch {
+        if (active) {
+          startersRequestedRef.current = false;
+        }
+      }
+    }
+    void loadStarters();
+    return () => {
+      active = false;
+    };
+  }, [route]);
 
   useEffect(() => {
     if (!authMenuOpen) {
@@ -194,6 +344,9 @@ export function App(): ReactElement {
       headers: { "X-CSRF-Token": csrf },
     });
     setMe(null);
+    setRecentPaths([]);
+    setThreadsLoaded(false);
+    recentThreadsRequestedRef.current = false;
     setAuthMenuOpen(false);
     window.location.href = "/";
   }
@@ -206,7 +359,7 @@ export function App(): ReactElement {
       headers: { "X-CSRF-Token": csrf },
     });
     if (res.ok) {
-      await loadAuth();
+      await refreshMe();
     }
   }
 
@@ -216,17 +369,13 @@ export function App(): ReactElement {
     window.history.replaceState(null, "", nextPath);
   }
 
-  function handleOpenStarter(bundle: CartridgeBundle): void {
-    setActiveBundle(bundle);
-    setPendingTopic(null);
-    setLaunchThreadId(null);
-    navigate("workspace");
-  }
-
   function handleStartCustomPath(topic: string, mode: CartridgeBundle["mode"]): void {
     const match = starters.find((s) => s.mode === mode) ?? starters[0] ?? null;
     if (match !== null) {
       setActiveBundle(match);
+      pendingModeRef.current = null;
+    } else {
+      pendingModeRef.current = mode;
     }
     setLaunchThreadId(null);
     setPendingTopic(topic);
@@ -238,6 +387,17 @@ export function App(): ReactElement {
     setLaunchThreadId(threadId);
     navigate("workspace");
   }
+
+  const handleWorkspaceThreadsLoaded = useCallback((loaded: readonly RecentPathSummary[]): void => {
+    setRecentPaths(loaded.slice(0, 6));
+    setThreadsLoaded(true);
+    recentThreadsRequestedRef.current = true;
+  }, []);
+
+  const handleClearLaunchState = useCallback((): void => {
+    setPendingTopic(null);
+    setLaunchThreadId(null);
+  }, []);
 
   return (
     <div className="app-shell">
@@ -296,11 +456,13 @@ export function App(): ReactElement {
           >
             <span className={`health-dot${health.status === "error" ? " err" : ""}`} />
             <span>
-              {health.status === "loading"
-                ? "api: checking..."
-                : health.status === "ok"
-                  ? "api: ok"
-                  : "api: error"}
+              {health.status === "idle"
+                ? "api: check"
+                : health.status === "loading"
+                  ? "api: checking..."
+                  : health.status === "ok"
+                    ? "api: ok"
+                    : "api: error"}
             </span>
           </button>
 
@@ -317,7 +479,13 @@ export function App(): ReactElement {
               <button
                 type="button"
                 className="btn btn-sm btn-primary"
-                onClick={() => setAuthMenuOpen((prev) => !prev)}
+                onClick={() => {
+                  const nextOpen = !authMenuOpen;
+                  setAuthMenuOpen(nextOpen);
+                  if (nextOpen && !providersLoadedRef.current) {
+                    void loadAuth();
+                  }
+                }}
               >
                 Sign in
               </button>
@@ -379,39 +547,51 @@ export function App(): ReactElement {
       <main className={`main-container${route === "workspace" ? " workspace-wide" : ""}`}>
         {route === "overview" && (
           <BlueprintLanding
-            starters={starters}
             signedIn={me !== null}
             recentPaths={recentPaths}
             onStartCustomPath={handleStartCustomPath}
             onOpenRecentPath={handleOpenRecentPath}
-            onOpenStarter={handleOpenStarter}
             onOpenDiff={() => navigate("diff")}
           />
         )}
-        {route === "workspace" && activeBundle !== null && (
-          <WorkspaceView
-            starters={starters}
-            activeBundle={activeBundle}
-            onSelectBundle={setActiveBundle}
-            signedIn={me !== null}
-            initialThreadId={launchThreadId}
-            pendingTopic={pendingTopic}
-            onClearLaunchState={() => {
-              setPendingTopic(null);
-              setLaunchThreadId(null);
-            }}
-          />
+        {route !== "overview" && (
+          <RouteErrorBoundary resetKey={route}>
+            <Suspense
+              fallback={
+                <p className="starter-meta" role="status" aria-live="polite">
+                  Loading view...
+                </p>
+              }
+            >
+              {route === "workspace" && activeBundle !== null && (
+                <WorkspaceView
+                  starters={starters}
+                  activeBundle={activeBundle}
+                  onSelectBundle={setActiveBundle}
+                  signedIn={me !== null}
+                  initialThreadId={launchThreadId}
+                  pendingTopic={pendingTopic}
+                  onClearLaunchState={handleClearLaunchState}
+                  initialThreads={recentPaths}
+                  threadsLoaded={threadsLoaded}
+                  onThreadsLoaded={handleWorkspaceThreadsLoaded}
+                />
+              )}
+              {route === "workspace" && activeBundle === null && (
+                <p className="starter-meta" role="status" aria-live="polite">
+                  Loading starter bundles...
+                </p>
+              )}
+              {route === "diff" && <SplitDiffDemo />}
+              {route === "settings" && me !== null && (
+                <SettingsView userAuditLogEnabled={me.features?.userAuditLogEnabled !== false} />
+              )}
+              {route === "admin" && me?.effectiveRole === "admin" && <AdminConsole />}
+              {route === "privacy" && <LegalPages kind="privacy" />}
+              {route === "terms" && <LegalPages kind="terms" />}
+            </Suspense>
+          </RouteErrorBoundary>
         )}
-        {route === "workspace" && activeBundle === null && (
-          <p className="starter-meta">Loading starter bundles...</p>
-        )}
-        {route === "diff" && <SplitDiffDemo />}
-        {route === "settings" && me !== null && (
-          <SettingsView userAuditLogEnabled={me.features?.userAuditLogEnabled !== false} />
-        )}
-        {route === "admin" && me?.effectiveRole === "admin" && <AdminConsole />}
-        {route === "privacy" && <LegalPages kind="privacy" />}
-        {route === "terms" && <LegalPages kind="terms" />}
       </main>
 
       <footer className="footer">

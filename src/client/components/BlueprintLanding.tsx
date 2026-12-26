@@ -10,12 +10,10 @@ export interface RecentPathSummary {
 }
 
 interface BlueprintLandingProps {
-  readonly starters: readonly CartridgeBundle[];
   readonly signedIn: boolean;
   readonly recentPaths: readonly RecentPathSummary[];
   readonly onStartCustomPath: (topic: string, mode: CartridgeBundle["mode"]) => void;
   readonly onOpenRecentPath: (threadId: string) => void;
-  readonly onOpenStarter: (bundle: CartridgeBundle) => void;
   readonly onOpenDiff: () => void;
 }
 
