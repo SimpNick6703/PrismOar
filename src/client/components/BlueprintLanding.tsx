@@ -67,7 +67,8 @@ function buildSuggestions(
   recentPaths: readonly RecentPathSummary[],
   starters: readonly CartridgeBundle[],
 ): readonly LeanSuggestion[] {
-  if (recentPaths.length === 0) {
+  const latest = recentPaths[0];
+  if (latest === undefined) {
     if (starters.length > 0) {
       return starters.slice(0, 3).map((bundle) => ({
         key: `starter-bundle-${bundle.id}`,
@@ -80,7 +81,6 @@ function buildSuggestions(
     }
     return DEFAULT_STARTER_SUGGESTIONS;
   }
-  const latest = recentPaths[0]!;
   const second = recentPaths[1];
   const latestMode: CartridgeBundle["mode"] =
     latest.mode === "diagnose" || latest.mode === "quest" ? latest.mode : "guided_chat";

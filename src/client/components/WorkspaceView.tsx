@@ -16,6 +16,13 @@ import {
   buildStarterLearningMap,
   type LearningNode,
 } from "../../shared/learning-map.js";
+import {
+  parseArray,
+  parseBoolean,
+  parseFiniteNumber,
+  parseRecord,
+  parseString,
+} from "../../shared/runtime-guards.js";
 import { apiFetch, getSessionByokKey } from "../api.js";
 import {
   clampZoom,
@@ -59,6 +66,134 @@ interface CreditsSummary {
   readonly byokSaved: boolean;
 }
 
+interface ThreadDetailData {
+  readonly thread: { readonly id: string; readonly title: string };
+  readonly messages: ReadonlyArray<{
+    readonly id: string;
+    readonly role: string;
+    readonly contentText: string;
+    readonly createdAt: number;
+  }>;
+}
+
+interface TurnResponseData {
+  readonly title: string;
+  readonly assistantMessage: {
+    readonly id: string;
+    readonly contentText: string;
+    readonly createdAt: number;
+  };
+}
+
+interface TranscriptSearchHit {
+  readonly messageId: string;
+  readonly snippet: string;
+}
+
+function parseThreadSummary(value: unknown): ThreadSummary | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const title = parseString(rec["title"]);
+  const mode = parseString(rec["mode"]);
+  const lastActivityAt = parseFiniteNumber(rec["lastActivityAt"]);
+  if (id === null || title === null || mode === null || lastActivityAt === null) return null;
+  return { id, title, mode, lastActivityAt };
+}
+
+const parseThreadSummaries = parseArray(parseThreadSummary);
+
+function parseModelItem(value: unknown): WorkspaceModelItem | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  if (id === null) return null;
+  const rawDisplayName = rec["displayName"];
+  const rawContextLength = rec["contextLength"];
+  let displayName: string | undefined;
+  if (rawDisplayName !== undefined) {
+    const parsedName = parseString(rawDisplayName);
+    if (parsedName === null) return null;
+    displayName = parsedName;
+  }
+  let contextLength: number | undefined;
+  if (rawContextLength !== undefined) {
+    const parsedCtx = parseFiniteNumber(rawContextLength);
+    if (parsedCtx === null) return null;
+    contextLength = parsedCtx;
+  }
+  return { id, displayName, contextLength };
+}
+
+const parseModelItems = parseArray(parseModelItem);
+
+function parseModelsResponse(value: unknown): { readonly models: readonly WorkspaceModelItem[] } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const models = parseModelItems(rec["models"]);
+  if (models === null) return null;
+  return { models };
+}
+
+function parseCreditsSummary(value: unknown): CreditsSummary | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const percentUsed = parseFiniteNumber(rec["percentUsed"]);
+  const byokSaved = parseBoolean(rec["byokSaved"]);
+  if (percentUsed === null || byokSaved === null) return null;
+  return { percentUsed, byokSaved };
+}
+
+function parseThreadMessage(
+  value: unknown,
+): { readonly id: string; readonly role: string; readonly contentText: string; readonly createdAt: number } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const role = parseString(rec["role"]);
+  const contentText = parseString(rec["contentText"]);
+  const createdAt = parseFiniteNumber(rec["createdAt"]);
+  if (id === null || role === null || contentText === null || createdAt === null) return null;
+  return { id, role, contentText, createdAt };
+}
+
+const parseThreadMessages = parseArray(parseThreadMessage);
+
+function parseThreadDetail(value: unknown): ThreadDetailData | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const threadRec = parseRecord(rec["thread"]);
+  if (threadRec === null) return null;
+  const id = parseString(threadRec["id"]);
+  const title = parseString(threadRec["title"]);
+  const messages = parseThreadMessages(rec["messages"]);
+  if (id === null || title === null || messages === null) return null;
+  return { thread: { id, title }, messages };
+}
+
+function parseTurnResponse(value: unknown): TurnResponseData | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const title = parseString(rec["title"]);
+  const msgRec = parseRecord(rec["assistantMessage"]);
+  if (title === null || msgRec === null) return null;
+  const id = parseString(msgRec["id"]);
+  const contentText = parseString(msgRec["contentText"]);
+  const createdAt = parseFiniteNumber(msgRec["createdAt"]);
+  if (id === null || contentText === null || createdAt === null) return null;
+  return { title, assistantMessage: { id, contentText, createdAt } };
+}
+
+function parseTranscriptSearchHit(value: unknown): TranscriptSearchHit | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const messageId = parseString(rec["messageId"]);
+  const snippet = parseString(rec["snippet"]);
+  if (messageId === null || snippet === null) return null;
+  return { messageId, snippet };
+}
+
+const parseTranscriptSearchHits = parseArray(parseTranscriptSearchHit);
 function nodeStroke(kind: LearningNode["kind"], status: LearningNode["status"]): string {
   if (kind === "goal") return "var(--sage)";
   if (kind === "detour") return "var(--amber)";
@@ -159,9 +294,9 @@ export function WorkspaceView({
       const modelsPath = includeProvisioned ? "/api/models?includeProvisioned=true" : "/api/models";
       try {
         const [thrRes, modRes, credRes] = await Promise.all([
-          apiFetch<readonly ThreadSummary[]>("/api/threads"),
-          apiFetch<{ models: readonly WorkspaceModelItem[] }>(modelsPath),
-          apiFetch<CreditsSummary>("/api/me/credits"),
+          apiFetch("/api/threads", parseThreadSummaries),
+          apiFetch(modelsPath, parseModelsResponse),
+          apiFetch("/api/me/credits", parseCreditsSummary),
         ]);
         if (cancelled) {
           return;
@@ -413,10 +548,7 @@ export function WorkspaceView({
   }
 
   async function handleOpenThread(threadId: string): Promise<void> {
-    const res = await apiFetch<{
-      thread: { id: string; title: string };
-      messages: ReadonlyArray<{ id: string; role: string; contentText: string; createdAt: number }>;
-    }>(`/api/threads/${threadId}`);
+    const res = await apiFetch(`/api/threads/${threadId}`, parseThreadDetail);
     if (res.ok && res.envelope?.data) {
       setActiveThreadId(threadId);
       setUsingStarterPreview(false);
@@ -462,7 +594,7 @@ export function WorkspaceView({
   }
 
   async function refreshCredits(): Promise<void> {
-    const credRes = await apiFetch<CreditsSummary>("/api/me/credits");
+    const credRes = await apiFetch("/api/me/credits", parseCreditsSummary);
     if (credRes.ok && credRes.envelope?.data) {
       setCredits(credRes.envelope.data);
     }
@@ -497,15 +629,15 @@ export function WorkspaceView({
     try {
       let threadId = activeThreadId;
       if (threadId === null) {
-        const created = await apiFetch<ThreadSummary>("/api/threads", {
+        const created = await apiFetch("/api/threads", parseThreadSummary, {
           method: "POST",
           body: JSON.stringify({ mode: activeBundle.mode, starterId: activeBundle.id }),
         });
-        if (!created.ok || !created.envelope?.data) {
+        const createdThread = created.envelope?.data ?? null;
+        if (!created.ok || createdThread === null) {
           setWorkspaceError(created.envelope?.message ?? "Could not create thread.");
           return;
         }
-        const createdThread = created.envelope.data;
         threadId = createdThread.id;
         setActiveThreadId(threadId);
         setActiveTopicTitle(trimmed.slice(0, 48));
@@ -518,10 +650,7 @@ export function WorkspaceView({
       setInput("");
       const chosenMeta = models.find((m) => m.id === selectedModel);
       const activeNode = learningMap.nodes.find((n) => n.id === selectedNodeId);
-      const turnRes = await apiFetch<{
-        title: string;
-        assistantMessage: { id: string; contentText: string; createdAt: number };
-      }>(`/api/threads/${threadId}/turn`, {
+      const turnRes = await apiFetch(`/api/threads/${threadId}/turn`, parseTurnResponse, {
         method: "POST",
         body: JSON.stringify({
           message: trimmed,
@@ -566,8 +695,9 @@ export function WorkspaceView({
       setSearchNote("Open a saved thread first.");
       return;
     }
-    const res = await apiFetch<ReadonlyArray<{ messageId: string; snippet: string }>>(
+    const res = await apiFetch(
       `/api/threads/${activeThreadId}/transcript/search?q=${encodeURIComponent(searchQuery.trim())}`,
+      parseTranscriptSearchHits,
     );
     if (res.ok && res.envelope?.data) {
       setSearchNote(`${res.envelope.data.length} match(es)`);

@@ -1,5 +1,6 @@
 import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope, type ApiEnvelope } from "../../shared/api-envelope.js";
+import { parseRecord } from "../../shared/runtime-guards.js";
 import { writeAuditLog, queryAuditLogs } from "../audit.js";
 import {
   COMPACTION_PRECHECK_SQL,
@@ -268,13 +269,13 @@ function parseJsonRecord(rawText: string): Record<string, unknown> | null {
   }
 }
 
-async function runWithOptionalIdempotency<TData>(
+async function runWithOptionalIdempotency(
   c: AppContext,
   db: D1Database,
   userId: string,
   scope: string,
   payloadJson: string,
-  handler: () => Promise<ApiEnvelope<TData>>,
+  handler: () => Promise<ApiEnvelope<unknown>>,
 ): Promise<Response> {
   const rawKey = (c.req.header("Idempotency-Key") ?? "").trim();
   if (rawKey.length === 0) {
@@ -282,7 +283,7 @@ async function runWithOptionalIdempotency<TData>(
     return jsonResponse(envelope.requestId, envelope);
   }
   const store = new D1IdempotencyStore(db);
-  const result = await withIdempotency(
+  const result = await withIdempotency<unknown>(
     store,
     {
       scope,
@@ -290,6 +291,7 @@ async function runWithOptionalIdempotency<TData>(
       key: rawKey,
       payloadJson,
     },
+    parseRecord,
     handler,
   );
   return jsonResponse(result.envelope.requestId, result.envelope);

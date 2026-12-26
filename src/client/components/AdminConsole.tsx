@@ -1,6 +1,14 @@
 import { useEffect, useState, type FormEvent, type ReactElement } from "react";
 import { formatLocalDateTime } from "../../shared/format-time.js";
 import { computeSplitDiff } from "../../shared/line-diff.js";
+import {
+  isNullableString,
+  parseArray,
+  parseBoolean,
+  parseFiniteNumber,
+  parseRecord,
+  parseString,
+} from "../../shared/runtime-guards.js";
 import { apiFetch } from "../api.js";
 import { FormField } from "./FormField.js";
 
@@ -56,6 +64,187 @@ interface AdminAllowRow {
   readonly note: string | null;
 }
 
+function parsePromptRow(value: unknown): PromptRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const slug = parseString(rec["slug"]);
+  const title = parseString(rec["title"]);
+  const activeVersionId = rec["active_version_id"];
+  if (slug === null || title === null || !isNullableString(activeVersionId)) return null;
+  return { slug, title, active_version_id: activeVersionId };
+}
+
+const parsePromptRows = parseArray(parsePromptRow);
+
+function parsePromptVersionRow(value: unknown): PromptVersionRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const versionNumber = parseFiniteNumber(rec["version_number"]);
+  const contentMd = parseString(rec["content_md"]);
+  const status = parseString(rec["status"]);
+  const createdAt = parseFiniteNumber(rec["created_at"]);
+  if (
+    id === null ||
+    versionNumber === null ||
+    contentMd === null ||
+    status === null ||
+    createdAt === null
+  ) {
+    return null;
+  }
+  return {
+    id,
+    version_number: versionNumber,
+    content_md: contentMd,
+    status,
+    created_at: createdAt,
+  };
+}
+
+const parsePromptVersionRows = parseArray(parsePromptVersionRow);
+
+function parsePromptDetail(
+  value: unknown,
+): { readonly prompt: PromptRow; readonly versions: readonly PromptVersionRow[] } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const prompt = parsePromptRow(rec["prompt"]);
+  const versions = parsePromptVersionRows(rec["versions"]);
+  if (prompt === null || versions === null) return null;
+  return { prompt, versions };
+}
+
+function parseSettingRow(value: unknown): SettingRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const key = parseString(rec["key"]);
+  const valueJson = parseString(rec["value_json"]);
+  const description = rec["description"];
+  if (key === null || valueJson === null || !isNullableString(description)) return null;
+  return { key, value_json: valueJson, description };
+}
+
+const parseSettingRows = parseArray(parseSettingRow);
+
+function parseSecretRow(value: unknown): SecretRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const key = parseString(rec["key"]);
+  const last4 = rec["last4"];
+  const isProtected = parseBoolean(rec["protected"]);
+  if (key === null || !isNullableString(last4) || isProtected === null) return null;
+  return { key, last4, protected: isProtected };
+}
+
+const parseSecretRows = parseArray(parseSecretRow);
+
+function parseOtlpRow(value: unknown): OtlpRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const name = parseString(rec["name"]);
+  const enabled = parseBoolean(rec["enabled"]);
+  const endpointUrl = parseString(rec["endpointUrl"]);
+  const authHeaderName = parseString(rec["authHeaderName"]);
+  const hasAuth = parseBoolean(rec["hasAuth"]);
+  if (
+    id === null ||
+    name === null ||
+    enabled === null ||
+    endpointUrl === null ||
+    authHeaderName === null ||
+    hasAuth === null
+  ) {
+    return null;
+  }
+  return { id, name, enabled, endpointUrl, authHeaderName, hasAuth };
+}
+
+const parseOtlpRows = parseArray(parseOtlpRow);
+
+function parseAuditRow(value: unknown): AuditRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const actorDisplay = parseString(rec["actorDisplay"]);
+  const action = parseString(rec["action"]);
+  const summary = parseString(rec["summary"]);
+  const requestId = rec["requestId"];
+  const createdAt = parseFiniteNumber(rec["createdAt"]);
+  if (
+    id === null ||
+    actorDisplay === null ||
+    action === null ||
+    summary === null ||
+    !isNullableString(requestId) ||
+    createdAt === null
+  ) {
+    return null;
+  }
+  return { id, actorDisplay, action, summary, requestId, createdAt };
+}
+
+const parseAuditRows = parseArray(parseAuditRow);
+
+function parseAdminAllowRow(value: unknown): AdminAllowRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const provider = parseString(rec["provider"]);
+  const providerUserId = parseString(rec["provider_user_id"]);
+  const note = rec["note"];
+  if (provider === null || providerUserId === null || !isNullableString(note)) return null;
+  return { provider, provider_user_id: providerUserId, note };
+}
+
+const parseAdminAllowRows = parseArray(parseAdminAllowRow);
+
+function parseVersionNumberResult(value: unknown): { readonly versionNumber: number } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const versionNumber = parseFiniteNumber(rec["versionNumber"]);
+  if (versionNumber === null) return null;
+  return { versionNumber };
+}
+
+function parseUpdatedResult(value: unknown): { readonly updated: boolean } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const updated = parseBoolean(rec["updated"]);
+  if (updated === null) return null;
+  return { updated };
+}
+
+function parseLast4Result(value: unknown): { readonly last4: string } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const last4 = parseString(rec["last4"]);
+  if (last4 === null) return null;
+  return { last4 };
+}
+
+function parseOtlpTestResult(value: unknown): { readonly ok: boolean; readonly error?: string } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const ok = parseBoolean(rec["ok"]);
+  if (ok === null) return null;
+  const rawError = rec["error"];
+  if (rawError === undefined) {
+    return { ok };
+  }
+  const error = parseString(rawError);
+  if (error === null) return null;
+  return { ok, error };
+}
+
+function parseAddedResult(value: unknown): { readonly added: boolean } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const added = parseBoolean(rec["added"]);
+  if (added === null) return null;
+  return { added };
+}
+
 /**
  * Admin Console wired to server-protected /api/admin/* endpoints.
  * Automatically receives 403 when previewing in "View As User" mode.
@@ -85,35 +274,33 @@ export function AdminConsole(): ReactElement {
 
   async function loadTab(next: AdminTab): Promise<void> {
     if (next === "prompts") {
-      const res = await apiFetch<readonly PromptRow[]>("/api/admin/prompts");
+      const res = await apiFetch("/api/admin/prompts", parsePromptRows);
       if (res.ok && res.envelope?.data) {
         setPrompts(res.envelope.data);
         const firstSlug = selectedSlug || res.envelope.data[0]?.slug || "";
         if (firstSlug.length > 0) void loadPromptDetail(firstSlug);
       }
     } else if (next === "settings") {
-      const res = await apiFetch<readonly SettingRow[]>("/api/admin/settings");
+      const res = await apiFetch("/api/admin/settings", parseSettingRows);
       if (res.ok && res.envelope?.data) setSettings(res.envelope.data);
     } else if (next === "secrets") {
-      const res = await apiFetch<readonly SecretRow[]>("/api/admin/secrets");
+      const res = await apiFetch("/api/admin/secrets", parseSecretRows);
       if (res.ok && res.envelope?.data) setSecrets(res.envelope.data);
     } else if (next === "otlp") {
-      const res = await apiFetch<readonly OtlpRow[]>("/api/admin/observability/destinations");
+      const res = await apiFetch("/api/admin/observability/destinations", parseOtlpRows);
       if (res.ok && res.envelope?.data) setOtlp(res.envelope.data);
     } else if (next === "audit") {
-      const res = await apiFetch<readonly AuditRow[]>("/api/admin/audit-logs");
+      const res = await apiFetch("/api/admin/audit-logs", parseAuditRows);
       if (res.ok && res.envelope?.data) setAuditLogs(res.envelope.data);
     } else if (next === "admins") {
-      const res = await apiFetch<readonly AdminAllowRow[]>("/api/admin/admins");
+      const res = await apiFetch("/api/admin/admins", parseAdminAllowRows);
       if (res.ok && res.envelope?.data) setAdmins(res.envelope.data);
     }
   }
 
   async function loadPromptDetail(slug: string): Promise<void> {
     setSelectedSlug(slug);
-    const res = await apiFetch<{ prompt: PromptRow; versions: readonly PromptVersionRow[] }>(
-      `/api/admin/prompts/${slug}`,
-    );
+    const res = await apiFetch(`/api/admin/prompts/${slug}`, parsePromptDetail);
     if (res.ok && res.envelope?.data) {
       setVersions(res.envelope.data.versions);
       setDraftMd(res.envelope.data.versions[0]?.content_md ?? "");
@@ -127,8 +314,9 @@ export function AdminConsole(): ReactElement {
   async function handlePublishPrompt(e: FormEvent): Promise<void> {
     e.preventDefault();
     if (selectedSlug.length === 0) return;
-    const res = await apiFetch<{ versionNumber: number }>(
+    const res = await apiFetch(
       `/api/admin/prompts/${selectedSlug}/versions`,
+      parseVersionNumberResult,
       {
         method: "POST",
         body: JSON.stringify({ contentMd: draftMd, changeSummary, publish: true }),
@@ -146,7 +334,7 @@ export function AdminConsole(): ReactElement {
   async function handleUpdateSetting(key: string, rawJson: string): Promise<void> {
     try {
       const parsed: unknown = JSON.parse(rawJson);
-      const res = await apiFetch<{ updated: boolean }>(`/api/admin/settings/${key}`, {
+      const res = await apiFetch(`/api/admin/settings/${key}`, parseUpdatedResult, {
         method: "PATCH",
         body: JSON.stringify({ value: parsed }),
       });
@@ -159,7 +347,7 @@ export function AdminConsole(): ReactElement {
 
   async function handleUpsertSecret(e: FormEvent): Promise<void> {
     e.preventDefault();
-    const res = await apiFetch<{ last4: string }>(`/api/admin/secrets/${secretKey.trim()}`, {
+    const res = await apiFetch(`/api/admin/secrets/${secretKey.trim()}`, parseLast4Result, {
       method: "PUT",
       body: JSON.stringify({ value: secretVal }),
     });
@@ -175,7 +363,7 @@ export function AdminConsole(): ReactElement {
 
   async function handleAddOtlp(e: FormEvent): Promise<void> {
     e.preventDefault();
-    const res = await apiFetch<OtlpRow>("/api/admin/observability/destinations", {
+    const res = await apiFetch("/api/admin/observability/destinations", parseOtlpRow, {
       method: "POST",
       body: JSON.stringify({
         name: otlpName,
@@ -196,8 +384,9 @@ export function AdminConsole(): ReactElement {
   }
 
   async function handleTestOtlp(id: string): Promise<void> {
-    const res = await apiFetch<{ ok: boolean; error?: string }>(
+    const res = await apiFetch(
       `/api/admin/observability/destinations/${id}/test`,
+      parseOtlpTestResult,
       { method: "POST" },
     );
     setStatus(res.envelope?.data?.ok ? "Test span delivered." : (res.envelope?.data?.error ?? "Test failed."));
@@ -205,7 +394,7 @@ export function AdminConsole(): ReactElement {
 
   async function handleLookupDebug(e: FormEvent): Promise<void> {
     e.preventDefault();
-    const res = await apiFetch<Record<string, unknown>>(`/api/admin/debug/${debugId.trim()}`);
+    const res = await apiFetch(`/api/admin/debug/${debugId.trim()}`, parseRecord);
     setDebugJson(
       res.ok && res.envelope?.data ? JSON.stringify(res.envelope.data, null, 2) : (res.envelope?.message ?? "Not found."),
     );
@@ -213,7 +402,7 @@ export function AdminConsole(): ReactElement {
 
   async function handleAddAdmin(e: FormEvent): Promise<void> {
     e.preventDefault();
-    const res = await apiFetch<{ added: boolean }>("/api/admin/admins", {
+    const res = await apiFetch("/api/admin/admins", parseAddedResult, {
       method: "POST",
       body: JSON.stringify({ provider: newAdminProv, providerUserId: newAdminId }),
     });

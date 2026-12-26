@@ -1,4 +1,13 @@
-import { errorEnvelope, type ApiEnvelope, type ApiErrorDetail, type ApiScalar } from "../shared/api-envelope.js";
+import { errorEnvelope, type ApiEnvelope, type ApiErrorDetail } from "../shared/api-envelope.js";
+import {
+  parseApiEnvelope,
+  parseApiErrorDetail,
+  parseBoolean,
+  parseFiniteNumber,
+  parseRecord,
+  parseString,
+  type Parser,
+} from "../shared/runtime-guards.js";
 import { sha256Hex } from "./crypto.js";
 
 export type IdempotencyState = "in_progress" | "completed" | "failed_retryable";
@@ -36,43 +45,6 @@ export interface IdempotencyStore {
 const DEFAULT_LEASE_MS = 60_000;
 const DEFAULT_TTL_MS = 86_400_000;
 
-function isApiScalar(value: unknown): value is ApiScalar {
-  return (
-    value === null ||
-    typeof value === "string" ||
-    typeof value === "number" ||
-    typeof value === "boolean"
-  );
-}
-
-function parseApiErrorDetail(value: unknown): ApiErrorDetail | null | undefined {
-  if (value === null) {
-    return null;
-  }
-  if (typeof value !== "object" || Array.isArray(value)) {
-    return undefined;
-  }
-  const rec = value as Record<string, unknown>;
-  if (typeof rec["code"] !== "string" || typeof rec["retryable"] !== "boolean") {
-    return undefined;
-  }
-  if (rec["details"] === undefined) {
-    return { code: rec["code"], retryable: rec["retryable"] };
-  }
-  if (typeof rec["details"] !== "object" || rec["details"] === null || Array.isArray(rec["details"])) {
-    return undefined;
-  }
-  const detailsRec = rec["details"] as Record<string, unknown>;
-  const details: Record<string, ApiScalar> = {};
-  for (const [k, v] of Object.entries(detailsRec)) {
-    if (!isApiScalar(v)) {
-      return undefined;
-    }
-    details[k] = v;
-  }
-  return { code: rec["code"], retryable: rec["retryable"], details };
-}
-
 function parseStoredEnvelope(raw: string | null): ApiEnvelope<unknown> | null {
   if (raw === null || raw.length === 0) {
     return null;
@@ -83,34 +55,41 @@ function parseStoredEnvelope(raw: string | null): ApiEnvelope<unknown> | null {
   } catch {
     return null;
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+  const rec = parseRecord(parsed);
+  if (rec === null || !("data" in rec) || !("error" in rec)) {
     return null;
   }
-  const rec = parsed as Record<string, unknown>;
+  const success = parseBoolean(rec["success"]);
+  const statusCode = parseFiniteNumber(rec["statusCode"]);
+  const responseCode = parseString(rec["responseCode"]);
+  const message = parseString(rec["message"]);
+  const requestId = parseString(rec["requestId"]);
+  const timestamp = parseString(rec["timestamp"]);
   if (
-    typeof rec["success"] !== "boolean" ||
-    typeof rec["statusCode"] !== "number" ||
-    !Number.isFinite(rec["statusCode"]) ||
-    typeof rec["responseCode"] !== "string" ||
-    typeof rec["message"] !== "string" ||
-    typeof rec["requestId"] !== "string" ||
-    typeof rec["timestamp"] !== "string" ||
-    !("data" in rec) ||
-    !("error" in rec)
+    success === null ||
+    statusCode === null ||
+    responseCode === null ||
+    message === null ||
+    requestId === null ||
+    timestamp === null
   ) {
     return null;
   }
-  const errorDetail = parseApiErrorDetail(rec["error"]);
-  if (errorDetail === undefined) {
-    return null;
+  const rawError = rec["error"];
+  let errorDetail: ApiErrorDetail | null = null;
+  if (rawError !== null) {
+    errorDetail = parseApiErrorDetail(rawError);
+    if (errorDetail === null) {
+      return null;
+    }
   }
   return {
-    success: rec["success"],
-    statusCode: rec["statusCode"],
-    responseCode: rec["responseCode"],
-    message: rec["message"],
-    requestId: rec["requestId"],
-    timestamp: rec["timestamp"],
+    success,
+    statusCode,
+    responseCode,
+    message,
+    requestId,
+    timestamp,
     data: rec["data"],
     error: errorDetail,
   };
@@ -330,16 +309,17 @@ export interface WithIdempotencyResult<TData> {
 
 /**
  * Executes a mutating handler at most once per (scope, userId, key) and replays
- * the stored ApiEnvelope on identical retries.
+ * the stored ApiEnvelope on identical retries after validating its runtime shape.
  *
  * Example:
  * ```ts
- * const result = await withIdempotency(store, input, async () => okEnvelope(...));
+ * const result = await withIdempotency(store, input, parseReply, async () => okEnvelope(...));
  * ```
  */
 export async function withIdempotency<TData>(
   store: IdempotencyStore,
   input: WithIdempotencyInput,
+  parseData: Parser<TData>,
   handler: () => Promise<ApiEnvelope<TData>>,
 ): Promise<WithIdempotencyResult<TData>> {
   const nowMs = input.nowMs ?? Date.now();
@@ -354,9 +334,22 @@ export async function withIdempotency<TData>(
   });
 
   if (claim.kind === "replay") {
+    const validated = parseApiEnvelope(claim.envelope, parseData);
+    if (validated === null) {
+      return {
+        replayed: false,
+        envelope: errorEnvelope({
+          requestId: crypto.randomUUID(),
+          statusCode: 500,
+          responseCode: "IDEMPOTENCY_CACHE_CORRUPTED",
+          message: "Cached idempotency response failed validation.",
+          retryable: false,
+        }),
+      };
+    }
     return {
       replayed: true,
-      envelope: claim.envelope as ApiEnvelope<TData | null>,
+      envelope: validated,
     };
   }
 

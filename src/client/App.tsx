@@ -1,7 +1,16 @@
-import { useEffect, useState, type MouseEvent, type ReactElement } from "react";
-import type { ApiEnvelope } from "../shared/api-envelope.js";
+import { useEffect, useRef, useState, type MouseEvent, type ReactElement } from "react";
 import type { CartridgeBundle } from "../shared/cartridge-schema.js";
 import { formatLocalTime } from "../shared/format-time.js";
+import {
+  isNullableString,
+  parseArray,
+  parseBoolean,
+  parseFiniteNumber,
+  parseLiteral,
+  parseRecord,
+  parseString,
+} from "../shared/runtime-guards.js";
+import { fetchStarterBundles, formatStarterLoadError } from "./starters.js";
 import { BlueprintLanding, type RecentPathSummary } from "./components/BlueprintLanding.js";
 import { AdminConsole } from "./components/AdminConsole.js";
 import { AuthPopover, type AuthProviderInfo } from "./components/AuthPopover.js";
@@ -10,7 +19,7 @@ import { LegalPages } from "./components/LegalPages.js";
 import { SettingsView } from "./components/SettingsView.js";
 import { SplitDiffDemo } from "./components/SplitDiffDemo.js";
 import { WorkspaceView } from "./components/WorkspaceView.js";
-import { readCookie } from "./api.js";
+import { apiFetch, readCookie } from "./api.js";
 import {
   isUnmodifiedPrimaryClick,
   pathToRoute,
@@ -71,11 +80,90 @@ interface MePayload {
   };
 }
 
-const STARTER_PATHS: readonly string[] = [
-  "/starters/outage-root-cause-lab.json",
-  "/starters/system-design-tradeoffs.json",
-  "/starters/auth-edge-security.json",
-];
+const parseRole = parseLiteral<"admin" | "user">("admin", "user");
+
+function parseAuthProviderInfo(value: unknown): AuthProviderInfo | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const displayName = parseString(rec["displayName"]);
+  const iconKey = parseString(rec["iconKey"]);
+  if (id === null || displayName === null || iconKey === null) {
+    return null;
+  }
+  return { id, displayName, iconKey };
+}
+
+const parseAuthProviders = parseArray(parseAuthProviderInfo);
+
+function parseMePayload(value: unknown): MePayload | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const userRec = parseRecord(rec["user"]);
+  if (userRec === null) return null;
+  const id = parseString(userRec["id"]);
+  const displayName = parseString(userRec["displayName"]);
+  const avatarUrl = userRec["avatarUrl"];
+  const actualRole = parseRole(rec["actualRole"]);
+  const effectiveRole = parseRole(rec["effectiveRole"]);
+  const rawPreviewRole = rec["previewRole"];
+  if (
+    id === null ||
+    displayName === null ||
+    !isNullableString(avatarUrl) ||
+    actualRole === null ||
+    effectiveRole === null ||
+    (rawPreviewRole !== null && rawPreviewRole !== "user")
+  ) {
+    return null;
+  }
+  const base: MePayload = {
+    user: { id, displayName, avatarUrl },
+    actualRole,
+    effectiveRole,
+    previewRole: rawPreviewRole,
+  };
+  const rawFeatures = rec["features"];
+  if (rawFeatures === undefined) {
+    return base;
+  }
+  const featuresRec = parseRecord(rawFeatures);
+  if (featuresRec === null) {
+    return null;
+  }
+  const rawAuditEnabled = featuresRec["userAuditLogEnabled"];
+  if (rawAuditEnabled === undefined) {
+    return { ...base, features: {} };
+  }
+  const userAuditLogEnabled = parseBoolean(rawAuditEnabled);
+  if (userAuditLogEnabled === null) {
+    return null;
+  }
+  return { ...base, features: { userAuditLogEnabled } };
+}
+
+function parseRecentPathSummary(value: unknown): RecentPathSummary | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const title = parseString(rec["title"]);
+  const mode = parseString(rec["mode"]);
+  const lastActivityAt = parseFiniteNumber(rec["lastActivityAt"]);
+  if (id === null || title === null || mode === null || lastActivityAt === null) {
+    return null;
+  }
+  return { id, title, mode, lastActivityAt };
+}
+
+const parseRecentPaths = parseArray(parseRecentPathSummary);
+
+function parseHealthPayload(value: unknown): { readonly status: "ok" } | null {
+  const rec = parseRecord(value);
+  if (rec === null || rec["status"] !== "ok") {
+    return null;
+  }
+  return { status: "ok" };
+}
 
 function initialRoute(): RouteTab {
   if (typeof window === "undefined") {
@@ -99,6 +187,9 @@ export function App(): ReactElement {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [starters, setStarters] = useState<readonly CartridgeBundle[]>([]);
   const [activeBundle, setActiveBundle] = useState<CartridgeBundle | null>(null);
+  const [startersLoading, setStartersLoading] = useState<boolean>(true);
+  const [starterError, setStarterError] = useState<string | null>(null);
+  const starterLoadSeqRef = useRef<number>(0);
   const [recentPaths, setRecentPaths] = useState<readonly RecentPathSummary[]>([]);
   const [pendingTopic, setPendingTopic] = useState<string | null>(null);
   const [launchThreadId, setLaunchThreadId] = useState<string | null>(null);
@@ -127,59 +218,54 @@ export function App(): ReactElement {
     document.title = getDocumentTitle(route, me);
   }, [route, me]);
 
-  useEffect(() => {
-    let active = true;
-    async function loadStarters(): Promise<void> {
-      try {
-        const responses = await Promise.all(
-          STARTER_PATHS.map(async (url) => {
-            const res = await fetch(url);
-            if (!res.ok) {
-              throw new Error(`Failed to fetch ${url}`);
-            }
-            return (await res.json()) as CartridgeBundle;
-          }),
-        );
-        if (active) {
-          setStarters(responses);
-          setActiveBundle((prev) => prev ?? responses[0] ?? null);
-        }
-      } catch {
-        // Leave starters empty if offline.
+  async function loadStarters(): Promise<void> {
+    const seq = ++starterLoadSeqRef.current;
+    setStartersLoading(true);
+    setStarterError(null);
+    try {
+      const responses = await fetchStarterBundles();
+      if (seq !== starterLoadSeqRef.current) {
+        return;
       }
+      if (responses.length === 0) {
+        setStarterError("No starter bundles available.");
+        setStartersLoading(false);
+        return;
+      }
+      setStarters(responses);
+      setActiveBundle((prev) => prev ?? responses[0] ?? null);
+      setStartersLoading(false);
+    } catch (err: unknown) {
+      if (seq !== starterLoadSeqRef.current) {
+        return;
+      }
+      setStarterError(formatStarterLoadError(err));
+      setStartersLoading(false);
     }
+  }
+
+  useEffect(() => {
     void loadStarters();
     return () => {
-      active = false;
+      starterLoadSeqRef.current += 1;
     };
   }, []);
 
   async function loadAuth(): Promise<void> {
     try {
       const [provRes, meRes] = await Promise.all([
-        fetch("/auth/providers"),
-        fetch("/api/me"),
+        apiFetch("/auth/providers", parseAuthProviders),
+        apiFetch("/api/me", parseMePayload),
       ]);
-      if (provRes.ok) {
-        const provEnv = (await provRes.json()) as ApiEnvelope<readonly AuthProviderInfo[]>;
-        if (provEnv.success && provEnv.data !== null) {
-          setProviders(provEnv.data);
-        }
+      if (provRes.ok && provRes.envelope?.data !== null && provRes.envelope?.data !== undefined) {
+        setProviders(provRes.envelope.data);
       }
-      if (meRes.ok) {
-        const meEnv = (await meRes.json()) as ApiEnvelope<MePayload>;
-        const activeMe = meEnv.success ? meEnv.data : null;
+      if (meRes.ok && meRes.envelope?.data !== null && meRes.envelope?.data !== undefined) {
+        const activeMe = meRes.envelope.data;
         setMe(activeMe);
-        if (activeMe !== null) {
-          const thrRes = await fetch("/api/threads?limit=6");
-          if (thrRes.ok) {
-            const thrEnv = (await thrRes.json()) as ApiEnvelope<readonly RecentPathSummary[]>;
-            if (thrEnv.success && thrEnv.data !== null) {
-              setRecentPaths(thrEnv.data);
-            }
-          }
-        } else {
-          setRecentPaths([]);
+        const thrRes = await apiFetch("/api/threads?limit=6", parseRecentPaths);
+        if (thrRes.ok && thrRes.envelope?.data !== null && thrRes.envelope?.data !== undefined) {
+          setRecentPaths(thrRes.envelope.data);
         }
       } else {
         setMe(null);
@@ -193,13 +279,20 @@ export function App(): ReactElement {
   async function checkHealth(): Promise<void> {
     setHealth((prev) => ({ ...prev, status: "loading" }));
     try {
-      const res = await fetch("/api/health");
-      const envelope = (await res.json()) as ApiEnvelope<{ readonly status: "ok" }>;
-      setHealth({
-        status: res.ok && envelope.success ? "ok" : "error",
-        requestId: envelope.requestId,
-        checkedAt: formatLocalTime(envelope.timestamp),
-      });
+      const res = await apiFetch("/api/health", parseHealthPayload);
+      if (res.envelope !== null) {
+        setHealth({
+          status: res.ok ? "ok" : "error",
+          requestId: res.envelope.requestId,
+          checkedAt: formatLocalTime(res.envelope.timestamp),
+        });
+      } else {
+        setHealth({
+          status: "error",
+          requestId: null,
+          checkedAt: formatLocalTime(Date.now()),
+        });
+      }
     } catch {
       setHealth({
         status: "error",
@@ -410,7 +503,23 @@ export function App(): ReactElement {
             }}
           />
         )}
-        {route === "workspace" && activeBundle === null && (
+        {route === "workspace" && activeBundle === null && starterError !== null && (
+          <section className="starter-error-card" role="alert" aria-live="assertive">
+            <h1>Unable to load starter bundles</h1>
+            <p className="starter-error-detail">{starterError}</p>
+            <div>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => void loadStarters()}
+                disabled={startersLoading}
+              >
+                {startersLoading ? "Retrying..." : "Retry"}
+              </button>
+            </div>
+          </section>
+        )}
+        {route === "workspace" && activeBundle === null && starterError === null && (
           <section className="legal-card">
             <h1>Workspace</h1>
             <p className="starter-meta" role="status" aria-live="polite">

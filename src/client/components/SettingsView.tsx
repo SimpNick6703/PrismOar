@@ -1,5 +1,15 @@
 import { useEffect, useState, type FormEvent, type ReactElement } from "react";
 import { formatLocalDateTime } from "../../shared/format-time.js";
+import {
+  isNullableNumber,
+  isNullableString,
+  parseArray,
+  parseBoolean,
+  parseFiniteNumber,
+  parseLiteral,
+  parseRecord,
+  parseString,
+} from "../../shared/runtime-guards.js";
 import { apiFetch, getSessionByokKey, setSessionByokKey } from "../api.js";
 import { FormField } from "./FormField.js";
 
@@ -84,6 +94,100 @@ interface SettingsViewProps {
   readonly userAuditLogEnabled: boolean;
 }
 
+const parseDocIntelProvider = parseLiteral<"sarvam" | "azure">("sarvam", "azure");
+
+function parseCreditsData(value: unknown): CreditsData | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const percentUsed = parseFiniteNumber(rec["percentUsed"]);
+  const dailyLimitInr = parseFiniteNumber(rec["dailyLimitInr"]);
+  const expiresAt = parseString(rec["expiresAt"]);
+  const byokSaved = parseBoolean(rec["byokSaved"]);
+  const byokExpiresAt = rec["byokExpiresAt"];
+  if (
+    percentUsed === null ||
+    dailyLimitInr === null ||
+    expiresAt === null ||
+    byokSaved === null ||
+    !isNullableNumber(byokExpiresAt)
+  ) {
+    return null;
+  }
+  return { percentUsed, dailyLimitInr, expiresAt, byokSaved, byokExpiresAt };
+}
+
+function parsePreferencesData(value: unknown): PreferencesData | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const moderationOptOut = parseBoolean(rec["moderationOptOut"]);
+  const docIntelProvider = parseDocIntelProvider(rec["docIntelProvider"]);
+  if (moderationOptOut === null || docIntelProvider === null) {
+    return null;
+  }
+  return { moderationOptOut, docIntelProvider };
+}
+
+function parseIdentityItem(value: unknown): IdentityItem | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const provider = parseString(rec["provider"]);
+  const providerUserId = parseString(rec["providerUserId"]);
+  const createdAt = parseFiniteNumber(rec["createdAt"]);
+  if (provider === null || providerUserId === null || createdAt === null) {
+    return null;
+  }
+  return { provider, providerUserId, createdAt };
+}
+
+const parseIdentityItems = parseArray(parseIdentityItem);
+
+function parseAuditEntry(value: unknown): AuditEntry | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const action = parseString(rec["action"]);
+  const summary = parseString(rec["summary"]);
+  const requestId = rec["requestId"];
+  const createdAt = parseFiniteNumber(rec["createdAt"]);
+  if (
+    id === null ||
+    action === null ||
+    summary === null ||
+    !isNullableString(requestId) ||
+    createdAt === null
+  ) {
+    return null;
+  }
+  return { id, action, summary, requestId, createdAt };
+}
+
+const parseAuditEntries = parseArray(parseAuditEntry);
+
+function parseSavedByok(value: unknown): { readonly saved: boolean; readonly last4: string } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const saved = parseBoolean(rec["saved"]);
+  const last4 = parseString(rec["last4"]);
+  if (saved === null || last4 === null) return null;
+  return { saved, last4 };
+}
+
+function parseDeletedFlag(value: unknown): { readonly deleted: boolean } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const deleted = parseBoolean(rec["deleted"]);
+  if (deleted === null) return null;
+  return { deleted };
+}
+
+function parseUnlinkedFlag(value: unknown): { readonly unlinked: boolean } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const unlinked = parseBoolean(rec["unlinked"]);
+  if (unlinked === null) return null;
+  return { unlinked };
+}
+
 /**
  * Signed-in user settings panel: hosted INR credit %, BYOK key controls,
  * moderation & document intelligence preferences, linked identities, and
@@ -113,15 +217,15 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
 
   async function refreshAll(): Promise<void> {
     const [credRes, prefRes, idRes] = await Promise.all([
-      apiFetch<CreditsData>("/api/me/credits"),
-      apiFetch<PreferencesData>("/api/me/preferences"),
-      apiFetch<readonly IdentityItem[]>("/api/me/identities"),
+      apiFetch("/api/me/credits", parseCreditsData),
+      apiFetch("/api/me/preferences", parsePreferencesData),
+      apiFetch("/api/me/identities", parseIdentityItems),
     ]);
     if (credRes.ok && credRes.envelope?.data) setCredits(credRes.envelope.data);
     if (prefRes.ok && prefRes.envelope?.data) setPrefs(prefRes.envelope.data);
     if (idRes.ok && idRes.envelope?.data) setIdentities(idRes.envelope.data);
     if (userAuditLogEnabled) {
-      const logRes = await apiFetch<readonly AuditEntry[]>("/api/me/audit-logs");
+      const logRes = await apiFetch("/api/me/audit-logs", parseAuditEntries);
       if (logRes.ok && logRes.envelope?.data) setAuditLogs(logRes.envelope.data);
     }
   }
@@ -131,7 +235,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
   }, [userAuditLogEnabled]);
 
   async function handleSavePrefs(next: PreferencesData): Promise<void> {
-    const res = await apiFetch<PreferencesData>("/api/me/preferences", {
+    const res = await apiFetch("/api/me/preferences", parsePreferencesData, {
       method: "PATCH",
       body: JSON.stringify(next),
     });
@@ -161,7 +265,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
       setStatusMsg("Enter a valid API key before saving to D1.");
       return;
     }
-    const res = await apiFetch<{ saved: boolean; last4: string }>("/api/settings/sarvam", {
+    const res = await apiFetch("/api/settings/sarvam", parseSavedByok, {
       method: "POST",
       body: JSON.stringify({ apiKey: trimmed, planTier: "payg", maxOutputTokens: 4096 }),
     });
@@ -177,7 +281,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
   }
 
   async function handleDeleteSavedByok(): Promise<void> {
-    const res = await apiFetch<{ deleted: boolean }>("/api/settings/sarvam", { method: "DELETE" });
+    const res = await apiFetch("/api/settings/sarvam", parseDeletedFlag, { method: "DELETE" });
     if (res.ok) {
       setStatusMsg("Saved BYOK key removed from D1.");
       void refreshAll();
@@ -185,7 +289,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
   }
 
   async function handleUnlink(provider: string): Promise<void> {
-    const res = await apiFetch<{ unlinked: boolean }>(`/api/me/identities/${provider}`, {
+    const res = await apiFetch(`/api/me/identities/${provider}`, parseUnlinkedFlag, {
       method: "DELETE",
     });
     if (res.ok) {
