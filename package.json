@@ -1,0 +1,40 @@
+{
+  "name": "prismoar",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "An interactive skill-learning workspace that pairs natural conversation with a visual decision graph powered by calibrated probabilities, model-agnostic LLM selection, and on-demand, branchable Git snapshots.",
+  "scripts": {
+    "dev": "vite",
+    "dev:worker": "wrangler dev --ip 127.0.0.1 --port 8787",
+    "build": "vite build",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.worker.json --noEmit",
+    "test": "vitest run",
+    "cf:types": "wrangler types"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SimpNick6703/PrismOar.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "MIT",
+  "bugs": {
+    "url": "https://github.com/SimpNick6703/PrismOar/issues"
+  },
+  "homepage": "https://github.com/SimpNick6703/PrismOar#readme",
+  "dependencies": {
+    "hono": "^5.0.6",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.177.0"
+  }
+}

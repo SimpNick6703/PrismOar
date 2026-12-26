@@ -94,6 +94,7 @@ lerna-debug.log*
 .cloudflare/
 artifacts-local/
 d1-exports/
+worker-configuration.d.ts
 
 # Databases and local data dumps
 *.db
