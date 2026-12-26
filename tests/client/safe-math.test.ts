@@ -42,6 +42,17 @@ describe("SafeMarkdown LaTeX MathML rendering", () => {
     expect(html).toContain("<code class=\"md-code\">$HOME</code>");
   });
 
+  it("unescapes LaTeX punctuation inside \\text and \\mathrm without literal backslashes", () => {
+    const html = renderToStaticMarkup(
+      createElement(SafeMarkdown, {
+        text: "$$\\text{Damage\\%} = 1 + \\mathrm{Special\\_Bonus} + \\text{A\\&B}$$",
+      }),
+    );
+    expect(html).toContain("<mtext>Damage%</mtext>");
+    expect(html).toContain('<mi mathvariant="normal">Special_Bonus</mi>');
+    expect(html).toContain("<mtext>A&amp;B</mtext>");
+  });
+
   it("safely escapes HTML payloads inside math text", () => {
     const html = renderToStaticMarkup(
       createElement(SafeMarkdown, { text: "$$\\text{<img src=x onerror=alert(1)>}$$" }),
