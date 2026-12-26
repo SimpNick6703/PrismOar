@@ -1,16 +1,30 @@
-import { useState, type FormEvent, type ReactElement } from "react";
+import { useEffect, useState, type FormEvent, type ReactElement } from "react";
 import type { CartridgeBundle, GraphNode } from "../../shared/cartridge-schema.js";
 import { formatLocalDateTime } from "../../shared/format-time.js";
+import { apiFetch } from "../api.js";
 
 interface WorkspaceViewProps {
   readonly starters: readonly CartridgeBundle[];
   readonly activeBundle: CartridgeBundle;
   readonly onSelectBundle: (bundle: CartridgeBundle) => void;
+  readonly signedIn?: boolean;
+}
+
+interface ThreadSummary {
+  readonly id: string;
+  readonly title: string;
+  readonly mode: string;
+  readonly lastActivityAt: number;
+}
+
+interface ModelItem {
+  readonly id: string;
+  readonly contextLength?: number | undefined;
 }
 
 interface LocalMessage {
   readonly id: string;
-  readonly role: "user" | "system";
+  readonly role: "user" | "system" | "assistant";
   readonly text: string;
   readonly createdAtMs: number;
 }
@@ -45,20 +59,88 @@ export function WorkspaceView({
   starters,
   activeBundle,
   onSelectBundle,
+  signedIn = false,
 }: WorkspaceViewProps): ReactElement {
   const [selectedNodeId, setSelectedNodeId] = useState<string>(
     activeBundle.graph.nodes[0]?.id ?? "",
   );
   const [input, setInput] = useState("");
   const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [lastRequestId, setLastRequestId] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+  const [threads, setThreads] = useState<readonly ThreadSummary[]>([]);
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [models, setModels] = useState<readonly ModelItem[]>([]);
+  const [selectedModel, setSelectedModel] = useState<string>("sarvam-105b");
   const [messages, setMessages] = useState<readonly LocalMessage[]>([
     {
       id: "init-1",
       role: "system",
-      text: `Loaded "${activeBundle.title}" (${activeBundle.mode}). Click any graph node to inspect its outbound branches. Live LLM/OAuth wiring lands in the next backend slices.`,
+      text: `Loaded "${activeBundle.title}" (${activeBundle.mode}). Click any graph node to inspect its outbound branches.${signedIn ? " Live chat is connected." : " Sign in for persistent threads and AI turns."}`,
       createdAtMs: Date.now(),
     },
   ]);
+
+  useEffect(() => {
+    if (!signedIn) {
+      return;
+    }
+    async function loadLiveWorkspace(): Promise<void> {
+      const [thrRes, modRes] = await Promise.all([
+        apiFetch<readonly ThreadSummary[]>("/api/threads"),
+        apiFetch<{ models: readonly ModelItem[] }>("/api/models"),
+      ]);
+      if (thrRes.ok && thrRes.envelope?.data) {
+        setThreads(thrRes.envelope.data);
+      }
+      if (modRes.ok && modRes.envelope?.data?.models) {
+        setModels(modRes.envelope.data.models);
+        if (modRes.envelope.data.models[0]?.id) {
+          setSelectedModel(modRes.envelope.data.models[0].id);
+        }
+      }
+    }
+    void loadLiveWorkspace();
+  }, [signedIn]);
+
+  async function handleOpenThread(threadId: string): Promise<void> {
+    const res = await apiFetch<{
+      messages: ReadonlyArray<{ id: string; role: string; contentText: string; createdAt: number }>;
+    }>(`/api/threads/${threadId}`);
+    if (res.ok && res.envelope?.data) {
+      setActiveThreadId(threadId);
+      setLastRequestId(res.envelope.requestId);
+      setMessages(
+        res.envelope.data.messages.map((m) => ({
+          id: m.id,
+          role: m.role === "user" ? "user" : m.role === "assistant" ? "assistant" : "system",
+          text: m.contentText,
+          createdAtMs: m.createdAt,
+        })),
+      );
+    }
+  }
+
+  async function handleNewThread(): Promise<void> {
+    const res = await apiFetch<ThreadSummary>("/api/threads", {
+      method: "POST",
+      body: JSON.stringify({ mode: activeBundle.mode, starterId: activeBundle.id }),
+    });
+    if (res.ok && res.envelope?.data) {
+      const created = res.envelope.data;
+      setThreads((prev) => [created, ...prev]);
+      setActiveThreadId(created.id);
+      setLastRequestId(res.envelope.requestId);
+      setMessages([
+        {
+          id: `thr-init-${Date.now()}`,
+          role: "system",
+          text: `Created thread (${created.mode}). Ask your first question to generate a concise title.`,
+          createdAtMs: Date.now(),
+        },
+      ]);
+    }
+  }
 
   const nodes = activeBundle.graph.nodes;
   const activeNode: GraphNode | undefined =
@@ -87,24 +169,77 @@ export function WorkspaceView({
     ]);
   }
 
-  function handleSubmit(e: FormEvent): void {
+  async function handleSubmit(e: FormEvent): Promise<void> {
     e.preventDefault();
     const trimmed = input.trim();
-    if (trimmed.length === 0) {
+    if (trimmed.length === 0 || sending) {
       return;
     }
     const now = Date.now();
-    setMessages((prev) => [
-      ...prev,
-      { id: `u-${now}`, role: "user", text: trimmed, createdAtMs: now },
-      {
-        id: `s-${now + 1}`,
-        role: "system",
-        text: `Recorded note on node "${activeNode?.label ?? "unknown"}" (local preview mode — no API tokens spent).`,
-        createdAtMs: now + 1,
-      },
-    ]);
-    setInput("");
+    if (!signedIn) {
+      setMessages((prev) => [
+        ...prev,
+        { id: `u-${now}`, role: "user", text: trimmed, createdAtMs: now },
+        {
+          id: `s-${now + 1}`,
+          role: "system",
+          text: `Recorded note on node "${activeNode?.label ?? "unknown"}" (local preview mode — sign in for live AI turns).`,
+          createdAtMs: now + 1,
+        },
+      ]);
+      setInput("");
+      return;
+    }
+
+    setSending(true);
+    try {
+      let threadId = activeThreadId;
+      if (threadId === null) {
+        const created = await apiFetch<ThreadSummary>("/api/threads", {
+          method: "POST",
+          body: JSON.stringify({ mode: activeBundle.mode, starterId: activeBundle.id }),
+        });
+        if (!created.ok || !created.envelope?.data) {
+          setExportStatus(created.envelope?.message ?? "Could not create thread.");
+          return;
+        }
+        threadId = created.envelope.data.id;
+        setActiveThreadId(threadId);
+        setThreads((prev) => [created.envelope!.data!, ...prev]);
+      }
+
+      setMessages((prev) => [...prev, { id: `u-${now}`, role: "user", text: trimmed, createdAtMs: now }]);
+      setInput("");
+      const chosenMeta = models.find((m) => m.id === selectedModel);
+      const turnRes = await apiFetch<{
+        title: string;
+        assistantMessage: { id: string; contentText: string; createdAt: number };
+      }>(`/api/threads/${threadId}/turn`, {
+        method: "POST",
+        body: JSON.stringify({
+          message: trimmed,
+          model: selectedModel,
+          contextLength: chosenMeta?.contextLength ?? 128000,
+          activeNodeContext: `${activeNode?.id ?? ""}: ${activeNode?.label ?? ""}`,
+        }),
+      });
+      setLastRequestId(turnRes.envelope?.requestId ?? null);
+      if (turnRes.ok && turnRes.envelope?.data) {
+        const assistant = turnRes.envelope.data.assistantMessage;
+        setMessages((prev) => [
+          ...prev,
+          { id: assistant.id, role: "assistant", text: assistant.contentText, createdAtMs: assistant.createdAt },
+        ]);
+        const nextTitle = turnRes.envelope.data.title;
+        setThreads((prev) =>
+          prev.map((t) => (t.id === threadId ? { ...t, title: nextTitle } : t)),
+        );
+      } else {
+        setExportStatus(turnRes.envelope?.message ?? "Turn failed.");
+      }
+    } finally {
+      setSending(false);
+    }
   }
 
   function handleExportJson(): void {
@@ -264,10 +399,48 @@ export function WorkspaceView({
 
         <div className="panel">
           <div className="panel-head">
-            <strong>Notes &amp; Turn Preview</strong>
-            <span className="starter-meta">system local time</span>
+            <strong>{signedIn ? "Live Thread & Turns" : "Notes & Turn Preview"}</strong>
+            <span className="starter-meta">
+              {lastRequestId !== null ? `req: ${lastRequestId.slice(0, 8)}` : "system local time"}
+            </span>
           </div>
           <div className="panel-body">
+            {signedIn && (
+              <div className="hero-actions">
+                <button type="button" className="btn btn-sm" onClick={() => void handleNewThread()}>
+                  New Thread
+                </button>
+                {models.length > 0 && (
+                  <select
+                    className="text-input"
+                    style={{ width: "auto" }}
+                    value={selectedModel}
+                    onChange={(e) => setSelectedModel(e.target.value)}
+                    aria-label="Select model"
+                  >
+                    {models.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.id}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+            )}
+            {signedIn && threads.length > 0 && (
+              <div className="hero-actions">
+                {threads.slice(0, 5).map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    className={`btn btn-sm${activeThreadId === t.id ? " btn-primary" : ""}`}
+                    onClick={() => void handleOpenThread(t.id)}
+                  >
+                    {t.title}
+                  </button>
+                ))}
+              </div>
+            )}
             <div className="msg-list">
               {messages.map((msg) => (
                 <div key={msg.id} className={`msg-item ${msg.role}`}>
@@ -280,7 +453,7 @@ export function WorkspaceView({
               ))}
             </div>
 
-            <form className="compose-row" onSubmit={handleSubmit}>
+            <form className="compose-row" onSubmit={(e) => void handleSubmit(e)}>
               <input
                 type="text"
                 className="text-input"
@@ -288,8 +461,8 @@ export function WorkspaceView({
                 onChange={(e) => setInput(e.target.value)}
                 placeholder="Add a hypothesis or question on the active node..."
               />
-              <button type="submit" className="btn btn-primary">
-                Send
+              <button type="submit" className="btn btn-primary" disabled={sending}>
+                {sending ? "..." : "Send"}
               </button>
             </form>
 

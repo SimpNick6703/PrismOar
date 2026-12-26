@@ -1,0 +1,292 @@
+import { useEffect, useState, type FormEvent, type ReactElement } from "react";
+import { formatLocalDateTime } from "../../shared/format-time.js";
+import { apiFetch, getSessionByokKey, setSessionByokKey } from "../api.js";
+
+interface CreditsData {
+  readonly percentUsed: number;
+  readonly dailyLimitInr: number;
+  readonly expiresAt: string;
+  readonly byokSaved: boolean;
+  readonly byokExpiresAt: number | null;
+}
+
+interface PreferencesData {
+  readonly moderationOptOut: boolean;
+  readonly docIntelProvider: "sarvam" | "azure";
+}
+
+interface IdentityItem {
+  readonly provider: string;
+  readonly providerUserId: string;
+  readonly createdAt: number;
+}
+
+interface AuditEntry {
+  readonly id: string;
+  readonly action: string;
+  readonly summary: string;
+  readonly requestId: string | null;
+  readonly createdAt: number;
+}
+
+interface SettingsViewProps {
+  readonly userAuditLogEnabled: boolean;
+}
+
+/**
+ * Signed-in user settings panel: hosted INR credit %, BYOK key controls,
+ * moderation & document intelligence preferences, linked identities, and
+ * scoped personal activity log.
+ */
+export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactElement {
+  const [credits, setCredits] = useState<CreditsData | null>(null);
+  const [prefs, setPrefs] = useState<PreferencesData>({
+    moderationOptOut: false,
+    docIntelProvider: "sarvam",
+  });
+  const [identities, setIdentities] = useState<readonly IdentityItem[]>([]);
+  const [auditLogs, setAuditLogs] = useState<readonly AuditEntry[]>([]);
+  const [byokInput, setByokInput] = useState<string>(() => getSessionByokKey());
+  const [saveToD1, setSaveToD1] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+
+  async function refreshAll(): Promise<void> {
+    const [credRes, prefRes, idRes] = await Promise.all([
+      apiFetch<CreditsData>("/api/me/credits"),
+      apiFetch<PreferencesData>("/api/me/preferences"),
+      apiFetch<readonly IdentityItem[]>("/api/me/identities"),
+    ]);
+    if (credRes.ok && credRes.envelope?.data) setCredits(credRes.envelope.data);
+    if (prefRes.ok && prefRes.envelope?.data) setPrefs(prefRes.envelope.data);
+    if (idRes.ok && idRes.envelope?.data) setIdentities(idRes.envelope.data);
+    if (userAuditLogEnabled) {
+      const logRes = await apiFetch<readonly AuditEntry[]>("/api/me/audit-logs");
+      if (logRes.ok && logRes.envelope?.data) setAuditLogs(logRes.envelope.data);
+    }
+  }
+
+  useEffect(() => {
+    void refreshAll();
+  }, [userAuditLogEnabled]);
+
+  async function handleSavePrefs(next: PreferencesData): Promise<void> {
+    const res = await apiFetch<PreferencesData>("/api/me/preferences", {
+      method: "PATCH",
+      body: JSON.stringify(next),
+    });
+    if (res.ok && res.envelope?.data) {
+      setPrefs(res.envelope.data);
+      setStatusMsg(`Preferences saved (${res.envelope.requestId.slice(0, 8)}).`);
+      if (userAuditLogEnabled) void refreshAll();
+    } else {
+      setStatusMsg(res.envelope?.message ?? "Could not save preferences.");
+    }
+  }
+
+  async function handleSaveByok(e: FormEvent): Promise<void> {
+    e.preventDefault();
+    const trimmed = byokInput.trim();
+    if (!saveToD1) {
+      setSessionByokKey(trimmed);
+      setStatusMsg(
+        trimmed.length > 0
+          ? "Key stored in this tab's session only (clears when tab closes)."
+          : "Session key cleared.",
+      );
+      return;
+    }
+    if (trimmed.length < 8) {
+      setStatusMsg("Enter a valid API key before saving to D1.");
+      return;
+    }
+    const res = await apiFetch<{ saved: boolean; last4: string }>("/api/settings/sarvam", {
+      method: "POST",
+      body: JSON.stringify({ apiKey: trimmed, planTier: "payg", maxOutputTokens: 4096 }),
+    });
+    if (res.ok && res.envelope?.data) {
+      setSessionByokKey("");
+      setByokInput("");
+      setStatusMsg(`Encrypted key saved (ending ${res.envelope.data.last4}, 15d TTL).`);
+      void refreshAll();
+    } else {
+      setStatusMsg(res.envelope?.message ?? "Failed to save encrypted key.");
+    }
+  }
+
+  async function handleDeleteSavedByok(): Promise<void> {
+    const res = await apiFetch<{ deleted: boolean }>("/api/settings/sarvam", { method: "DELETE" });
+    if (res.ok) {
+      setStatusMsg("Saved BYOK key removed from D1.");
+      void refreshAll();
+    }
+  }
+
+  async function handleUnlink(provider: string): Promise<void> {
+    const res = await apiFetch<{ unlinked: boolean }>(`/api/me/identities/${provider}`, {
+      method: "DELETE",
+    });
+    if (res.ok) {
+      setStatusMsg(`Unlinked ${provider}.`);
+      void refreshAll();
+    } else {
+      setStatusMsg(res.envelope?.message ?? "Cannot unlink last identity.");
+    }
+  }
+
+  return (
+    <section>
+      <div className="section-title">
+        <h2>Settings &amp; Credentials</h2>
+        {statusMsg !== null && <span className="starter-meta">{statusMsg}</span>}
+      </div>
+
+      <div className="tile-grid" style={{ gridTemplateColumns: "repeat(2, minmax(0, 1fr))" }}>
+        <div className="panel">
+          <div className="panel-head">
+            <strong>Hosted Credits</strong>
+            <span className="tile-tag">
+              {credits?.byokSaved ? "BYOK active" : `${credits?.percentUsed ?? 0}% used`}
+            </span>
+          </div>
+          <div className="panel-body">
+            <div className="starter-meta">
+              Daily hosted budget: {credits?.dailyLimitInr ?? 0} INR (BYOK exempt).
+            </div>
+            {credits?.expiresAt && (
+              <div className="starter-meta">
+                Expires: {formatLocalDateTime(credits.expiresAt)}
+              </div>
+            )}
+            <div className="meter-track" aria-label="Hosted credits used">
+              <div
+                className="meter-fill"
+                style={{ width: `${Math.min(100, credits?.percentUsed ?? 0)}%` }}
+              />
+            </div>
+            {credits?.byokSaved && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void handleDeleteSavedByok()}
+              >
+                Delete saved D1 BYOK key
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="panel">
+          <div className="panel-head">
+            <strong>BYOK API Key</strong>
+            <span className="tile-tag">session-only default</span>
+          </div>
+          <form className="panel-body" onSubmit={(e) => void handleSaveByok(e)}>
+            <input
+              type="password"
+              className="text-input"
+              value={byokInput}
+              onChange={(e) => setByokInput(e.target.value)}
+              placeholder="Paste provider API key..."
+              autoComplete="off"
+            />
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={saveToD1}
+                onChange={(e) => setSaveToD1(e.target.checked)}
+              />
+              <span>Opt in to save encrypted in D1 (AES-256-GCM, 15d TTL)</span>
+            </label>
+            <button type="submit" className="btn btn-sm btn-primary">
+              {saveToD1 ? "Save Encrypted Key" : "Use For This Tab"}
+            </button>
+          </form>
+        </div>
+
+        <div className="panel">
+          <div className="panel-head">
+            <strong>Preferences</strong>
+          </div>
+          <div className="panel-body">
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={prefs.moderationOptOut}
+                onChange={(e) =>
+                  void handleSavePrefs({ ...prefs, moderationOptOut: e.target.checked })
+                }
+              />
+              <span>Opt out of input moderation screening</span>
+            </label>
+            <label className="starter-meta" htmlFor="doc-intel-select">
+              Document intelligence provider
+            </label>
+            <select
+              id="doc-intel-select"
+              className="text-input"
+              value={prefs.docIntelProvider}
+              onChange={(e) =>
+                void handleSavePrefs({
+                  ...prefs,
+                  docIntelProvider: e.target.value === "azure" ? "azure" : "sarvam",
+                })
+              }
+            >
+              <option value="sarvam">Sarvam (default)</option>
+              <option value="azure">Azure Document Intelligence (BYOK)</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="panel">
+          <div className="panel-head">
+            <strong>Connected Accounts</strong>
+          </div>
+          <div className="panel-body">
+            {identities.map((id) => (
+              <div key={`${id.provider}-${id.providerUserId}`} className="list-row">
+                <span>
+                  <strong>{id.provider}</strong> · {id.providerUserId}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={identities.length <= 1}
+                  onClick={() => void handleUnlink(id.provider)}
+                >
+                  Unlink
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {userAuditLogEnabled && (
+        <div className="panel" style={{ marginTop: "16px" }}>
+          <div className="panel-head">
+            <strong>Your Activity Log</strong>
+            <span className="starter-meta">system local time</span>
+          </div>
+          <div className="panel-body">
+            {auditLogs.length === 0 ? (
+              <span className="starter-meta">No activity logged yet.</span>
+            ) : (
+              auditLogs.map((entry) => (
+                <div key={entry.id} className="list-row">
+                  <span>
+                    <code>{entry.action}</code> · {entry.summary}
+                  </span>
+                  <span className="starter-meta">
+                    {formatLocalDateTime(entry.createdAt)}
+                    {entry.requestId !== null ? ` · ${entry.requestId.slice(0, 8)}` : ""}
+                  </span>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
