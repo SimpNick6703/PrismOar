@@ -1,7 +1,18 @@
-import { useEffect, useState, type FormEvent, type ReactElement } from "react";
-import type { CartridgeBundle, GraphNode } from "../../shared/cartridge-schema.js";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type PointerEvent,
+  type ReactElement,
+  type WheelEvent,
+} from "react";
+import type { CartridgeBundle } from "../../shared/cartridge-schema.js";
 import { formatLocalDateTime } from "../../shared/format-time.js";
+import { buildLearningMap, type LearningNode } from "../../shared/learning-map.js";
 import { apiFetch } from "../api.js";
+import { SafeMarkdown } from "./SafeMarkdown.js";
 
 interface WorkspaceViewProps {
   readonly starters: readonly CartridgeBundle[];
@@ -13,14 +24,13 @@ interface WorkspaceViewProps {
   readonly onClearLaunchState?: () => void;
 }
 
-type ViewMode = "chat" | "split" | "graph";
+type Orientation = "LR" | "TD";
 
 interface ThreadSummary {
   readonly id: string;
   readonly title: string;
   readonly mode: string;
   readonly lastActivityAt: number;
-  readonly expiresAt?: number;
 }
 
 interface ModelItem {
@@ -40,28 +50,21 @@ interface LocalMessage {
   readonly createdAtMs: number;
 }
 
-function truncateLabel(label: string, maxLen = 18): string {
-  if (label.length <= maxLen) {
-    return label;
-  }
-  const clipped = label.slice(0, maxLen - 1);
-  const lastSpace = clipped.lastIndexOf(" ");
-  const clean = lastSpace >= 8 ? clipped.slice(0, lastSpace) : clipped;
-  return `${clean}...`;
-}
-
-function nodeStroke(isActive: boolean, isVisited: boolean, isTerminal: boolean): string {
-  if (isActive) return "var(--amber)";
-  if (isVisited) return "var(--accent)";
-  if (isTerminal) return "var(--sage)";
+function nodeStroke(kind: LearningNode["kind"], status: LearningNode["status"]): string {
+  if (kind === "goal") return "var(--sage)";
+  if (kind === "detour") return "var(--amber)";
+  if (status === "active") return "var(--amber)";
+  if (kind === "start" || status === "covered") return "var(--accent)";
   return "var(--border-strong)";
 }
 
 /**
- * Three-column PrismOar Workspace matching the main-screen wireframe:
- * - Left: threads, + Start New Path, suggested next, FTS5 search & JSON portability
- * - Center: stacked live mindmap/decision graph ABOVE conversation thread
- * - Right: active node inspector, branch probability bars, attached docs, 24h Git snapshot
+ * Interactive state-machine Learning Map + Chat Workspace:
+ * - Dynamic LR (graph top / chat bottom) and TD (graph left / chat right) orientation
+ * - Wheel zoom and click-drag pan across the live state-machine graph
+ * - Collapsible left threads sidebar and collapsible chat panel
+ * - Real topic-relevant Start -> Checkpoints -> Goal map with dotted detour branches
+ * - Safe Markdown rendering for LLM responses
  */
 export function WorkspaceView({
   starters,
@@ -72,14 +75,10 @@ export function WorkspaceView({
   pendingTopic = null,
   onClearLaunchState,
 }: WorkspaceViewProps): ReactElement {
-  const [viewMode, setViewMode] = useState<ViewMode>("split");
-  const [selectedNodeId, setSelectedNodeId] = useState<string>(
-    activeBundle.graph.nodes[0]?.id ?? "",
-  );
-  const [visitedNodeIds, setVisitedNodeIds] = useState<ReadonlySet<string>>(
-    () => new Set<string>(activeBundle.graph.nodes[0] ? [activeBundle.graph.nodes[0].id] : []),
-  );
-  const [selectedFileIdx, setSelectedFileIdx] = useState<number>(0);
+  const [orientation, setOrientation] = useState<Orientation>("LR");
+  const [leftCollapsed, setLeftCollapsed] = useState(false);
+  const [chatCollapsed, setChatCollapsed] = useState(false);
+  const [selectedNodeId, setSelectedNodeId] = useState<string>("node-start");
   const [input, setInput] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [searchNote, setSearchNote] = useState<string | null>(null);
@@ -88,6 +87,7 @@ export function WorkspaceView({
   const [sending, setSending] = useState(false);
   const [threads, setThreads] = useState<readonly ThreadSummary[]>([]);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [activeTopicTitle, setActiveTopicTitle] = useState<string>(activeBundle.title);
   const [models, setModels] = useState<readonly ModelItem[]>([]);
   const [selectedModel, setSelectedModel] = useState<string>("sarvam-105b");
   const [credits, setCredits] = useState<CreditsSummary | null>(null);
@@ -95,10 +95,21 @@ export function WorkspaceView({
     {
       id: "init-1",
       role: "system",
-      text: `Loaded "${activeBundle.title}" (${activeBundle.mode}). Click nodes in the map above to track covered paths.${signedIn ? " Live chat is connected." : " Sign in for persistent threads and AI turns."}`,
+      text: `Ready to explore "${activeBundle.title}". Send a message below to build checkpoints from your start point toward your goal.`,
       createdAtMs: Date.now(),
     },
   ]);
+
+  // Pan & zoom state for the interactive state-machine canvas
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState<{ readonly x: number; readonly y: number }>({ x: 0, y: 0 });
+  const dragRef = useRef<{
+    active: boolean;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+  }>({ active: false, startX: 0, startY: 0, originX: 0, originY: 0 });
 
   useEffect(() => {
     if (!signedIn) {
@@ -130,11 +141,14 @@ export function WorkspaceView({
     if (pendingTopic !== null && pendingTopic.trim().length > 0) {
       setInput(pendingTopic);
       setActiveThreadId(null);
+      setActiveTopicTitle(pendingTopic);
+      setZoom(1);
+      setPan({ x: 0, y: 0 });
       setMessages([
         {
           id: `topic-${Date.now()}`,
           role: "system",
-          text: `Ready to start your path on "${pendingTopic}". Press Send to begin.`,
+          text: `Ready to start "${pendingTopic}". Press Send to begin building your checkpoints.`,
           createdAtMs: Date.now(),
         },
       ]);
@@ -145,48 +159,110 @@ export function WorkspaceView({
     }
   }, [pendingTopic, initialThreadId, signedIn]);
 
-  const nodes = activeBundle.graph.nodes;
-  const activeNode: GraphNode | undefined =
-    nodes.find((n) => n.id === selectedNodeId) ?? nodes[0];
-  const outbound = activeBundle.graph.edges.filter((e) => e.src === activeNode?.id);
+  const learningMap = useMemo(
+    () =>
+      buildLearningMap(
+        activeTopicTitle,
+        messages.map((m) => ({ role: m.role, text: m.text })),
+      ),
+    [activeTopicTitle, messages],
+  );
 
-  // Clean horizontal-staggered layout across the wide mindmap canvas
-  const positions = new Map<string, { readonly x: number; readonly y: number }>();
-  nodes.forEach((node, idx) => {
-    const step = nodes.length > 1 ? 520 / (nodes.length - 1) : 0;
-    const x = 90 + idx * step;
-    const y = idx % 2 === 0 ? 74 : 152;
-    positions.set(node.id, { x, y });
-  });
+  // Compute clean LR or TD coordinates so Start is left/top and Goal is right/bottom
+  const { nodeCoords, canvasW, canvasH } = useMemo(() => {
+    const mainNodes = learningMap.nodes.filter((n) => n.kind !== "detour");
+    const detourNodes = learningMap.nodes.filter((n) => n.kind === "detour");
+    const coords = new Map<string, { readonly x: number; readonly y: number }>();
 
-  function selectNode(nodeId: string): void {
-    setSelectedNodeId(nodeId);
-    setVisitedNodeIds((prev) => {
-      const next = new Set(prev);
-      next.add(nodeId);
-      return next;
+    const step = orientation === "LR" ? 185 : 108;
+    mainNodes.forEach((node, idx) => {
+      if (orientation === "LR") {
+        coords.set(node.id, { x: 100 + idx * step, y: 110 });
+      } else {
+        coords.set(node.id, { x: 150, y: 66 + idx * step });
+      }
     });
+
+    detourNodes.forEach((node, idx) => {
+      const parentEdge = learningMap.edges.find((e) => e.dst === node.id);
+      const parentPos = parentEdge ? coords.get(parentEdge.src) : undefined;
+      if (orientation === "LR") {
+        coords.set(node.id, {
+          x: (parentPos?.x ?? 260) + idx * 30,
+          y: 215,
+        });
+      } else {
+        coords.set(node.id, {
+          x: 340,
+          y: (parentPos?.y ?? 160) + idx * 24,
+        });
+      }
+    });
+
+    const w = orientation === "LR" ? Math.max(640, mainNodes.length * step + 60) : 460;
+    const h =
+      orientation === "LR"
+        ? detourNodes.length > 0
+          ? 275
+          : 210
+        : Math.max(360, mainNodes.length * step + 70);
+
+    return { nodeCoords: coords, canvasW: w, canvasH: h };
+  }, [learningMap, orientation]);
+
+  function handleWheel(e: WheelEvent<HTMLDivElement>): void {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.12 : 0.89;
+    setZoom((prev) => Math.max(0.45, Math.min(2.5, Number((prev * factor).toFixed(2)))));
+  }
+
+  function handlePointerDown(e: PointerEvent<HTMLDivElement>): void {
+    if ((e.target as HTMLElement).closest("[data-map-node='true']") !== null) {
+      return;
+    }
+    dragRef.current = {
+      active: true,
+      startX: e.clientX,
+      startY: e.clientY,
+      originX: pan.x,
+      originY: pan.y,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  }
+
+  function handlePointerMove(e: PointerEvent<HTMLDivElement>): void {
+    if (!dragRef.current.active) {
+      return;
+    }
+    const dx = e.clientX - dragRef.current.startX;
+    const dy = e.clientY - dragRef.current.startY;
+    setPan({ x: dragRef.current.originX + dx, y: dragRef.current.originY + dy });
+  }
+
+  function handlePointerUp(e: PointerEvent<HTMLDivElement>): void {
+    dragRef.current.active = false;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore if capture was already released.
+    }
+  }
+
+  function resetView(): void {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
   }
 
   function handleSwitchStarter(bundle: CartridgeBundle): void {
-    if (bundle.id === activeBundle.id) {
-      return;
-    }
-    const hasLocalNotes = !signedIn && messages.some((m) => m.role === "user");
-    if (hasLocalNotes && !window.confirm("Switch starters and clear your unsaved local notes?")) {
-      return;
-    }
     onSelectBundle(bundle);
-    const firstId = bundle.graph.nodes[0]?.id ?? "";
-    setSelectedNodeId(firstId);
-    setVisitedNodeIds(new Set(firstId ? [firstId] : []));
-    setSelectedFileIdx(0);
-    setExportStatus(null);
+    setActiveThreadId(null);
+    setActiveTopicTitle(bundle.title);
+    resetView();
     setMessages([
       {
         id: `switch-${Date.now()}`,
         role: "system",
-        text: `Switched to "${bundle.title}" (${bundle.mode}).`,
+        text: `Switched to "${bundle.title}". Send a message below to advance step by step.`,
         createdAtMs: Date.now(),
       },
     ]);
@@ -194,11 +270,14 @@ export function WorkspaceView({
 
   async function handleOpenThread(threadId: string): Promise<void> {
     const res = await apiFetch<{
+      thread: { id: string; title: string };
       messages: ReadonlyArray<{ id: string; role: string; contentText: string; createdAt: number }>;
     }>(`/api/threads/${threadId}`);
     if (res.ok && res.envelope?.data) {
       setActiveThreadId(threadId);
+      setActiveTopicTitle(res.envelope.data.thread.title);
       setLastRequestId(res.envelope.requestId);
+      resetView();
       setMessages(
         res.envelope.data.messages.map((m) => ({
           id: m.id,
@@ -211,36 +290,18 @@ export function WorkspaceView({
   }
 
   async function handleNewThread(): Promise<void> {
-    if (!signedIn) {
-      setInput("");
-      setMessages([
-        {
-          id: `new-${Date.now()}`,
-          role: "system",
-          text: "Started a fresh local note thread.",
-          createdAtMs: Date.now(),
-        },
-      ]);
-      return;
-    }
-    const res = await apiFetch<ThreadSummary>("/api/threads", {
-      method: "POST",
-      body: JSON.stringify({ mode: activeBundle.mode, starterId: activeBundle.id }),
-    });
-    if (res.ok && res.envelope?.data) {
-      const created = res.envelope.data;
-      setThreads((prev) => [created, ...prev]);
-      setActiveThreadId(created.id);
-      setLastRequestId(res.envelope.requestId);
-      setMessages([
-        {
-          id: `thr-init-${Date.now()}`,
-          role: "system",
-          text: `Created thread (${created.mode}). Ask your first question to generate a short title.`,
-          createdAtMs: Date.now(),
-        },
-      ]);
-    }
+    setActiveThreadId(null);
+    setActiveTopicTitle("New learning goal");
+    resetView();
+    setInput("");
+    setMessages([
+      {
+        id: `new-${Date.now()}`,
+        role: "system",
+        text: "Type what you want to learn below to start a new thread and build its map.",
+        createdAtMs: Date.now(),
+      },
+    ]);
   }
 
   async function handleSubmit(e: FormEvent): Promise<void> {
@@ -251,15 +312,15 @@ export function WorkspaceView({
     }
     const now = Date.now();
     if (!signedIn) {
-      const topBranch = [...outbound].sort((a, b) => b.probability - a.probability)[0];
-      const guidance =
-        topBranch !== undefined
-          ? `On "${activeNode?.label ?? "this node"}" (${activeNode?.kind ?? "step"}), probe "${topBranch.label}" (${Math.round(topBranch.probability * 100)}%) next. Sign in for live AI turns.`
-          : `Reached terminal node "${activeNode?.label ?? "complete"}". Export your JSON snapshot or start another path.`;
       setMessages((prev) => [
         ...prev,
         { id: `u-${now}`, role: "user", text: trimmed, createdAtMs: now },
-        { id: `s-${now + 1}`, role: "system", text: guidance, createdAtMs: now + 1 },
+        {
+          id: `s-${now + 1}`,
+          role: "system",
+          text: "Recorded locally. Sign in for live AI replies and automatic checkpoints.",
+          createdAtMs: now + 1,
+        },
       ]);
       setInput("");
       return;
@@ -279,12 +340,14 @@ export function WorkspaceView({
         }
         threadId = created.envelope.data.id;
         setActiveThreadId(threadId);
+        setActiveTopicTitle(trimmed.slice(0, 48));
         setThreads((prev) => [created.envelope!.data!, ...prev]);
       }
 
       setMessages((prev) => [...prev, { id: `u-${now}`, role: "user", text: trimmed, createdAtMs: now }]);
       setInput("");
       const chosenMeta = models.find((m) => m.id === selectedModel);
+      const activeNode = learningMap.nodes.find((n) => n.id === selectedNodeId);
       const turnRes = await apiFetch<{
         title: string;
         assistantMessage: { id: string; contentText: string; createdAt: number };
@@ -294,7 +357,7 @@ export function WorkspaceView({
           message: trimmed,
           model: selectedModel,
           contextLength: chosenMeta?.contextLength ?? 128000,
-          activeNodeContext: `${activeNode?.id ?? ""}: ${activeNode?.label ?? ""}`,
+          activeNodeContext: `${activeNode?.kind ?? "start"}: ${activeNode?.label ?? activeTopicTitle}`,
         }),
       });
       setLastRequestId(turnRes.envelope?.requestId ?? null);
@@ -305,6 +368,7 @@ export function WorkspaceView({
           { id: assistant.id, role: "assistant", text: assistant.contentText, createdAtMs: assistant.createdAt },
         ]);
         const nextTitle = turnRes.envelope.data.title;
+        setActiveTopicTitle(nextTitle);
         setThreads((prev) =>
           prev.map((t) => (t.id === threadId ? { ...t, title: nextTitle } : t)),
         );
@@ -319,7 +383,7 @@ export function WorkspaceView({
   async function handleSearchTranscript(e: FormEvent): Promise<void> {
     e.preventDefault();
     if (!signedIn || activeThreadId === null || searchQuery.trim().length === 0) {
-      setSearchNote("Open a saved thread to search transcript (FTS5).");
+      setSearchNote("Open a saved thread first.");
       return;
     }
     const res = await apiFetch<ReadonlyArray<{ messageId: string; snippet: string }>>(
@@ -336,8 +400,9 @@ export function WorkspaceView({
     const payload = JSON.stringify(
       {
         exportedAt: new Date().toISOString(),
-        bundle: activeBundle,
-        visitedNodes: [...visitedNodeIds],
+        topic: activeTopicTitle,
+        orientation,
+        learningMap,
         messages,
       },
       null,
@@ -347,34 +412,52 @@ export function WorkspaceView({
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `${activeBundle.id}.json`;
+    link.download = `prismoar-map.json`;
     link.click();
     URL.revokeObjectURL(url);
-    setExportStatus(`Saved ${activeBundle.id}.json`);
+    setExportStatus("Saved prismoar-map.json");
   }
-
-  const coveragePct = nodes.length > 0 ? Math.round((visitedNodeIds.size / nodes.length) * 100) : 0;
 
   return (
     <section className="ws-shell">
       <div className="ws-toolbar">
-        <div className="ws-seg" role="group" aria-label="Workspace layout">
-          {(
-            [
-              ["chat", "Chat"],
-              ["split", "Split View"],
-              ["graph", "Graph"],
-            ] as const
-          ).map(([id, label]) => (
+        <div className="ws-toolbar-right">
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setLeftCollapsed((prev) => !prev)}
+          >
+            {leftCollapsed ? "Show Threads" : "Hide Threads"}
+          </button>
+          <div className="ws-seg" role="group" aria-label="Graph direction">
             <button
-              key={id}
               type="button"
-              className={`ws-seg-btn${viewMode === id ? " active" : ""}`}
-              onClick={() => setViewMode(id)}
+              className={`ws-seg-btn${orientation === "LR" ? " active" : ""}`}
+              onClick={() => {
+                setOrientation("LR");
+                resetView();
+              }}
             >
-              {label}
+              LR (Top Map)
             </button>
-          ))}
+            <button
+              type="button"
+              className={`ws-seg-btn${orientation === "TD" ? " active" : ""}`}
+              onClick={() => {
+                setOrientation("TD");
+                resetView();
+              }}
+            >
+              TD (Left Map)
+            </button>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setChatCollapsed((prev) => !prev)}
+          >
+            {chatCollapsed ? "Show Chat" : "Hide Chat"}
+          </button>
         </div>
 
         <div className="ws-toolbar-right">
@@ -398,213 +481,275 @@ export function WorkspaceView({
             </span>
           )}
           <button type="button" className="btn btn-sm btn-primary" onClick={handleExportJson}>
-            Export Snapshot
+            Export
           </button>
         </div>
       </div>
 
-      <div className="ws-3col">
-        {/* LEFT SIDEBAR: Threads, suggestions, search & portability */}
-        <aside className="ws-col ws-sidebar">
-          <div className="panel">
-            <div className="panel-body">
-              <div className="starter-meta">LEARNING THREADS</div>
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                onClick={() => void handleNewThread()}
-              >
-                + Start New Path / Topic
-              </button>
-
-              <div className="ws-list">
-                {signedIn && threads.length > 0
-                  ? threads.slice(0, 6).map((t) => (
-                      <button
-                        key={t.id}
-                        type="button"
-                        className={`ws-thread-item${activeThreadId === t.id ? " active" : ""}`}
-                        onClick={() => void handleOpenThread(t.id)}
-                      >
-                        <strong>{t.title}</strong>
-                        <span className="starter-meta">
-                          {t.mode} · {formatLocalDateTime(t.lastActivityAt)}
-                        </span>
-                      </button>
-                    ))
-                  : starters.map((s) => (
-                      <button
-                        key={s.id}
-                        type="button"
-                        className={`ws-thread-item${s.id === activeBundle.id ? " active" : ""}`}
-                        onClick={() => handleSwitchStarter(s)}
-                      >
-                        <strong>{s.title}</strong>
-                        <span className="starter-meta">{s.mode}</span>
-                      </button>
-                    ))}
-              </div>
-            </div>
-          </div>
-
-          <div className="panel">
-            <div className="panel-body">
-              <div className="starter-meta">PORTABILITY &amp; SEARCH</div>
-              <form className="compose-row" onSubmit={(e) => void handleSearchTranscript(e)}>
-                <input
-                  type="text"
-                  className="text-input"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="FTS5 search..."
-                  aria-label="Search transcript"
-                />
-                <button type="submit" className="btn btn-sm">
-                  Go
-                </button>
-              </form>
-              {searchNote !== null && <span className="starter-meta">{searchNote}</span>}
-              <button type="button" className="btn btn-sm" onClick={handleExportJson}>
-                Export JSON Bundle
-              </button>
-            </div>
-          </div>
-        </aside>
-
-        {/* CENTER COLUMN: Live Mindmap ABOVE Conversation */}
-        <div className="ws-col ws-center">
-          {viewMode !== "chat" && (
+      <div className={`ws-workbench${leftCollapsed ? " no-left" : ""}`}>
+        {!leftCollapsed && (
+          <aside className="ws-col ws-sidebar">
             <div className="panel">
-              <div className="panel-head">
-                <strong>
-                  DECISION MAP · {activeBundle.mode}
-                </strong>
-                <span className="starter-meta">
-                  covered {visitedNodeIds.size}/{nodes.length} ({coveragePct}%)
-                </span>
-              </div>
               <div className="panel-body">
-                <svg className="graph-svg ws-graph-svg" viewBox="0 0 700 220" role="img" aria-label="Decision mindmap">
-                  {activeBundle.graph.edges.map((edge) => {
-                    const from = positions.get(edge.src);
-                    const to = positions.get(edge.dst);
-                    if (from === undefined || to === undefined) {
-                      return null;
-                    }
-                    const traversed = visitedNodeIds.has(edge.src) && visitedNodeIds.has(edge.dst);
-                    const midX = (from.x + to.x) / 2;
-                    const midY = (from.y + to.y) / 2;
-                    const d = `M ${from.x + 58} ${from.y} L ${midX} ${from.y} L ${midX} ${to.y} L ${to.x - 58} ${to.y}`;
-                    return (
-                      <g key={`${edge.src}-${edge.dst}`}>
-                        <path
-                          d={d}
-                          fill="none"
-                          stroke={traversed ? "var(--accent)" : "var(--border-strong)"}
-                          strokeWidth={traversed ? 2.4 : 1.5}
-                          strokeDasharray={traversed ? undefined : "5 4"}
-                        />
-                        <text
-                          x={midX}
-                          y={midY - 6}
-                          textAnchor="middle"
-                          fill="var(--text-muted)"
-                          fontSize="10"
-                          fontFamily="monospace"
+                <div className="starter-meta">THREADS</div>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => void handleNewThread()}
+                >
+                  + New Path
+                </button>
+                <div className="ws-list">
+                  {signedIn && threads.length > 0
+                    ? threads.slice(0, 8).map((t) => (
+                        <button
+                          key={t.id}
+                          type="button"
+                          className={`ws-thread-item${activeThreadId === t.id ? " active" : ""}`}
+                          onClick={() => void handleOpenThread(t.id)}
                         >
-                          {Math.round(edge.probability * 100)}%
-                        </text>
-                      </g>
-                    );
-                  })}
+                          <strong>{t.title}</strong>
+                          <span className="starter-meta">
+                            {formatLocalDateTime(t.lastActivityAt)}
+                          </span>
+                        </button>
+                      ))
+                    : starters.map((s) => (
+                        <button
+                          key={s.id}
+                          type="button"
+                          className={`ws-thread-item${activeTopicTitle === s.title ? " active" : ""}`}
+                          onClick={() => handleSwitchStarter(s)}
+                        >
+                          <strong>{s.title}</strong>
+                          <span className="starter-meta">{s.mode}</span>
+                        </button>
+                      ))}
+                </div>
+              </div>
+            </div>
 
-                  {nodes.map((node) => {
-                    const pos = positions.get(node.id);
-                    if (pos === undefined) {
-                      return null;
-                    }
-                    const isActive = node.id === activeNode?.id;
-                    const isVisited = visitedNodeIds.has(node.id);
-                    const isTerminal = node.kind === "terminal";
-                    return (
-                      <g
-                        key={node.id}
-                        role="button"
-                        tabIndex={0}
-                        aria-label={`${node.label} (${node.kind})`}
-                        onClick={() => selectNode(node.id)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            selectNode(node.id);
-                          }
-                        }}
-                        style={{ cursor: "pointer" }}
-                      >
-                        <rect
-                          x={pos.x - 60}
-                          y={pos.y - 24}
-                          width={120}
-                          height={48}
-                          rx={8}
-                          fill={
-                            isActive
-                              ? "var(--change-soft)"
-                              : isVisited
-                                ? "var(--accent-soft)"
-                                : "var(--bg-inset)"
-                          }
-                          stroke={nodeStroke(isActive, isVisited, isTerminal)}
-                          strokeWidth={isActive ? 2.2 : 1.3}
-                        />
+            <div className="panel">
+              <div className="panel-body">
+                <div className="starter-meta">SEARCH (FTS5)</div>
+                <form className="compose-row" onSubmit={(e) => void handleSearchTranscript(e)}>
+                  <input
+                    type="text"
+                    className="text-input"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search..."
+                    aria-label="Search transcript"
+                  />
+                  <button type="submit" className="btn btn-sm">
+                    Go
+                  </button>
+                </form>
+                {searchNote !== null && <span className="starter-meta">{searchNote}</span>}
+                {exportStatus !== null && <span className="tile-tag">{exportStatus}</span>}
+              </div>
+            </div>
+          </aside>
+        )}
+
+        <div
+          className={`ws-main-split ${orientation === "LR" ? "ws-layout-lr" : "ws-layout-td"}${chatCollapsed ? " chat-hidden" : ""}`}
+        >
+          {/* INTERACTIVE PAN/ZOOM STATE-MACHINE MAP */}
+          <div className="panel ws-map-panel">
+            <div className="panel-head">
+              <strong>
+                LEARNING MAP ({orientation}) · {activeTopicTitle}
+              </strong>
+              <div className="ws-toolbar-right">
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-label="Zoom out"
+                  onClick={() => setZoom((z) => Math.max(0.45, Number((z - 0.15).toFixed(2))))}
+                >
+                  -
+                </button>
+                <span className="starter-meta">{Math.round(zoom * 100)}%</span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-label="Zoom in"
+                  onClick={() => setZoom((z) => Math.min(2.5, Number((z + 0.15).toFixed(2))))}
+                >
+                  +
+                </button>
+                <button type="button" className="btn btn-sm" onClick={resetView}>
+                  Reset
+                </button>
+              </div>
+            </div>
+
+            <div
+              className="ws-pan-viewport"
+              onWheel={handleWheel}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerUp}
+              onPointerCancel={handlePointerUp}
+            >
+              <svg
+                className="ws-pan-svg"
+                viewBox={`0 0 ${canvasW} ${canvasH}`}
+                style={{
+                  transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                  transformOrigin: "center center",
+                }}
+                role="img"
+                aria-label="Interactive state-machine learning map"
+              >
+                <defs>
+                  <marker
+                    id="map-arrow"
+                    markerWidth="8"
+                    markerHeight="8"
+                    refX="7"
+                    refY="4"
+                    orient="auto"
+                  >
+                    <path d="M 0 0 L 8 4 L 0 8 z" fill="var(--text-dim)" />
+                  </marker>
+                </defs>
+
+                {learningMap.edges.map((edge) => {
+                  const from = nodeCoords.get(edge.src);
+                  const to = nodeCoords.get(edge.dst);
+                  if (from === undefined || to === undefined) {
+                    return null;
+                  }
+                  const isDotted = edge.style === "dotted";
+                  const x1 = orientation === "LR" ? from.x + 68 : from.x;
+                  const y1 = orientation === "LR" ? from.y : from.y + 24;
+                  const x2 = orientation === "LR" ? to.x - 68 : to.x;
+                  const y2 = orientation === "LR" ? to.y : to.y - 24;
+                  const d =
+                    isDotted
+                      ? `M ${from.x} ${from.y + 24} Q ${(from.x + to.x) / 2} ${(from.y + to.y) / 2} ${to.x} ${to.y - 24}`
+                      : `M ${x1} ${y1} L ${x2} ${y2}`;
+
+                  return (
+                    <g key={edge.id}>
+                      <path
+                        d={d}
+                        fill="none"
+                        stroke={isDotted ? "var(--amber)" : "var(--accent)"}
+                        strokeWidth={isDotted ? 1.7 : 2.1}
+                        strokeDasharray={isDotted ? "5 5" : undefined}
+                        markerEnd="url(#map-arrow)"
+                      />
+                      {edge.label && (
                         <text
-                          x={pos.x}
-                          y={pos.y - 4}
+                          x={(from.x + to.x) / 2}
+                          y={(from.y + to.y) / 2 - 6}
                           textAnchor="middle"
-                          fill="var(--text)"
-                          fontSize="10"
-                          fontWeight="600"
-                        >
-                          {truncateLabel(node.label, 18)}
-                        </text>
-                        <text
-                          x={pos.x}
-                          y={pos.y + 12}
-                          textAnchor="middle"
-                          fill="var(--text-muted)"
+                          fill="var(--text-dim)"
                           fontSize="9"
                           fontFamily="monospace"
                         >
-                          {isActive ? "active" : isVisited ? "covered" : "unprobed"}
+                          {edge.label}
                         </text>
-                      </g>
-                    );
-                  })}
-                </svg>
-                <span className="starter-meta">
-                  Solid = covered path · Dashed = unprobed branch · Click any node to inspect
-                </span>
-              </div>
-            </div>
-          )}
+                      )}
+                    </g>
+                  );
+                })}
 
-          {viewMode !== "graph" && (
-            <div className="panel">
+                {learningMap.nodes.map((node) => {
+                  const pos = nodeCoords.get(node.id);
+                  if (pos === undefined) {
+                    return null;
+                  }
+                  const selected = node.id === selectedNodeId;
+                  return (
+                    <g
+                      key={node.id}
+                      data-map-node="true"
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`${node.label} (${node.kind})`}
+                      onClick={() => setSelectedNodeId(node.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setSelectedNodeId(node.id);
+                        }
+                      }}
+                      style={{ cursor: "pointer" }}
+                    >
+                      <rect
+                        x={pos.x - 68}
+                        y={pos.y - 24}
+                        width={136}
+                        height={48}
+                        rx={node.kind === "start" || node.kind === "goal" ? 24 : 8}
+                        fill={
+                          node.kind === "goal"
+                            ? "var(--add-soft)"
+                            : node.kind === "detour"
+                              ? "var(--change-soft)"
+                              : selected
+                                ? "var(--accent-soft)"
+                                : "var(--bg-inset)"
+                        }
+                        stroke={nodeStroke(node.kind, node.status)}
+                        strokeWidth={selected ? 2.4 : 1.5}
+                      />
+                      <text
+                        x={pos.x}
+                        y={pos.y - 2}
+                        textAnchor="middle"
+                        fill="var(--text)"
+                        fontSize="10.5"
+                        fontWeight="600"
+                      >
+                        {node.label.length > 20 ? `${node.label.slice(0, 18)}...` : node.label}
+                      </text>
+                      <text
+                        x={pos.x}
+                        y={pos.y + 13}
+                        textAnchor="middle"
+                        fill="var(--text-muted)"
+                        fontSize="8.5"
+                        fontFamily="monospace"
+                      >
+                        {node.kind}
+                      </text>
+                    </g>
+                  );
+                })}
+              </svg>
+            </div>
+            <div className="ws-map-footer">
+              <span>Scroll to zoom · Click &amp; drag to pan · Solid = main path · Dotted = detour / next</span>
+            </div>
+          </div>
+
+          {/* COLLAPSIBLE CONVERSATION PANEL */}
+          {!chatCollapsed && (
+            <div className="panel ws-chat-panel">
               <div className="panel-head">
-                <strong>CONVERSATION THREAD</strong>
+                <strong>CONVERSATION</strong>
                 <span className="starter-meta">
-                  {lastRequestId !== null ? `req: ${lastRequestId.slice(0, 8)}` : activeNode?.label ?? ""}
+                  {lastRequestId !== null ? `req: ${lastRequestId.slice(0, 8)}` : activeTopicTitle}
                 </span>
               </div>
-              <div className="panel-body">
-                <div className="msg-list">
+              <div className="panel-body ws-chat-body">
+                <div className="msg-list ws-msg-scroll">
                   {messages.map((msg) => (
                     <div key={msg.id} className={`msg-item ${msg.role}`}>
                       <div className="msg-meta">
                         <span>{msg.role === "user" ? "you" : "prismoar"}</span>
                         <span>{formatLocalDateTime(msg.createdAtMs)}</span>
                       </div>
-                      <div>{msg.text}</div>
+                      {msg.role === "assistant" ? (
+                        <SafeMarkdown text={msg.text} />
+                      ) : (
+                        <div>{msg.text}</div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -615,7 +760,7 @@ export function WorkspaceView({
                     className="text-input"
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
-                    placeholder="Ask a question, test a hypothesis, or pick a node to probe..."
+                    placeholder="Ask a question or explore a checkpoint..."
                   />
                   <button type="submit" className="btn btn-primary" disabled={sending}>
                     {sending ? "..." : "Send"}
@@ -625,78 +770,6 @@ export function WorkspaceView({
             </div>
           )}
         </div>
-
-        {/* RIGHT INSPECTOR: Node probabilities, docs & snapshot status */}
-        <aside className="ws-col ws-inspector">
-          <div className="panel">
-            <div className="panel-head">
-              <strong>INSPECTOR: {activeNode?.label ? truncateLabel(activeNode.label, 16) : "Node"}</strong>
-            </div>
-            <div className="panel-body">
-              <div className="starter-meta">OUTBOUND BRANCHES</div>
-              {outbound.length > 0 ? (
-                <div className="ws-list">
-                  {outbound.map((edge) => {
-                    const pct = Math.round(edge.probability * 100);
-                    return (
-                      <button
-                        key={`${edge.src}-${edge.dst}`}
-                        type="button"
-                        className="ws-branch-bar"
-                        onClick={() => selectNode(edge.dst)}
-                      >
-                        <div className="ws-branch-row">
-                          <span>{edge.label}</span>
-                          <span>{pct}%</span>
-                        </div>
-                        <div className="meter-track">
-                          <div className="meter-fill" style={{ width: `${pct}%` }} />
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              ) : (
-                <p className="starter-meta">Terminal node reached. Export snapshot or pick another path.</p>
-              )}
-            </div>
-          </div>
-
-          <div className="panel">
-            <div className="panel-body">
-              <div className="starter-meta">NODE DOCS</div>
-              {activeBundle.files.length > 0 && (
-                <>
-                  <div className="hero-actions">
-                    {activeBundle.files.map((file, idx) => (
-                      <button
-                        key={file.path}
-                        type="button"
-                        className={`btn btn-sm${idx === selectedFileIdx ? " btn-primary" : ""}`}
-                        onClick={() => setSelectedFileIdx(idx)}
-                      >
-                        {file.path}
-                      </button>
-                    ))}
-                  </div>
-                  <pre className="file-preview">
-                    {(activeBundle.files[selectedFileIdx] ?? activeBundle.files[0])?.content ?? ""}
-                  </pre>
-                </>
-              )}
-            </div>
-          </div>
-
-          <div className="panel">
-            <div className="panel-body">
-              <div className="starter-meta">GIT SNAPSHOT (24H)</div>
-              <div className="starter-meta">
-                {activeBundle.files.length} text/doc files · UTF-8 only
-              </div>
-              {exportStatus !== null && <span className="tile-tag">{exportStatus}</span>}
-            </div>
-          </div>
-        </aside>
       </div>
     </section>
   );
