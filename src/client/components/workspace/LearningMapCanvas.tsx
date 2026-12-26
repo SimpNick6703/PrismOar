@@ -1,0 +1,295 @@
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type PointerEvent,
+  type ReactElement,
+} from "react";
+import type { LearningMap as LearningMapModel } from "../../../shared/learning-map.js";
+import { clampZoom, isMapNodeTarget } from "../../workspace-state.js";
+import { LearningMapSvgContent } from "./LearningMapSvgContent.js";
+import { PAN_STEP_PX, type Orientation } from "./parsers.js";
+
+export interface LearningMapCanvasProps {
+  readonly orientation: Orientation;
+  readonly activeTopicTitle: string;
+  readonly learningMap: LearningMapModel;
+  readonly nodeCoords: ReadonlyMap<string, { readonly x: number; readonly y: number }>;
+  readonly canvasW: number;
+  readonly canvasH: number;
+  readonly selectedNodeId: string;
+  readonly onSelectNode: (nodeId: string) => void;
+  readonly viewResetKey: number;
+}
+
+export const LearningMapCanvas = memo(function LearningMapCanvas({
+  orientation,
+  activeTopicTitle,
+  learningMap,
+  nodeCoords,
+  canvasW,
+  canvasH,
+  selectedNodeId,
+  onSelectNode,
+  viewResetKey,
+}: LearningMapCanvasProps): ReactElement {
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState<{ readonly x: number; readonly y: number }>({ x: 0, y: 0 });
+  const panViewportRef = useRef<HTMLDivElement | null>(null);
+  const transformGroupRef = useRef<SVGGElement | null>(null);
+  const zoomRef = useRef(1);
+  const panRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const canvasSizeRef = useRef<{ w: number; h: number }>({ w: canvasW, h: canvasH });
+  const dragRef = useRef<{
+    active: boolean;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    currentX: number;
+    currentY: number;
+  }>({ active: false, startX: 0, startY: 0, originX: 0, originY: 0, currentX: 0, currentY: 0 });
+
+  zoomRef.current = zoom;
+  panRef.current = { x: pan.x, y: pan.y };
+  canvasSizeRef.current = { w: canvasW, h: canvasH };
+
+  const formatMapTransform = useCallback(
+    (x: number, y: number, scale: number, w: number, h: number): string => {
+      return `translate(${x + w / 2} ${y + h / 2}) scale(${scale}) translate(${-w / 2} ${-h / 2})`;
+    },
+    [],
+  );
+
+  const applyTransform = useCallback(
+    (x: number, y: number, scale: number): void => {
+      if (transformGroupRef.current !== null) {
+        const { w, h } = canvasSizeRef.current;
+        transformGroupRef.current.setAttribute(
+          "transform",
+          formatMapTransform(x, y, scale, w, h),
+        );
+      }
+    },
+    [formatMapTransform],
+  );
+
+  const resetLocalView = useCallback((): void => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    zoomRef.current = 1;
+    panRef.current = { x: 0, y: 0 };
+    applyTransform(0, 0, 1);
+  }, [applyTransform]);
+
+  useEffect(() => {
+    resetLocalView();
+  }, [viewResetKey, resetLocalView]);
+
+  useEffect(() => {
+    const viewport = panViewportRef.current;
+    if (viewport === null) {
+      return;
+    }
+    const onWheel = (e: globalThis.WheelEvent): void => {
+      e.preventDefault();
+      setZoom((prev) => clampZoom(prev, e.deltaY));
+    };
+    viewport.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      viewport.removeEventListener("wheel", onWheel);
+    };
+  }, []);
+
+  function handlePointerDown(e: PointerEvent<HTMLDivElement>): void {
+    if (isMapNodeTarget(e.target)) {
+      return;
+    }
+    dragRef.current = {
+      active: true,
+      startX: e.clientX,
+      startY: e.clientY,
+      originX: panRef.current.x,
+      originY: panRef.current.y,
+      currentX: panRef.current.x,
+      currentY: panRef.current.y,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  }
+
+  function handlePointerMove(e: PointerEvent<HTMLDivElement>): void {
+    if (!dragRef.current.active) {
+      return;
+    }
+    const nextX = dragRef.current.originX + (e.clientX - dragRef.current.startX);
+    const nextY = dragRef.current.originY + (e.clientY - dragRef.current.startY);
+    dragRef.current.currentX = nextX;
+    dragRef.current.currentY = nextY;
+    applyTransform(nextX, nextY, zoomRef.current);
+  }
+
+  function handlePointerEnd(e: PointerEvent<HTMLDivElement>): void {
+    if (dragRef.current.active) {
+      dragRef.current.active = false;
+      const finalX = dragRef.current.currentX;
+      const finalY = dragRef.current.currentY;
+      panRef.current = { x: finalX, y: finalY };
+      setPan({ x: finalX, y: finalY });
+    }
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore if capture was already released.
+    }
+  }
+
+  function panBy(dx: number, dy: number): void {
+    setPan((prev) => {
+      const next = { x: prev.x + dx, y: prev.y + dy };
+      panRef.current = next;
+      return next;
+    });
+  }
+
+  function handleViewportKeyDown(e: KeyboardEvent<HTMLDivElement>): void {
+    const target = e.target;
+    if (
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLSelectElement
+    ) {
+      return;
+    }
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      panBy(PAN_STEP_PX, 0);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      panBy(-PAN_STEP_PX, 0);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      panBy(0, PAN_STEP_PX);
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      panBy(0, -PAN_STEP_PX);
+    }
+  }
+
+  return (
+    <div className="panel ws-map-panel">
+      <div className="panel-head">
+        <strong>
+          LEARNING MAP ({orientation}) · {activeTopicTitle}
+        </strong>
+        <div className="ws-toolbar-right">
+          <button
+            type="button"
+            className="btn btn-sm"
+            aria-label="Pan left"
+            onClick={() => panBy(PAN_STEP_PX, 0)}
+          >
+            Left
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            aria-label="Pan up"
+            onClick={() => panBy(0, PAN_STEP_PX)}
+          >
+            Up
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            aria-label="Pan down"
+            onClick={() => panBy(0, -PAN_STEP_PX)}
+          >
+            Down
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            aria-label="Pan right"
+            onClick={() => panBy(-PAN_STEP_PX, 0)}
+          >
+            Right
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            aria-label="Zoom out"
+            onClick={() => setZoom((z) => Math.max(0.45, Number((z - 0.15).toFixed(2))))}
+          >
+            -
+          </button>
+          <span className="starter-meta">{Math.round(zoom * 100)}%</span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            aria-label="Zoom in"
+            onClick={() => setZoom((z) => Math.min(2.5, Number((z + 0.15).toFixed(2))))}
+          >
+            +
+          </button>
+          <button type="button" className="btn btn-sm" onClick={resetLocalView}>
+            Reset
+          </button>
+        </div>
+      </div>
+
+      <div
+        ref={panViewportRef}
+        className="ws-pan-viewport"
+        tabIndex={0}
+        role="region"
+        aria-label="Learning map viewport"
+        onKeyDown={handleViewportKeyDown}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerEnd}
+        onPointerCancel={handlePointerEnd}
+      >
+        <svg
+          className="ws-pan-svg"
+          viewBox={`0 0 ${canvasW} ${canvasH}`}
+          role="group"
+          aria-label="Interactive state-machine learning map"
+        >
+          <defs>
+            <marker
+              id="map-arrow"
+              markerWidth="8"
+              markerHeight="8"
+              refX="7"
+              refY="4"
+              orient="auto"
+            >
+              <path d="M 0 0 L 8 4 L 0 8 z" fill="var(--text-dim)" />
+            </marker>
+          </defs>
+          <g
+            ref={transformGroupRef}
+            transform={formatMapTransform(pan.x, pan.y, zoom, canvasW, canvasH)}
+          >
+            <LearningMapSvgContent
+              learningMap={learningMap}
+              nodeCoords={nodeCoords}
+              orientation={orientation}
+              selectedNodeId={selectedNodeId}
+              onSelectNode={onSelectNode}
+            />
+          </g>
+        </svg>
+      </div>
+      <div className="ws-map-footer">
+        <span>
+          Scroll to zoom · Drag, arrow keys, or buttons to pan · Solid = main path · Dotted = detour
+          / next
+        </span>
+      </div>
+    </div>
+  );
+});

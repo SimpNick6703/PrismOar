@@ -1,3 +1,4 @@
+import { parseRecord } from "../../../shared/runtime-guards.js";
 import { safeFetch } from "../../outbound-fetch.js";
 import { buildEndpointUrl } from "../ai/openai-compat.js";
 
@@ -17,12 +18,6 @@ export interface ModerationResult {
   readonly responseCode: "OK" | "INPUT_FLAGGED" | "MODERATION_UNAVAILABLE";
   readonly flaggedCategories: readonly string[];
   readonly degraded: boolean;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
 }
 
 /**
@@ -63,14 +58,14 @@ export async function moderateInput(
         }
 
         const raw: unknown = await response.json();
-        const root = asRecord(raw);
+        const root = parseRecord(raw);
         const results = Array.isArray(root?.["results"]) ? root["results"] : [];
-        const first = asRecord(results[0]);
+        const first = parseRecord(results[0]);
         if (first === null) {
           throw new Error("Moderation response missing results[0].");
         }
 
-        const categoriesRec = asRecord(first["categories"]);
+        const categoriesRec = parseRecord(first["categories"]);
         const flaggedCategories: string[] = [];
         if (categoriesRec !== null) {
           for (const [category, flag] of Object.entries(categoriesRec)) {

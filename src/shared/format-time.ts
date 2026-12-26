@@ -75,3 +75,11 @@ export function formatLocalTime(input: TimestampInput): string {
   const date = toValidDate(input);
   return date === null ? "--" : TIME_FORMATTER.format(date);
 }
+
+/**
+ * Formats an epoch millisecond timestamp as a canonical YYYY-MM-DD UTC date key
+ * for server-side daily ledger partitioning (`usage_date`). Never use for UI display.
+ */
+export function utcDateKey(nowMs: number): string {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}

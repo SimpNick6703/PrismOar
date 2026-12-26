@@ -1,40 +1,38 @@
 import {
-  Component,
   lazy,
   Suspense,
   useCallback,
   useEffect,
   useRef,
   useState,
-  type ErrorInfo,
   type MouseEvent,
   type ReactElement,
-  type ReactNode,
 } from "react";
 import type { CartridgeBundle } from "../shared/cartridge-schema.js";
 import { formatLocalTime } from "../shared/format-time.js";
-import {
-  isNullableString,
-  parseArray,
-  parseBoolean,
-  parseFiniteNumber,
-  parseLiteral,
-  parseRecord,
-  parseString,
-} from "../shared/runtime-guards.js";
-import { fetchStarterBundles, formatStarterLoadError } from "./starters.js";
-import { BlueprintLanding, type RecentPathSummary } from "./components/BlueprintLanding.js";
-import { AuthPopover, type AuthProviderInfo } from "./components/AuthPopover.js";
-import { CircuitMiniGame } from "./components/CircuitMiniGame.js";
 import { apiFetch, readCookie } from "./api.js";
+import { AppHeader, ROUTE_META, type RouteMetaEntry } from "./app/AppHeader.js";
+import {
+  parseAuthProviders,
+  parseHealthPayload,
+  parseMePayload,
+  parseRecentPaths,
+  type HealthState,
+  type MePayload,
+} from "./app/parsers.js";
+import { RouteErrorBoundary } from "./app/RouteErrorBoundary.js";
+import type { AuthProviderInfo } from "./components/AuthPopover.js";
+import { BlueprintLanding, type RecentPathSummary } from "./components/BlueprintLanding.js";
+import { CircuitMiniGame } from "./components/CircuitMiniGame.js";
 import {
   isUnmodifiedPrimaryClick,
   pathToRoute,
   routeToPath,
   type RouteTab,
 } from "./routes.js";
+import { fetchStarterBundles, formatStarterLoadError } from "./starters.js";
 
-export type { RouteTab };
+export { ROUTE_META, type RouteMetaEntry, type RouteTab };
 
 const AdminConsole = lazy(() =>
   import("./components/AdminConsole.js").then((mod) => ({ default: mod.AdminConsole })),
@@ -52,21 +50,6 @@ const WorkspaceView = lazy(() =>
   import("./components/WorkspaceView.js").then((mod) => ({ default: mod.WorkspaceView })),
 );
 
-export interface RouteMetaEntry {
-  readonly title: string;
-  readonly navLabel: string;
-}
-
-export const ROUTE_META: Readonly<Record<RouteTab, RouteMetaEntry>> = {
-  overview: { title: "Overview - PrismOar", navLabel: "Overview" },
-  workspace: { title: "Workspace - PrismOar", navLabel: "Workspace" },
-  diff: { title: "Diff Viewer - PrismOar", navLabel: "Diff Viewer" },
-  settings: { title: "Settings - PrismOar", navLabel: "Settings" },
-  admin: { title: "Admin Console - PrismOar", navLabel: "Admin" },
-  privacy: { title: "Privacy Policy - PrismOar", navLabel: "Privacy" },
-  terms: { title: "Terms of Service - PrismOar", navLabel: "Terms" },
-};
-
 /**
  * Resolves the document title for the active route and auth state (WCAG 2.2 SC 2.4.2).
  */
@@ -83,111 +66,6 @@ export function getDocumentTitle(
   return ROUTE_META[route].title;
 }
 
-interface HealthState {
-  readonly status: "idle" | "loading" | "ok" | "error";
-  readonly requestId: string | null;
-  readonly checkedAt: string | null;
-}
-
-interface MePayload {
-  readonly user: {
-    readonly id: string;
-    readonly displayName: string;
-    readonly avatarUrl: string | null;
-  };
-  readonly actualRole: "admin" | "user";
-  readonly effectiveRole: "admin" | "user";
-  readonly previewRole: "user" | null;
-  readonly features?: {
-    readonly userAuditLogEnabled?: boolean;
-  };
-}
-
-const parseRole = parseLiteral<"admin" | "user">("admin", "user");
-
-function parseAuthProviderInfo(value: unknown): AuthProviderInfo | null {
-  const rec = parseRecord(value);
-  if (rec === null) return null;
-  const id = parseString(rec["id"]);
-  const displayName = parseString(rec["displayName"]);
-  const iconKey = parseString(rec["iconKey"]);
-  if (id === null || displayName === null || iconKey === null) {
-    return null;
-  }
-  return { id, displayName, iconKey };
-}
-
-const parseAuthProviders = parseArray(parseAuthProviderInfo);
-
-function parseMePayload(value: unknown): MePayload | null {
-  const rec = parseRecord(value);
-  if (rec === null) return null;
-  const userRec = parseRecord(rec["user"]);
-  if (userRec === null) return null;
-  const id = parseString(userRec["id"]);
-  const displayName = parseString(userRec["displayName"]);
-  const avatarUrl = userRec["avatarUrl"];
-  const actualRole = parseRole(rec["actualRole"]);
-  const effectiveRole = parseRole(rec["effectiveRole"]);
-  const rawPreviewRole = rec["previewRole"];
-  if (
-    id === null ||
-    displayName === null ||
-    !isNullableString(avatarUrl) ||
-    actualRole === null ||
-    effectiveRole === null ||
-    (rawPreviewRole !== null && rawPreviewRole !== "user")
-  ) {
-    return null;
-  }
-  const base: MePayload = {
-    user: { id, displayName, avatarUrl },
-    actualRole,
-    effectiveRole,
-    previewRole: rawPreviewRole,
-  };
-  const rawFeatures = rec["features"];
-  if (rawFeatures === undefined) {
-    return base;
-  }
-  const featuresRec = parseRecord(rawFeatures);
-  if (featuresRec === null) {
-    return null;
-  }
-  const rawAuditEnabled = featuresRec["userAuditLogEnabled"];
-  if (rawAuditEnabled === undefined) {
-    return { ...base, features: {} };
-  }
-  const userAuditLogEnabled = parseBoolean(rawAuditEnabled);
-  if (userAuditLogEnabled === null) {
-    return null;
-  }
-  return { ...base, features: { userAuditLogEnabled } };
-}
-
-function parseRecentPathSummary(value: unknown): RecentPathSummary | null {
-  const rec = parseRecord(value);
-  if (rec === null) return null;
-  const id = parseString(rec["id"]);
-  const title = parseString(rec["title"]);
-  const mode = parseString(rec["mode"]);
-  const lastActivityAt = parseFiniteNumber(rec["lastActivityAt"]);
-  if (id === null || title === null || mode === null || lastActivityAt === null) {
-    return null;
-  }
-  return { id, title, mode, lastActivityAt };
-}
-
-const parseRecentPaths = parseArray(parseRecentPathSummary);
-
-function parseHealthPayload(value: unknown): { readonly status: "ok" } | null {
-  const rec = parseRecord(value);
-  if (rec === null || rec["status"] !== "ok") {
-    return null;
-  }
-  return { status: "ok" };
-}
-
 /**
  * Returns true for static legal routes served with zero Worker CPU.
  */
@@ -202,64 +80,10 @@ function initialRoute(): RouteTab {
   return pathToRoute(window.location.pathname);
 }
 
-interface RouteErrorBoundaryProps {
-  readonly resetKey: string;
-  readonly children: ReactNode;
-}
-
-interface RouteErrorBoundaryState {
-  readonly hasError: boolean;
-}
-
-class RouteErrorBoundary extends Component<RouteErrorBoundaryProps, RouteErrorBoundaryState> {
-  public override state: RouteErrorBoundaryState = { hasError: false };
-
-  public static getDerivedStateFromError(): RouteErrorBoundaryState {
-    return { hasError: true };
-  }
-
-  public override componentDidUpdate(prevProps: RouteErrorBoundaryProps): void {
-    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
-      this.setState({ hasError: false });
-    }
-  }
-
-  public override componentDidCatch(_error: Error, _info: ErrorInfo): void {
-    // Handled gracefully by fallback UI.
-  }
-
-  public override render(): ReactNode {
-    if (this.state.hasError) {
-      return (
-        <div className="panel" role="alert">
-          <div className="panel-body">
-            <p className="starter-meta">
-              Could not load this view. A new deployment may be available or the network request failed.
-            </p>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => this.setState({ hasError: false })}
-            >
-              Retry
-            </button>
-          </div>
-        </div>
-      );
-    }
-    return this.props.children;
-  }
-}
-
 /**
  * Root PrismOar application shell with low-glare blueprint theme toggle,
  * dynamic OAuth sign-in, server-enforced View As User ribbon, client-side
  * navigation, live /api/health probe, and corner mini-game.
- *
- * Example:
- * ```tsx
- * <App />
- * ```
  */
 export function App(): ReactElement {
   const [route, setRoute] = useState<RouteTab>(initialRoute);
@@ -376,7 +200,6 @@ export function App(): ReactElement {
     }
   }, [refreshMe]);
 
-  // Lazily initialize health and auth only on non-static routes.
   useEffect(() => {
     if (isStaticLegalRoute(route) || shellInitializedRef.current) {
       return;
@@ -386,7 +209,6 @@ export function App(): ReactElement {
     void loadAuth();
   }, [route, checkHealth, loadAuth]);
 
-  // Fetch recent thread summaries only when signed in on the overview route.
   useEffect(() => {
     if (route !== "overview" || me === null || threadsLoaded || recentThreadsRequestedRef.current) {
       return;
@@ -457,7 +279,6 @@ export function App(): ReactElement {
     }
   }, []);
 
-  // Lazily load starter cartridge bundles only when entering the workspace route.
   useEffect(() => {
     if (route !== "workspace" || startersRequestedRef.current) {
       return;
@@ -492,13 +313,13 @@ export function App(): ReactElement {
     }
   }
 
-  function navigate(next: RouteTab): void {
+  const navigate = useCallback((next: RouteTab): void => {
     setRoute(next);
     const nextPath = routeToPath(next);
     if (window.location.pathname !== nextPath) {
       window.history.pushState(null, "", nextPath);
     }
-  }
+  }, []);
 
   function handleNavClick(event: MouseEvent<HTMLAnchorElement>, next: RouteTab): void {
     if (!isUnmodifiedPrimaryClick(event)) {
@@ -564,104 +385,20 @@ export function App(): ReactElement {
         Skip to main content
       </a>
 
-      <div className="app-header-stack">
-        {me?.previewRole === "user" && (
-          <div className="view-as-ribbon" role="status" aria-live="polite">
-            <span>Viewing as User (admin routes return 403)</span>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => void handleToggleViewAs("exit")}
-            >
-              Exit
-            </button>
-          </div>
-        )}
-
-        <header className="topbar">
-          <a
-            href="/"
-            className="brand"
-            onClick={(event) => handleNavClick(event, "overview")}
-          >
-            <img src="/favicon.svg" alt="" width="28" height="28" className="brand-mark-img" />
-            <span>PrismOar</span>
-          </a>
-
-        <nav className="nav-tabs" aria-label="Primary navigation">
-          {(
-            [
-              "overview",
-              "workspace",
-              "diff",
-              ...(me !== null ? (["settings"] as const) : []),
-              ...(me?.effectiveRole === "admin" ? (["admin"] as const) : []),
-              "privacy",
-              "terms",
-            ] as const
-          ).map((id) => (
-            <a
-              key={id}
-              href={routeToPath(id)}
-              className={`nav-btn${route === id ? " active" : ""}`}
-              aria-current={route === id ? "page" : undefined}
-              onClick={(event) => handleNavClick(event, id)}
-            >
-              {ROUTE_META[id].navLabel}
-            </a>
-          ))}
-        </nav>
-
-        <div className="topbar-right">
-          <button
-            type="button"
-            className="health-pill"
-            title={
-              health.requestId !== null
-                ? `Request ID: ${health.requestId}${health.checkedAt !== null ? ` · checked ${health.checkedAt}` : ""} (click to re-ping)`
-                : "Click to re-ping /api/health"
-            }
-            onClick={() => void checkHealth()}
-          >
-            <span className={`health-dot${health.status === "error" ? " err" : ""}`} />
-            <span>
-              {health.status === "idle"
-                ? "api: check"
-                : health.status === "loading"
-                  ? "api: checking..."
-                  : health.status === "ok"
-                    ? "api: ok"
-                    : "api: error"}
-            </span>
-          </button>
-          <span className="sr-only" role="status" aria-live="polite">
-            {health.status === "idle" || health.status === "loading"
-              ? ""
-              : health.status === "ok"
-                ? "API health check ok."
-                : "API health check error."}
-          </span>
-
-          <button
-            type="button"
-            className="btn btn-sm"
-            aria-pressed={theme === "light"}
-            onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
-          >
-            {theme === "dark" ? "Soft Light" : "Low-Glare Dark"}
-          </button>
-
-          <AuthPopover
-            open={authMenuOpen}
-            onOpenChange={handleAuthMenuOpenChange}
-            me={me}
-            providers={providers}
-            onToggleViewAs={(nextAction) => void handleToggleViewAs(nextAction)}
-            onLogout={() => void handleLogout()}
-          />
-        </div>
-      </header>
-      </div>
+      <AppHeader
+        route={route}
+        theme={theme}
+        health={health}
+        me={me}
+        providers={providers}
+        authMenuOpen={authMenuOpen}
+        onNavClick={handleNavClick}
+        onCheckHealth={() => void checkHealth()}
+        onToggleTheme={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+        onAuthMenuOpenChange={handleAuthMenuOpenChange}
+        onToggleViewAs={(nextAction) => void handleToggleViewAs(nextAction)}
+        onLogout={() => void handleLogout()}
+      />
 
       <main
         id="main-content"

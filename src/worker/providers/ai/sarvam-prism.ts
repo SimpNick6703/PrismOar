@@ -1,3 +1,4 @@
+import { parseRecord } from "../../../shared/runtime-guards.js";
 import { safeFetch } from "../../outbound-fetch.js";
 import { buildEndpointUrl } from "./openai-compat.js";
 
@@ -19,12 +20,6 @@ export interface DecisionResult {
   readonly route: string;
   readonly confidence: number;
   readonly reasoning?: string | undefined;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
 }
 
 /**
@@ -64,7 +59,7 @@ export async function routeDecision(
       }
 
       const raw: unknown = await response.json();
-      const root = asRecord(raw);
+      const root = parseRecord(raw);
       const routeValue = root?.["route"] ?? root?.["decision"] ?? root?.["label"];
       if (typeof routeValue !== "string" || routeValue.trim().length === 0) {
         throw new Error("Prism decision response missing route string.");
