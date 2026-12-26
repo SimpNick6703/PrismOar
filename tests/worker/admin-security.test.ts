@@ -266,7 +266,7 @@ describe("admin route security hardening", () => {
       new Request(`${appOrigin}/api/admin/settings/postgres_sync.http_endpoint`, {
         method: "PATCH",
         headers,
-        body: JSON.stringify({ value: "https://archive.example.com/wal" }),
+        body: JSON.stringify({ value: "  https://archive.example.com/wal  " }),
       }),
       env,
     );
@@ -279,11 +279,12 @@ describe("admin route security hardening", () => {
       new Request(`${appOrigin}/api/admin/settings/postgres_sync.http_endpoint`, {
         method: "PATCH",
         headers,
-        body: JSON.stringify({ value: "" }),
+        body: JSON.stringify({ value: "   " }),
       }),
       env,
     );
     expect(clearEmptyRes.status).toBe(200);
+    expect(state.settings.get("postgres_sync.http_endpoint")).toBe(JSON.stringify(""));
 
     const clearNullRes = await worker.fetch(
       new Request(`${appOrigin}/api/admin/settings/postgres_sync.http_endpoint`, {

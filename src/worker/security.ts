@@ -34,7 +34,6 @@ const SENSITIVE_KEY_TOKENS = new Set<string>([
   "cookie",
   "cookies",
   "csrf",
-  "sarvam",
   "apikey",
   "secret",
   "secrets",
@@ -256,6 +255,7 @@ export function isSensitiveKey(key: string): boolean {
       if (
         (token === "api" && next === "key") ||
         (token === "private" && next === "key") ||
+        (token === "sarvam" && next === "key") ||
         (token === "auth" && (next === "header" || next === "value" || next === "key"))
       ) {
         return true;

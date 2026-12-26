@@ -236,6 +236,7 @@ export function registerAdminRoutes(
       );
     }
     const rawValue = body["value"];
+    let persistedValue: unknown = rawValue;
     if (key === "postgres_sync.http_endpoint") {
       if (rawValue !== null && typeof rawValue !== "string") {
         return jsonResponse<null>(
@@ -249,26 +250,30 @@ export function registerAdminRoutes(
           }),
         );
       }
-      if (typeof rawValue === "string" && rawValue.trim().length > 0) {
-        try {
-          assertSafeHttpsUrl(rawValue.trim());
-        } catch {
-          return jsonResponse<null>(
-            requestId,
-            errorEnvelope({
+      if (typeof rawValue === "string") {
+        const trimmed = rawValue.trim();
+        if (trimmed.length > 0) {
+          try {
+            assertSafeHttpsUrl(trimmed);
+          } catch {
+            return jsonResponse<null>(
               requestId,
-              statusCode: 400,
-              responseCode: "UNSAFE_ENDPOINT_URL",
-              message: "Endpoint must be a safe HTTPS URL on port 443.",
-              retryable: false,
-            }),
-          );
+              errorEnvelope({
+                requestId,
+                statusCode: 400,
+                responseCode: "UNSAFE_ENDPOINT_URL",
+                message: "Endpoint must be a safe HTTPS URL on port 443.",
+                retryable: false,
+              }),
+            );
+          }
         }
+        persistedValue = trimmed;
       }
     }
     const now = Date.now();
-    await setAppSetting(auth.db, key, rawValue, auth.session.userId, now);
-    const auditValue = isSensitiveKey(key) ? "[REDACTED]" : rawValue;
+    await setAppSetting(auth.db, key, persistedValue, auth.session.userId, now);
+    const auditValue = isSensitiveKey(key) ? "[REDACTED]" : persistedValue;
     await writeAuditLog(auth.db, {
       scope: "admin",
       actorUserId: auth.session.userId,

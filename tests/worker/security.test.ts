@@ -251,6 +251,9 @@ describe("verifyBearerSecret, escapeXmlText, and redactObject", () => {
       private_key: "MARKER_PRIVATE_KEY",
       webhook_secret: "MARKER_WEBHOOK",
       "x-api-key": "MARKER_X_API_KEY",
+      "x-sarvam-key": "MARKER_X_SARVAM_KEY",
+      x_sarvam_key: "MARKER_X_SARVAM_SNAKE",
+      sarvam_key: "MARKER_SARVAM_KEY",
       stack: "Error: MARKER_STACK\n    at handler (index.ts:1:1)",
       "exception.stacktrace": "Error: MARKER_OTLP_STACK\n    at run (index.ts:2:2)",
       input_tokens: 120,
@@ -259,6 +262,8 @@ describe("verifyBearerSecret, escapeXmlText, and redactObject", () => {
       token_estimate: 200,
       tokenizer_version: "v2",
       "prismoar.model": "sarvam-105b",
+      sarvam_model: "sarvam-105b",
+      sarvam_base_url: "https://api.sarvam.ai/v2",
     });
 
     expect(redacted["access_token"]).toBe("[REDACTED]");
@@ -270,6 +275,9 @@ describe("verifyBearerSecret, escapeXmlText, and redactObject", () => {
     expect(redacted["private_key"]).toBe("[REDACTED]");
     expect(redacted["webhook_secret"]).toBe("[REDACTED]");
     expect(redacted["x-api-key"]).toBe("[REDACTED]");
+    expect(redacted["x-sarvam-key"]).toBe("[REDACTED]");
+    expect(redacted["x_sarvam_key"]).toBe("[REDACTED]");
+    expect(redacted["sarvam_key"]).toBe("[REDACTED]");
     expect(redacted["stack"]).toBe("[REDACTED]");
     expect(redacted["exception.stacktrace"]).toBe("[REDACTED]");
 
@@ -279,8 +287,13 @@ describe("verifyBearerSecret, escapeXmlText, and redactObject", () => {
     expect(redacted["token_estimate"]).toBe(200);
     expect(redacted["tokenizer_version"]).toBe("v2");
     expect(redacted["prismoar.model"]).toBe("sarvam-105b");
+    expect(redacted["sarvam_model"]).toBe("sarvam-105b");
+    expect(redacted["sarvam_base_url"]).toBe("https://api.sarvam.ai/v2");
     expect(isSensitiveKey("postgres_sync.token")).toBe(true);
     expect(isSensitiveKey("token_estimate")).toBe(false);
+    expect(isSensitiveKey("sarvam_model")).toBe(false);
+    expect(isSensitiveKey("sarvam_base_url")).toBe(false);
+    expect(isSensitiveKey("x_sarvam_key")).toBe(true);
   });
 
   it("truncates deeply nested objects past max depth and handles circular references", () => {
