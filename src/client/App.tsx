@@ -376,7 +376,7 @@ export function App(): ReactElement {
         </div>
       </header>
 
-      <main className="main-container">
+      <main className={`main-container${route === "workspace" ? " workspace-wide" : ""}`}>
         {route === "overview" && (
           <BlueprintLanding
             starters={starters}
