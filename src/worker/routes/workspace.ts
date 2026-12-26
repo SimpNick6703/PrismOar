@@ -1237,11 +1237,33 @@ export function registerWorkspaceRoutes(
       return csrfErr;
     }
     const provider = c.req.param("provider") ?? "";
-    const countRow = await auth.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM user_identities WHERE user_id = ?1`)
-      .bind(auth.session.userId)
-      .first<{ cnt: number }>();
-    if ((countRow?.cnt ?? 0) <= 1) {
+    const deleteResult = await auth.db
+      .prepare(
+        `DELETE FROM user_identities
+         WHERE user_id = ?1 AND provider = ?2
+           AND (SELECT COUNT(*) FROM user_identities WHERE user_id = ?1) > 1`,
+      )
+      .bind(auth.session.userId, provider)
+      .run();
+    if ((deleteResult.meta?.changes ?? 0) === 0) {
+      const targetRow = await auth.db
+        .prepare(
+          `SELECT 1 AS found FROM user_identities WHERE user_id = ?1 AND provider = ?2 LIMIT 1`,
+        )
+        .bind(auth.session.userId, provider)
+        .first<{ found: number }>();
+      if (targetRow === null) {
+        return jsonResponse<null>(
+          requestId,
+          errorEnvelope({
+            requestId,
+            statusCode: 404,
+            responseCode: "IDENTITY_NOT_FOUND",
+            message: "Linked identity was not found.",
+            retryable: false,
+          }),
+        );
+      }
       return jsonResponse<null>(
         requestId,
         errorEnvelope({
@@ -1253,10 +1275,6 @@ export function registerWorkspaceRoutes(
         }),
       );
     }
-    await auth.db
-      .prepare(`DELETE FROM user_identities WHERE user_id = ?1 AND provider = ?2`)
-      .bind(auth.session.userId, provider)
-      .run();
 
     await writeAuditLog(auth.db, {
       scope: "user",

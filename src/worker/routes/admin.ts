@@ -803,10 +803,33 @@ export function registerAdminRoutes(
     }
     const provider = c.req.param("provider") ?? "";
     const providerUserId = c.req.param("providerUserId") ?? "";
-    const countRow = await auth.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM admin_allowlist`)
-      .first<{ cnt: number }>();
-    if ((countRow?.cnt ?? 0) <= 1) {
+    const deleteResult = await auth.db
+      .prepare(
+        `DELETE FROM admin_allowlist
+         WHERE provider = ?1 AND provider_user_id = ?2
+           AND (SELECT COUNT(*) FROM admin_allowlist) > 1`,
+      )
+      .bind(provider, providerUserId)
+      .run();
+    if ((deleteResult.meta?.changes ?? 0) === 0) {
+      const targetRow = await auth.db
+        .prepare(
+          `SELECT 1 AS found FROM admin_allowlist WHERE provider = ?1 AND provider_user_id = ?2 LIMIT 1`,
+        )
+        .bind(provider, providerUserId)
+        .first<{ found: number }>();
+      if (targetRow === null) {
+        return jsonResponse<null>(
+          requestId,
+          errorEnvelope({
+            requestId,
+            statusCode: 404,
+            responseCode: "ADMIN_NOT_FOUND",
+            message: "Admin entry was not found in the allowlist.",
+            retryable: false,
+          }),
+        );
+      }
       return jsonResponse<null>(
         requestId,
         errorEnvelope({
@@ -818,10 +841,6 @@ export function registerAdminRoutes(
         }),
       );
     }
-    await auth.db
-      .prepare(`DELETE FROM admin_allowlist WHERE provider = ?1 AND provider_user_id = ?2`)
-      .bind(provider, providerUserId)
-      .run();
     await writeAuditLog(auth.db, {
       scope: "admin",
       actorUserId: auth.session.userId,

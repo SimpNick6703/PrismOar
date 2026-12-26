@@ -293,8 +293,6 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
       );
     }
 
-    await seedInitialAdmins(c.env.DB, c.env.INITIAL_ADMIN_IDENTITIES);
-
     let identity;
     try {
       identity = await exchangeOAuthCode(provider, config, code, consumed.pkce_verifier);
@@ -315,6 +313,8 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
         { status: 502, headers },
       );
     }
+
+    await seedInitialAdmins(c.env.DB, c.env.INITIAL_ADMIN_IDENTITIES);
 
     const existingIdentity = await c.env.DB.prepare(
       `SELECT user_id FROM user_identities WHERE provider = ? AND provider_user_id = ?`,
