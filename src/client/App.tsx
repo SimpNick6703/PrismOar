@@ -3,12 +3,15 @@ import type { ApiEnvelope } from "../shared/api-envelope.js";
 import type { CartridgeBundle } from "../shared/cartridge-schema.js";
 import { formatLocalTime } from "../shared/format-time.js";
 import { BlueprintLanding } from "./components/BlueprintLanding.js";
+import { AdminConsole } from "./components/AdminConsole.js";
 import { CircuitMiniGame } from "./components/CircuitMiniGame.js";
 import { LegalPages } from "./components/LegalPages.js";
+import { SettingsView } from "./components/SettingsView.js";
 import { SplitDiffDemo } from "./components/SplitDiffDemo.js";
 import { WorkspaceView } from "./components/WorkspaceView.js";
+import { readCookie } from "./api.js";
 
-type RouteTab = "overview" | "workspace" | "diff" | "privacy" | "terms";
+type RouteTab = "overview" | "workspace" | "diff" | "settings" | "admin" | "privacy" | "terms";
 
 interface HealthState {
   readonly status: "loading" | "ok" | "error";
@@ -31,6 +34,9 @@ interface MePayload {
   readonly actualRole: "admin" | "user";
   readonly effectiveRole: "admin" | "user";
   readonly previewRole: "user" | null;
+  readonly features?: {
+    readonly userAuditLogEnabled?: boolean;
+  };
 }
 
 const STARTER_PATHS: readonly string[] = [
@@ -39,23 +45,14 @@ const STARTER_PATHS: readonly string[] = [
   "/starters/auth-edge-security.json",
 ];
 
-function readCookie(name: string): string {
-  const prefix = `${name}=`;
-  for (const part of document.cookie.split(";")) {
-    const trimmed = part.trim();
-    if (trimmed.startsWith(prefix)) {
-      return trimmed.slice(prefix.length);
-    }
-  }
-  return "";
-}
-
 function initialRoute(): RouteTab {
   const path = window.location.pathname;
   if (path === "/privacy") return "privacy";
   if (path === "/terms") return "terms";
   if (path === "/workspace") return "workspace";
   if (path === "/diff") return "diff";
+  if (path === "/settings") return "settings";
+  if (path === "/admin") return "admin";
   return "overview";
 }
 
@@ -222,6 +219,8 @@ export function App(): ReactElement {
               ["overview", "Overview"],
               ["workspace", "Workspace"],
               ["diff", "Diff Viewer"],
+              ...(me !== null ? ([["settings", "Settings"]] as const) : []),
+              ...(me?.effectiveRole === "admin" ? ([["admin", "Admin"]] as const) : []),
               ["privacy", "Privacy"],
               ["terms", "Terms"],
             ] as const
@@ -343,12 +342,17 @@ export function App(): ReactElement {
             starters={starters}
             activeBundle={activeBundle}
             onSelectBundle={setActiveBundle}
+            signedIn={me !== null}
           />
         )}
         {route === "workspace" && activeBundle === null && (
           <p className="starter-meta">Loading starter bundles...</p>
         )}
         {route === "diff" && <SplitDiffDemo />}
+        {route === "settings" && me !== null && (
+          <SettingsView userAuditLogEnabled={me.features?.userAuditLogEnabled !== false} />
+        )}
+        {route === "admin" && me?.effectiveRole === "admin" && <AdminConsole />}
         {route === "privacy" && <LegalPages kind="privacy" />}
         {route === "terms" && <LegalPages kind="terms" />}
       </main>
