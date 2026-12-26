@@ -161,6 +161,7 @@ export function BlueprintLanding({
             key={modeId}
             type="button"
             className={`mode-pill${customMode === modeId ? " active" : ""}`}
+            aria-pressed={customMode === modeId}
             onClick={() => setCustomMode(modeId)}
           >
             {modeLabel}

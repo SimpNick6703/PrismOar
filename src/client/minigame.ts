@@ -21,6 +21,44 @@ export interface DuelState {
   readonly score: DuelScore;
 }
 
+export interface DuelCellA11y {
+  readonly ariaLabel: string;
+  readonly ariaPressed: boolean | undefined;
+}
+
+/**
+ * Computes the accessible label and toggle pressed state for a 3x3 duel cell.
+ * Only player-owned cells expose `aria-pressed` since only player markers can
+ * be toggled for movement selection (WCAG 2.2 SC 4.1.2).
+ *
+ * Example:
+ * ```ts
+ * describeDuelCell(4, "player", true, false, false);
+ * // { ariaLabel: "Cell 5 player, selected", ariaPressed: true }
+ * ```
+ */
+export function describeDuelCell(
+  index: number,
+  owner: DuelCell,
+  isSelected: boolean,
+  isValidTarget: boolean,
+  isWin: boolean,
+): DuelCellA11y {
+  const base = owner ?? (isValidTarget ? "valid move" : "empty");
+  const suffixes: string[] = [];
+  if (isSelected) {
+    suffixes.push("selected");
+  }
+  if (isWin) {
+    suffixes.push("winning line");
+  }
+  const suffix = suffixes.length > 0 ? `, ${suffixes.join(", ")}` : "";
+  return {
+    ariaLabel: `Cell ${index + 1} ${base}${suffix}`,
+    ariaPressed: owner === "player" ? isSelected : undefined,
+  };
+}
+
 const CENTER_INDEX = 4;
 
 // Only straight lines passing through the center cell (4) count as wins.
