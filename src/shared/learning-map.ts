@@ -64,20 +64,34 @@ function hasOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
 
 function shorten(text: string, maxLen = 26): string {
   const clean = text.trim().replace(/\s+/g, " ");
-  if (clean.length <= maxLen) {
+  const chars = Array.from(clean);
+  if (chars.length <= maxLen) {
     return clean;
   }
-  return `${clean.slice(0, maxLen - 3).trim()}...`;
+  if (maxLen < 4) {
+    return chars.slice(0, Math.max(0, maxLen)).join("");
+  }
+  return `${chars.slice(0, maxLen - 3).join("").trim()}...`;
 }
 
 function extractSections(markdown: string): Array<{ title: string; branches: string[] }> {
   const sections: Array<{ title: string; branches: string[] }> = [];
-  const normalized = markdown.replace(/\s+(#{2,3}\s+)/g, "\n$1");
-  const lines = normalized.split(/\r?\n/);
+  const lines = markdown.split(/\r?\n/);
 
   let current: { title: string; branches: string[] } | null = null;
+  let inFence = false;
   for (const rawLine of lines) {
     const line = rawLine.trim();
+    if (!inFence && /^```[^`]*$/.test(line)) {
+      inFence = true;
+      continue;
+    }
+    if (inFence) {
+      if (/^```\s*$/.test(line)) {
+        inFence = false;
+      }
+      continue;
+    }
     const headingMatch = /^#{2,3}\s+(.+)$/.exec(line);
     if (headingMatch !== null && headingMatch[1] !== undefined) {
       const cleanTitle = headingMatch[1].replace(/[*`?:.]+$/g, "").replace(/\*\*/g, "").trim();
@@ -113,10 +127,12 @@ export function buildLearningMap(
   topicTitle: string,
   messages: readonly MapMessageInput[],
 ): LearningMap {
-  const cleanTopic = topicTitle.trim() || "Learning Goal";
-  const conciseTopic = cleanTopic.includes(":")
-    ? (cleanTopic.split(":").pop() ?? cleanTopic).trim()
-    : cleanTopic;
+  const rawTopic = topicTitle.trim();
+  const cleanTopic = rawTopic.replace(/^[\s:]+|[\s:]+$/g, "") || "Learning Goal";
+  const afterColon = rawTopic.includes(":")
+    ? (rawTopic.split(":").pop() ?? "").trim()
+    : "";
+  const conciseTopic = afterColon.length > 0 ? afterColon : cleanTopic;
   const anchorTokens = significantTokens(cleanTopic);
 
   const nodes: LearningNode[] = [
@@ -154,6 +170,19 @@ export function buildLearningMap(
           depth: currentDepth,
           lane: 0,
         });
+
+        const mergedIds = new Set<string>(openFrontier);
+        for (let ni = 0; ni < nodes.length; ni += 1) {
+          const existing = nodes[ni];
+          if (
+            existing !== undefined &&
+            mergedIds.has(existing.id) &&
+            existing.kind === "branch" &&
+            existing.status === "upcoming"
+          ) {
+            nodes[ni] = { ...existing, status: "covered" };
+          }
+        }
 
         openFrontier.forEach((srcId, idx) => {
           edges.push({
