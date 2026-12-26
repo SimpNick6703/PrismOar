@@ -8,6 +8,9 @@ function assertSecurityHeaders(res: Response): void {
   expect(res.headers.get("Referrer-Policy")).toBe("no-referrer");
   expect(res.headers.get("Cache-Control")).toBe("no-store");
   expect(res.headers.get("Permissions-Policy")).toContain("camera=()");
+  const hsts = res.headers.get("Strict-Transport-Security") ?? "";
+  expect(hsts).toBe("max-age=31536000; includeSubDomains");
+  expect(hsts).not.toContain("preload");
   const csp = res.headers.get("Content-Security-Policy") ?? "";
   expect(csp).toContain("default-src 'self'");
   expect(csp).toContain("script-src 'self'");
