@@ -100,17 +100,61 @@ export async function syncWalBatch(
 }
 
 const EXPIRED_RESERVATION_BATCH_LIMIT = 50;
+const DEFAULT_MAINTENANCE_BATCH_LIMIT = 500;
+const MAX_MAINTENANCE_BATCH_LIMIT = 1_000;
+const MAX_THREAD_FLUSH_BATCH_LIMIT = 50;
+
+function clampBatchLimit(limit: number, maxLimit = MAX_MAINTENANCE_BATCH_LIMIT): number {
+  if (!Number.isFinite(limit)) {
+    return Math.min(DEFAULT_MAINTENANCE_BATCH_LIMIT, maxLimit);
+  }
+  return Math.max(1, Math.min(maxLimit, Math.floor(limit)));
+}
 
 /**
  * Cleans expired short-lived auth states, sessions, 15d BYOK keys, idempotency keys,
- * and stale credit reservations while reclaiming reserved_inr on credit_balances atomically.
+ * and stale credit reservations in bounded batches per Cron tick while reclaiming
+ * reserved_inr on credit_balances atomically.
  */
-export async function expireTransientRecords(db: D1Database, nowMs = Date.now()): Promise<void> {
+export async function expireTransientRecords(
+  db: D1Database,
+  nowMs = Date.now(),
+  batchLimit = DEFAULT_MAINTENANCE_BATCH_LIMIT,
+): Promise<void> {
+  const safeLimit = clampBatchLimit(batchLimit);
   await db.batch([
-    db.prepare(`DELETE FROM oauth_states WHERE expires_at <= ?1`).bind(nowMs),
-    db.prepare(`DELETE FROM sessions WHERE expires_at <= ?1`).bind(nowMs),
-    db.prepare(`DELETE FROM byok_credentials WHERE expires_at <= ?1`).bind(nowMs),
-    db.prepare(`DELETE FROM idempotency_keys WHERE expires_at <= ?1`).bind(nowMs),
+    db
+      .prepare(
+        `DELETE FROM oauth_states
+         WHERE state_hash IN (
+           SELECT state_hash FROM oauth_states WHERE expires_at <= ?1 LIMIT ?2
+         )`,
+      )
+      .bind(nowMs, safeLimit),
+    db
+      .prepare(
+        `DELETE FROM sessions
+         WHERE token_hash IN (
+           SELECT token_hash FROM sessions WHERE expires_at <= ?1 LIMIT ?2
+         )`,
+      )
+      .bind(nowMs, safeLimit),
+    db
+      .prepare(
+        `DELETE FROM byok_credentials
+         WHERE user_id IN (
+           SELECT user_id FROM byok_credentials WHERE expires_at <= ?1 LIMIT ?2
+         )`,
+      )
+      .bind(nowMs, safeLimit),
+    db
+      .prepare(
+        `DELETE FROM idempotency_keys
+         WHERE rowid IN (
+           SELECT rowid FROM idempotency_keys WHERE expires_at <= ?1 LIMIT ?2
+         )`,
+      )
+      .bind(nowMs, safeLimit),
   ]);
 
   const expiredRes = await db
@@ -175,10 +219,12 @@ export async function flushAgedSyncedRows(
   flushAfterDays = 30,
   nowMs = Date.now(),
   syncMode = "disabled",
-  maxExpiredThreads = 100,
+  maxExpiredThreads = MAX_THREAD_FLUSH_BATCH_LIMIT,
+  batchLimit = DEFAULT_MAINTENANCE_BATCH_LIMIT,
 ): Promise<number> {
   const safeDays = Math.max(15, Math.min(365, Math.floor(flushAfterDays)));
-  const safeThreadLimit = Math.max(1, Math.min(500, Math.floor(maxExpiredThreads)));
+  const safeLimit = clampBatchLimit(batchLimit);
+  const safeThreadLimit = clampBatchLimit(maxExpiredThreads, MAX_THREAD_FLUSH_BATCH_LIMIT);
   const cutoff = nowMs - safeDays * DAY_MS;
   let deleted = 0;
 
@@ -208,14 +254,35 @@ export async function flushAgedSyncedRows(
 
   const stmts: D1PreparedStatement[] = [
     db
-      .prepare(`DELETE FROM request_logs WHERE created_at < ?1 AND synced_seq IS NOT NULL AND synced_seq <= ?2`)
-      .bind(cutoff, lastSeq),
+      .prepare(
+        `DELETE FROM request_logs
+         WHERE request_id IN (
+           SELECT request_id FROM request_logs
+           WHERE created_at < ?1 AND synced_seq IS NOT NULL AND synced_seq <= ?2
+           LIMIT ?3
+         )`,
+      )
+      .bind(cutoff, lastSeq, safeLimit),
     db
-      .prepare(`DELETE FROM telemetry_events WHERE created_at < ?1 AND synced_seq IS NOT NULL AND synced_seq <= ?2`)
-      .bind(cutoff, lastSeq),
+      .prepare(
+        `DELETE FROM telemetry_events
+         WHERE id IN (
+           SELECT id FROM telemetry_events
+           WHERE created_at < ?1 AND synced_seq IS NOT NULL AND synced_seq <= ?2
+           LIMIT ?3
+         )`,
+      )
+      .bind(cutoff, lastSeq, safeLimit),
     db
-      .prepare(`DELETE FROM audit_logs WHERE created_at < ?1 AND synced_seq IS NOT NULL AND synced_seq <= ?2`)
-      .bind(cutoff, lastSeq),
+      .prepare(
+        `DELETE FROM audit_logs
+         WHERE id IN (
+           SELECT id FROM audit_logs
+           WHERE created_at < ?1 AND synced_seq IS NOT NULL AND synced_seq <= ?2
+           LIMIT ?3
+         )`,
+      )
+      .bind(cutoff, lastSeq, safeLimit),
   ];
 
   if (syncMode !== "disabled") {
@@ -239,7 +306,7 @@ export async function flushAgedSyncedRows(
 }
 
 /**
- * Marks up to maxDeletes expired 24h exported_repos rows per Cron run to stay within subrequest caps.
+ * Marks up to maxDeletes expired 24h exported_repos rows per Cron run in a single UPDATE.
  */
 export async function expireExportedRepos(
   db: D1Database,
@@ -261,10 +328,10 @@ export async function expireExportedRepos(
   if (names.length === 0) {
     return 0;
   }
-  await db.batch(
-    names.map((name) =>
-      db.prepare(`UPDATE exported_repos SET status = 'expired' WHERE repo_name = ?1`).bind(name),
-    ),
-  );
+  const placeholders = names.map((_, idx) => `?${idx + 1}`).join(", ");
+  await db
+    .prepare(`UPDATE exported_repos SET status = 'expired' WHERE repo_name IN (${placeholders})`)
+    .bind(...names)
+    .run();
   return names.length;
 }
