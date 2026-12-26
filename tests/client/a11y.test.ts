@@ -111,7 +111,8 @@ describe("Route metadata, landmarks, and single h1 per view", () => {
         recentPaths: [],
         onStartCustomPath: () => undefined,
         onOpenRecentPath: () => undefined,
-        onOpenDiff: () => undefined,
+        onOpenStarter: () => undefined,
+        onSignInClick: () => undefined,
       }),
     );
     expect(html).toContain('aria-pressed="true">Guided Chat</button>');

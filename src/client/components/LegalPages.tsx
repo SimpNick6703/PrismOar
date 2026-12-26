@@ -16,11 +16,15 @@ export function LegalPages({ kind }: LegalPageProps): ReactElement {
   if (kind === "privacy") {
     return (
       <article className="legal-card">
-        <span className="eyebrow">Static Policy</span>
+        <span className="eyebrow">Static Policy · Effective 2026-12-26</span>
         <h1>Privacy Policy</h1>
         <p>
           PrismOar minimizes stored data and separates operational history from exported
-          document snapshots.
+          document snapshots. Source code and issue reporting are available at{" "}
+          <a href="https://github.com/SimpNick6703/PrismOar" rel="noreferrer" target="_blank">
+            github.com/SimpNick6703/PrismOar
+          </a>
+          .
         </p>
         <h2>Authentication &amp; Accounts</h2>
         <p>
@@ -39,7 +43,11 @@ export function LegalPages({ kind }: LegalPageProps): ReactElement {
         </ul>
         <h2>Retention &amp; Audit Logs</h2>
         <ul>
-          <li>Active learning threads retain on a 30-day sliding window from last activity.</li>
+          <li>
+            Active learning threads remain visible on a 30-day sliding window from last activity.
+            Expired threads are hidden from active views after 30 days and physically deleted
+            from D1 only when WAL archive sync is enabled and completes.
+          </li>
           <li>On-demand Git exports expire 24 hours after creation.</li>
           <li>
             Append-only audit logs record durable configuration and account mutations without
@@ -52,11 +60,15 @@ export function LegalPages({ kind }: LegalPageProps): ReactElement {
 
   return (
     <article className="legal-card">
-      <span className="eyebrow">Static Terms</span>
+      <span className="eyebrow">Static Terms · Effective 2026-12-26</span>
       <h1>Terms of Service</h1>
       <p>
         PrismOar is provided under the MIT License for skill learning, architectural exploration,
-        and portable text/document snapshots.
+        and portable text/document snapshots. Source code and license terms are published at{" "}
+        <a href="https://github.com/SimpNick6703/PrismOar" rel="noreferrer" target="_blank">
+          github.com/SimpNick6703/PrismOar
+        </a>
+        .
       </p>
       <h2>Acceptable Use</h2>
       <ul>

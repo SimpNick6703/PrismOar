@@ -13,7 +13,19 @@ import {
 } from "react";
 import type { CartridgeBundle } from "../../shared/cartridge-schema.js";
 import { formatLocalDateTime } from "../../shared/format-time.js";
-import { buildLearningMap, type LearningMap as LearningMapModel, type LearningNode } from "../../shared/learning-map.js";
+import {
+  buildLearningMap,
+  buildStarterLearningMap,
+  type LearningMap as LearningMapModel,
+  type LearningNode,
+} from "../../shared/learning-map.js";
+import {
+  parseArray,
+  parseBoolean,
+  parseFiniteNumber,
+  parseRecord,
+  parseString,
+} from "../../shared/runtime-guards.js";
 import { apiFetch, getSessionByokKey } from "../api.js";
 import {
   clampZoom,
@@ -42,6 +54,7 @@ interface WorkspaceViewProps {
   readonly signedIn?: boolean;
   readonly initialThreadId?: string | null;
   readonly pendingTopic?: string | null;
+  readonly onSignInClick?: () => void;
   readonly onClearLaunchState?: () => void;
   readonly initialThreads?: readonly ThreadSummary[];
   readonly threadsLoaded?: boolean;
@@ -63,6 +76,135 @@ interface PrefillRequest {
   readonly text: string;
   readonly version: number;
 }
+
+interface ThreadDetailData {
+  readonly thread: { readonly id: string; readonly title: string };
+  readonly messages: ReadonlyArray<{
+    readonly id: string;
+    readonly role: string;
+    readonly contentText: string;
+    readonly createdAt: number;
+  }>;
+}
+
+interface TurnResponseData {
+  readonly title: string;
+  readonly assistantMessage: {
+    readonly id: string;
+    readonly contentText: string;
+    readonly createdAt: number;
+  };
+}
+
+interface TranscriptSearchHit {
+  readonly messageId: string;
+  readonly snippet: string;
+}
+
+function parseThreadSummary(value: unknown): ThreadSummary | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const title = parseString(rec["title"]);
+  const mode = parseString(rec["mode"]);
+  const lastActivityAt = parseFiniteNumber(rec["lastActivityAt"]);
+  if (id === null || title === null || mode === null || lastActivityAt === null) return null;
+  return { id, title, mode, lastActivityAt };
+}
+
+const parseThreadSummaries = parseArray(parseThreadSummary);
+
+function parseModelItem(value: unknown): WorkspaceModelItem | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  if (id === null) return null;
+  const rawDisplayName = rec["displayName"];
+  const rawContextLength = rec["contextLength"];
+  let displayName: string | undefined;
+  if (rawDisplayName !== undefined) {
+    const parsedName = parseString(rawDisplayName);
+    if (parsedName === null) return null;
+    displayName = parsedName;
+  }
+  let contextLength: number | undefined;
+  if (rawContextLength !== undefined) {
+    const parsedCtx = parseFiniteNumber(rawContextLength);
+    if (parsedCtx === null) return null;
+    contextLength = parsedCtx;
+  }
+  return { id, displayName, contextLength };
+}
+
+const parseModelItems = parseArray(parseModelItem);
+
+function parseModelsResponse(value: unknown): { readonly models: readonly WorkspaceModelItem[] } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const models = parseModelItems(rec["models"]);
+  if (models === null) return null;
+  return { models };
+}
+
+function parseCreditsSummary(value: unknown): CreditsSummary | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const percentUsed = parseFiniteNumber(rec["percentUsed"]);
+  const byokSaved = parseBoolean(rec["byokSaved"]);
+  if (percentUsed === null || byokSaved === null) return null;
+  return { percentUsed, byokSaved };
+}
+
+function parseThreadMessage(
+  value: unknown,
+): { readonly id: string; readonly role: string; readonly contentText: string; readonly createdAt: number } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const role = parseString(rec["role"]);
+  const contentText = parseString(rec["contentText"]);
+  const createdAt = parseFiniteNumber(rec["createdAt"]);
+  if (id === null || role === null || contentText === null || createdAt === null) return null;
+  return { id, role, contentText, createdAt };
+}
+
+const parseThreadMessages = parseArray(parseThreadMessage);
+
+function parseThreadDetail(value: unknown): ThreadDetailData | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const threadRec = parseRecord(rec["thread"]);
+  if (threadRec === null) return null;
+  const id = parseString(threadRec["id"]);
+  const title = parseString(threadRec["title"]);
+  const messages = parseThreadMessages(rec["messages"]);
+  if (id === null || title === null || messages === null) return null;
+  return { thread: { id, title }, messages };
+}
+
+function parseTurnResponse(value: unknown): TurnResponseData | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const title = parseString(rec["title"]);
+  const msgRec = parseRecord(rec["assistantMessage"]);
+  if (title === null || msgRec === null) return null;
+  const id = parseString(msgRec["id"]);
+  const contentText = parseString(msgRec["contentText"]);
+  const createdAt = parseFiniteNumber(msgRec["createdAt"]);
+  if (id === null || contentText === null || createdAt === null) return null;
+  return { title, assistantMessage: { id, contentText, createdAt } };
+}
+
+function parseTranscriptSearchHit(value: unknown): TranscriptSearchHit | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const messageId = parseString(rec["messageId"]);
+  const snippet = parseString(rec["snippet"]);
+  if (messageId === null || snippet === null) return null;
+  return { messageId, snippet };
+}
+
+const parseTranscriptSearchHits = parseArray(parseTranscriptSearchHit);
 function nodeStroke(kind: LearningNode["kind"], status: LearningNode["status"]): string {
   if (kind === "goal") return "var(--sage)";
   if (kind === "detour") return "var(--amber)";
@@ -599,6 +741,7 @@ export function WorkspaceView({
   signedIn = false,
   initialThreadId = null,
   pendingTopic = null,
+  onSignInClick,
   onClearLaunchState,
   initialThreads,
   threadsLoaded = false,
@@ -607,7 +750,19 @@ export function WorkspaceView({
   const [orientation, setOrientation] = useState<Orientation>("LR");
   const [leftCollapsed, setLeftCollapsed] = useState(false);
   const [chatCollapsed, setChatCollapsed] = useState(false);
-  const [selectedNodeId, setSelectedNodeId] = useState<string>("node-start");
+  const [starterFilesOpen, setStarterFilesOpen] = useState(false);
+  const [selectedFilePath, setSelectedFilePath] = useState<string>(
+    () =>
+      activeBundle.files.find((f) => f.path.endsWith(".md"))?.path ??
+      activeBundle.files[0]?.path ??
+      "",
+  );
+  const [usingStarterPreview, setUsingStarterPreview] = useState<boolean>(
+    () => pendingTopic === null && initialThreadId === null,
+  );
+  const [selectedNodeId, setSelectedNodeId] = useState<string>(
+    () => activeBundle.graph.nodes[0]?.id ?? "node-start",
+  );
   const [prefillRequest, setPrefillRequest] = useState<PrefillRequest | null>(null);
   const [viewResetKey, setViewResetKey] = useState(0);
   const [searchNote, setSearchNote] = useState<string | null>(null);
@@ -633,7 +788,9 @@ export function WorkspaceView({
     {
       id: "init-1",
       role: "system",
-      text: `Ready to explore "${activeBundle.title}". Send a message below to build checkpoints from your start point toward your goal.`,
+      text: signedIn
+        ? `Ready to explore "${activeBundle.title}". Send a message below to build checkpoints from your start point toward your goal.`
+        : `Previewing "${activeBundle.title}". Guest mode records notes locally; sign in for live AI replies and automatic checkpoints.`,
       createdAtMs: Date.now(),
     },
   ]);
@@ -667,9 +824,9 @@ export function WorkspaceView({
       const modelsPath = includeProvisioned ? "/api/models?includeProvisioned=true" : "/api/models";
       try {
         const [thrRes, modRes, credRes] = await Promise.all([
-          threadsLoaded ? Promise.resolve(null) : apiFetch<readonly ThreadSummary[]>("/api/threads"),
-          apiFetch<{ models: readonly WorkspaceModelItem[] }>(modelsPath),
-          apiFetch<CreditsSummary>("/api/me/credits"),
+          threadsLoaded ? Promise.resolve(null) : apiFetch("/api/threads", parseThreadSummaries),
+          apiFetch(modelsPath, parseModelsResponse),
+          apiFetch("/api/me/credits", parseCreditsSummary),
         ]);
         if (cancelled) {
           return;
@@ -721,31 +878,59 @@ export function WorkspaceView({
     if (pendingTopic !== null && pendingTopic.trim().length > 0) {
       requestComposerText(pendingTopic);
       setActiveThreadId(null);
+      setUsingStarterPreview(false);
       setActiveTopicTitle(pendingTopic);
+      setSelectedNodeId("node-start");
       requestViewReset();
       setMessages([
         {
           id: `topic-${Date.now()}`,
           role: "system",
-          text: `Ready to start "${pendingTopic}". Press Send to begin building your checkpoints.`,
+          text: signedIn
+            ? `Ready to start "${pendingTopic}". Press Send to begin building your checkpoints.`
+            : `Ready to start "${pendingTopic}". Guest mode records notes locally; sign in for live AI replies and automatic checkpoints.`,
           createdAtMs: Date.now(),
         },
       ]);
       onClearLaunchState?.();
     } else if (signedIn && initialThreadId !== null) {
+      setUsingStarterPreview(false);
       void handleOpenThread(initialThreadId);
       onClearLaunchState?.();
     }
   }, [pendingTopic, initialThreadId, signedIn, requestComposerText, requestViewReset]);
 
-  const learningMap = useMemo(
-    () =>
-      buildLearningMap(
-        activeTopicTitle,
-        messages.map((m) => ({ role: m.role, text: m.text })),
-      ),
-    [activeTopicTitle, messages],
+  const hasAssistantMessages = useMemo(
+    () => messages.some((m) => m.role === "assistant"),
+    [messages],
   );
+
+  const learningMap = useMemo(() => {
+    if (usingStarterPreview && !hasAssistantMessages && activeBundle.graph.nodes.length > 0) {
+      return buildStarterLearningMap(activeBundle.graph);
+    }
+    return buildLearningMap(
+      activeTopicTitle,
+      messages.map((m) => ({ role: m.role, text: m.text })),
+    );
+  }, [usingStarterPreview, hasAssistantMessages, activeBundle.graph, activeTopicTitle, messages]);
+
+  const activeStarterFile = useMemo(
+    () =>
+      activeBundle.files.find((f) => f.path === selectedFilePath) ??
+      activeBundle.files.find((f) => f.path.endsWith(".md")) ??
+      activeBundle.files[0] ??
+      null,
+    [activeBundle.files, selectedFilePath],
+  );
+
+  function handleSelectMapNode(nodeId: string): void {
+    setSelectedNodeId(nodeId);
+    const matchingPath = `nodes/${nodeId}.md`;
+    if (activeBundle.files.some((f) => f.path === matchingPath)) {
+      setSelectedFilePath(matchingPath);
+    }
+  }
 
   // Compute clean LR or TD coordinates from (depth, lane) so parallel branches spread cleanly
   const { nodeCoords, canvasW, canvasH } = useMemo(() => {
@@ -759,8 +944,9 @@ export function WorkspaceView({
       if (node.lane > maxLane) maxLane = node.lane;
     }
 
-    const depthStep = orientation === "LR" ? 190 : 108;
-    const laneStep = orientation === "LR" ? 86 : 168;
+    const hasEdgeLabels = learningMap.edges.some((e) => e.label !== undefined && e.label.length > 0);
+    const depthStep = orientation === "LR" ? (hasEdgeLabels ? 265 : 190) : hasEdgeLabels ? 124 : 108;
+    const laneStep = orientation === "LR" ? (hasEdgeLabels ? 104 : 86) : hasEdgeLabels ? 210 : 168;
     const laneSpan = Math.max(1, maxLane - minLane);
 
     for (const node of learningMap.nodes) {
@@ -792,25 +978,30 @@ export function WorkspaceView({
   function handleSwitchStarter(bundle: CartridgeBundle): void {
     onSelectBundle(bundle);
     setActiveThreadId(null);
+    setUsingStarterPreview(true);
     setActiveTopicTitle(bundle.title);
+    setSelectedNodeId(bundle.graph.nodes[0]?.id ?? "node-start");
+    setSelectedFilePath(
+      bundle.files.find((f) => f.path.endsWith(".md"))?.path ?? bundle.files[0]?.path ?? "",
+    );
     requestViewReset();
     setMessages([
       {
         id: `switch-${Date.now()}`,
         role: "system",
-        text: `Switched to "${bundle.title}". Send a message below to advance step by step.`,
+        text: signedIn
+          ? `Switched to "${bundle.title}". Send a message below to advance step by step.`
+          : `Switched to "${bundle.title}". Guest mode records notes locally; sign in for live AI replies and automatic checkpoints.`,
         createdAtMs: Date.now(),
       },
     ]);
   }
 
   async function handleOpenThread(threadId: string): Promise<void> {
-    const res = await apiFetch<{
-      thread: { id: string; title: string };
-      messages: ReadonlyArray<{ id: string; role: string; contentText: string; createdAt: number }>;
-    }>(`/api/threads/${threadId}`);
+    const res = await apiFetch(`/api/threads/${threadId}`, parseThreadDetail);
     if (res.ok && res.envelope?.data) {
       setActiveThreadId(threadId);
+      setUsingStarterPreview(false);
       setActiveTopicTitle(res.envelope.data.thread.title);
       setLastRequestId(res.envelope.requestId);
       setExportStatus(null);
@@ -835,21 +1026,25 @@ export function WorkspaceView({
 
   async function handleNewThread(): Promise<void> {
     setActiveThreadId(null);
+    setUsingStarterPreview(false);
     setActiveTopicTitle("New learning goal");
+    setSelectedNodeId("node-start");
     requestViewReset();
     requestComposerText("");
     setMessages([
       {
         id: `new-${Date.now()}`,
         role: "system",
-        text: "Type what you want to learn below to start a new thread and build its map.",
+        text: signedIn
+          ? "Type what you want to learn below to start a new thread and build its map."
+          : "Type what you want to learn below to record local notes, or sign in for live AI replies.",
         createdAtMs: Date.now(),
       },
     ]);
   }
 
   const refreshCredits = useCallback(async (): Promise<void> => {
-    const credRes = await apiFetch<CreditsSummary>("/api/me/credits");
+    const credRes = await apiFetch("/api/me/credits", parseCreditsSummary);
     if (credRes.ok && credRes.envelope?.data) {
       setCredits(credRes.envelope.data);
     }
@@ -882,7 +1077,7 @@ export function WorkspaceView({
       try {
         let threadId = activeThreadId;
         if (threadId === null) {
-          const created = await apiFetch<ThreadSummary>("/api/threads", {
+          const created = await apiFetch("/api/threads", parseThreadSummary, {
             method: "POST",
             body: JSON.stringify({ mode: activeBundle.mode, starterId: activeBundle.id }),
           });
@@ -902,10 +1097,7 @@ export function WorkspaceView({
         setMessages((prev) => [...prev, { id: currentOptimisticId, role: "user", text: trimmed, createdAtMs: now }]);
         const chosenMeta = models.find((m) => m.id === selectedModel);
         const activeNode = learningMap.nodes.find((n) => n.id === selectedNodeId);
-        const turnRes = await apiFetch<{
-          title: string;
-          assistantMessage: { id: string; contentText: string; createdAt: number };
-        }>(`/api/threads/${threadId}/turn`, {
+        const turnRes = await apiFetch(`/api/threads/${threadId}/turn`, parseTurnResponse, {
           method: "POST",
           body: JSON.stringify({
             message: trimmed,
@@ -966,8 +1158,9 @@ export function WorkspaceView({
         setSearchNote("Open a saved thread first.");
         return;
       }
-      const res = await apiFetch<ReadonlyArray<{ messageId: string; snippet: string }>>(
+      const res = await apiFetch(
         `/api/threads/${activeThreadId}/transcript/search?q=${encodeURIComponent(query.trim())}`,
+        parseTranscriptSearchHits,
       );
       if (res.ok && res.envelope?.data) {
         setSearchNote(`${res.envelope.data.length} match(es)`);
@@ -1165,17 +1358,66 @@ export function WorkspaceView({
           className={`ws-main-split ${orientation === "LR" ? "ws-layout-lr" : "ws-layout-td"}${chatCollapsed ? " chat-hidden" : ""}`}
         >
           {/* INTERACTIVE PAN/ZOOM STATE-MACHINE MAP */}
-          <LearningMapCanvas
-            orientation={orientation}
-            activeTopicTitle={activeTopicTitle}
-            learningMap={learningMap}
-            nodeCoords={nodeCoords}
-            canvasW={canvasW}
-            canvasH={canvasH}
-            selectedNodeId={selectedNodeId}
-            onSelectNode={setSelectedNodeId}
-            viewResetKey={viewResetKey}
-          />
+          <div className="ws-map-stack">
+            <LearningMapCanvas
+              orientation={orientation}
+              activeTopicTitle={activeTopicTitle}
+              learningMap={learningMap}
+              nodeCoords={nodeCoords}
+              canvasW={canvasW}
+              canvasH={canvasH}
+              selectedNodeId={selectedNodeId}
+              onSelectNode={handleSelectMapNode}
+              viewResetKey={viewResetKey}
+            />
+            {activeBundle.files.length > 0 && (
+              <div className="ws-map-footer">
+                <button
+                  type="button"
+                  className="btn btn-sm ws-notes-toggle"
+                  aria-expanded={starterFilesOpen}
+                  onClick={() => setStarterFilesOpen((prev) => !prev)}
+                >
+                  {starterFilesOpen
+                    ? `Hide Starter Notes (${activeBundle.files.length})`
+                    : `Starter Notes & Files (${activeBundle.files.length})`}
+                </button>
+              </div>
+            )}
+            {starterFilesOpen && activeBundle.files.length > 0 && (
+              <div className="ws-starter-notes" aria-label="Starter notes and files">
+                <div className="ws-file-tabs" role="tablist" aria-label="Starter bundle files">
+                  {activeBundle.files.map((file) => {
+                    const isSelected = activeStarterFile?.path === file.path;
+                    const matchesSelectedNode = file.path === `nodes/${selectedNodeId}.md`;
+                    return (
+                      <button
+                        key={file.path}
+                        type="button"
+                        role="tab"
+                        aria-selected={isSelected}
+                        className={`ws-file-tab${isSelected ? " active" : ""}${matchesSelectedNode ? " node-linked" : ""}`}
+                        onClick={() => setSelectedFilePath(file.path)}
+                      >
+                        {file.path}
+                      </button>
+                    );
+                  })}
+                </div>
+                {activeStarterFile !== null && (
+                  <div className="ws-file-viewer" role="tabpanel">
+                    {activeStarterFile.path.endsWith(".md") ? (
+                      <SafeMarkdown text={activeStarterFile.content} />
+                    ) : (
+                      <pre className="ws-file-code">
+                        <code>{activeStarterFile.content}</code>
+                      </pre>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
 
           {/* COLLAPSIBLE CONVERSATION PANEL */}
           {!chatCollapsed && (
@@ -1187,6 +1429,20 @@ export function WorkspaceView({
                 </span>
               </div>
               <div className="panel-body ws-chat-body">
+                {!signedIn && (
+                  <div className="ws-guest-banner" role="status">
+                    <span>Guest mode records messages locally. Sign in for live AI replies.</span>
+                    {onSignInClick !== undefined && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        onClick={onSignInClick}
+                      >
+                        Sign in
+                      </button>
+                    )}
+                  </div>
+                )}
                 <MessageList messages={messages} />
                 <ChatComposer
                   sending={sending}

@@ -4,11 +4,36 @@ import { resolve } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { okEnvelope } from "../../src/shared/api-envelope.js";
+import { parseBoolean, parseRecord, parseString } from "../../src/shared/runtime-guards.js";
 import {
   D1IdempotencyStore,
   InMemoryIdempotencyStore,
   withIdempotency,
 } from "../../src/worker/idempotency.js";
+
+function parseReplyData(value: unknown): { readonly reply: string } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const reply = parseString(rec["reply"]);
+  if (reply === null) return null;
+  return { reply };
+}
+
+function parseIdData(value: unknown): { readonly id: string } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  if (id === null) return null;
+  return { id };
+}
+
+function parseOkData(value: unknown): { readonly ok: boolean } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const ok = parseBoolean(rec["ok"]);
+  if (ok === null) return null;
+  return { ok };
+}
 
 function toSqlValue(value: unknown): SQLInputValue {
   if (value === null || value === undefined) return null;
@@ -149,6 +174,7 @@ describe("withIdempotency state machine", () => {
         payloadJson: JSON.stringify({ prompt: "hello" }),
         nowMs: 1_000,
       },
+      parseReplyData,
       async () => {
         calls += 1;
         return okEnvelope({
@@ -168,6 +194,7 @@ describe("withIdempotency state machine", () => {
         payloadJson: JSON.stringify({ prompt: "hello" }),
         nowMs: 2_000,
       },
+      parseReplyData,
       async () => {
         calls += 1;
         return okEnvelope({
@@ -196,6 +223,7 @@ describe("withIdempotency state machine", () => {
         payloadJson: JSON.stringify({ title: "A" }),
         nowMs: 1_000,
       },
+      parseIdData,
       async () =>
         okEnvelope({ requestId: "req-11111111", data: { id: "t1" }, message: "Created." }),
     );
@@ -209,6 +237,7 @@ describe("withIdempotency state machine", () => {
         payloadJson: JSON.stringify({ title: "B" }),
         nowMs: 2_000,
       },
+      parseIdData,
       async () =>
         okEnvelope({ requestId: "req-22222222", data: { id: "t2" }, message: "Created." }),
     );
@@ -239,12 +268,56 @@ describe("withIdempotency state machine", () => {
         nowMs: 5_000,
         requestHashOverride: "samehash",
       },
+      parseOkData,
       async () =>
         okEnvelope({ requestId: "req-33333333", data: { ok: true }, message: "OK" }),
     );
 
     expect(inFlight.envelope.statusCode).toBe(409);
     expect(inFlight.envelope.responseCode).toBe("REQUEST_IN_PROGRESS");
+  });
+
+  it("returns 500 IDEMPOTENCY_CACHE_CORRUPTED when replayed envelope fails runtime validation", async () => {
+    const store = new InMemoryIdempotencyStore();
+    await store.tryClaim({
+      scope: "thread.turn",
+      userId: "usr_1",
+      key: "44444444-4444-4444-8444-444444444444",
+      requestHash: "corrupthash",
+      nowMs: 1_000,
+      leaseMs: 60_000,
+    });
+    await store.complete(
+      "thread.turn",
+      "usr_1",
+      "44444444-4444-4444-8444-444444444444",
+      okEnvelope({
+        requestId: "req-44444444",
+        data: { reply: 12345 },
+        message: "Corrupted payload shape",
+      }),
+      1_500,
+    );
+
+    const replay = await withIdempotency(
+      store,
+      {
+        scope: "thread.turn",
+        userId: "usr_1",
+        key: "44444444-4444-4444-8444-444444444444",
+        payloadJson: "ignored",
+        nowMs: 2_000,
+        requestHashOverride: "corrupthash",
+      },
+      parseReplyData,
+      async () =>
+        okEnvelope({ requestId: "req-55555555", data: { reply: "fresh" }, message: "OK" }),
+    );
+
+    expect(replay.replayed).toBe(false);
+    expect(replay.envelope.success).toBe(false);
+    expect(replay.envelope.statusCode).toBe(500);
+    expect(replay.envelope.responseCode).toBe("IDEMPOTENCY_CACHE_CORRUPTED");
   });
 
   it("recovers from failed_retryable, reclaims expired leases, and expires keys after 24h TTL", async () => {
@@ -261,6 +334,7 @@ describe("withIdempotency state machine", () => {
           payloadJson: JSON.stringify({ prompt: "retry-me" }),
           nowMs: 1_000,
         },
+        parseOkData,
         async () => {
           throw new Error("transient upstream outage");
         },
@@ -276,6 +350,7 @@ describe("withIdempotency state machine", () => {
         payloadJson: JSON.stringify({ prompt: "retry-me" }),
         nowMs: 2_000,
       },
+      parseOkData,
       async () =>
         okEnvelope({ requestId: "req-recovered", data: { ok: true }, message: "Recovered." }),
     );
@@ -302,6 +377,7 @@ describe("withIdempotency state machine", () => {
         requestHashOverride: "lease-hash",
         nowMs: 62_000,
       },
+      parseOkData,
       async () =>
         okEnvelope({ requestId: "req-reclaimed", data: { ok: true }, message: "Reclaimed." }),
     );
@@ -318,6 +394,7 @@ describe("withIdempotency state machine", () => {
         payloadJson: JSON.stringify({ prompt: "brand-new-after-24h" }),
         nowMs: 2_000 + 86_400_000 + 1,
       },
+      parseOkData,
       async () =>
         okEnvelope({ requestId: "req-fresh", data: { ok: true }, message: "Fresh." }),
     );
@@ -344,6 +421,7 @@ describe("D1IdempotencyStore", () => {
           payloadJson: JSON.stringify({ mode: "diagnose" }),
           nowMs: 1_000,
         },
+        parseIdData,
         async () => {
           executions += 1;
           return okEnvelope({
@@ -366,6 +444,7 @@ describe("D1IdempotencyStore", () => {
           payloadJson: JSON.stringify({ mode: "diagnose" }),
           nowMs: 2_000,
         },
+        parseIdData,
         async () => {
           executions += 1;
           return okEnvelope({ requestId: "req-d1-dup", data: { id: "thr_2" }, message: "Dup" });
@@ -385,7 +464,8 @@ describe("D1IdempotencyStore", () => {
           payloadJson: JSON.stringify({ mode: "quest" }),
           nowMs: 3_000,
         },
-        async () => okEnvelope({ requestId: "req-nope", data: null, message: "Nope" }),
+        parseIdData,
+        async () => okEnvelope({ requestId: "req-nope", data: { id: "thr_nope" }, message: "Nope" }),
       );
       expect(mismatch.envelope.statusCode).toBe(422);
       expect(mismatch.envelope.responseCode).toBe("IDEMPOTENCY_KEY_REUSED");
@@ -410,7 +490,8 @@ describe("D1IdempotencyStore", () => {
           requestHashOverride: "d1-hash",
           nowMs: 20_000,
         },
-        async () => okEnvelope({ requestId: "req-nope", data: null, message: "Nope" }),
+        parseOkData,
+        async () => okEnvelope({ requestId: "req-nope", data: { ok: false }, message: "Nope" }),
       );
       expect(inFlight.envelope.statusCode).toBe(409);
       expect(inFlight.envelope.responseCode).toBe("REQUEST_IN_PROGRESS");
@@ -425,6 +506,7 @@ describe("D1IdempotencyStore", () => {
           requestHashOverride: "d1-hash",
           nowMs: 71_000,
         },
+        parseOkData,
         async () => okEnvelope({ requestId: "req-d1-reclaimed", data: { ok: true }, message: "OK" }),
       );
       expect(reclaimed.replayed).toBe(false);
@@ -442,6 +524,7 @@ describe("D1IdempotencyStore", () => {
             payloadJson: JSON.stringify({ message: "hi" }),
             nowMs: 10_000,
           },
+          parseOkData,
           async () => {
             throw new Error("boom");
           },
@@ -457,6 +540,7 @@ describe("D1IdempotencyStore", () => {
           payloadJson: JSON.stringify({ message: "hi" }),
           nowMs: 11_000,
         },
+        parseOkData,
         async () => okEnvelope({ requestId: "req-d1-retry-ok", data: { ok: true }, message: "OK" }),
       );
       expect(retryOk.replayed).toBe(false);
@@ -472,6 +556,7 @@ describe("D1IdempotencyStore", () => {
           payloadJson: JSON.stringify({ mode: "quest" }),
           nowMs: 1_000 + 86_400_000 + 100,
         },
+        parseIdData,
         async () => okEnvelope({ requestId: "req-d1-ttl", data: { id: "thr_3" }, message: "New" }),
       );
       expect(afterTtl.replayed).toBe(false);
@@ -496,7 +581,8 @@ describe("D1IdempotencyStore", () => {
           payloadJson: JSON.stringify({ mode: "quest" }),
           nowMs: 1_000 + 86_400_000 + 200,
         },
-        async () => okEnvelope({ requestId: "req-unused", data: null, message: "Unused" }),
+        parseIdData,
+        async () => okEnvelope({ requestId: "req-unused", data: { id: "unused" }, message: "Unused" }),
       );
       expect(corrupt.replayed).toBe(false);
       expect(corrupt.envelope.statusCode).toBe(500);

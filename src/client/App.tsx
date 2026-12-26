@@ -11,13 +11,22 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
-import type { ApiEnvelope } from "../shared/api-envelope.js";
 import type { CartridgeBundle } from "../shared/cartridge-schema.js";
 import { formatLocalTime } from "../shared/format-time.js";
+import {
+  isNullableString,
+  parseArray,
+  parseBoolean,
+  parseFiniteNumber,
+  parseLiteral,
+  parseRecord,
+  parseString,
+} from "../shared/runtime-guards.js";
+import { fetchStarterBundles, formatStarterLoadError } from "./starters.js";
 import { BlueprintLanding, type RecentPathSummary } from "./components/BlueprintLanding.js";
 import { AuthPopover, type AuthProviderInfo } from "./components/AuthPopover.js";
 import { CircuitMiniGame } from "./components/CircuitMiniGame.js";
-import { readCookie } from "./api.js";
+import { apiFetch, readCookie } from "./api.js";
 import {
   isUnmodifiedPrimaryClick,
   pathToRoute,
@@ -94,11 +103,90 @@ interface MePayload {
   };
 }
 
-const STARTER_PATHS: readonly string[] = [
-  "/starters/outage-root-cause-lab.json",
-  "/starters/system-design-tradeoffs.json",
-  "/starters/auth-edge-security.json",
-];
+const parseRole = parseLiteral<"admin" | "user">("admin", "user");
+
+function parseAuthProviderInfo(value: unknown): AuthProviderInfo | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const displayName = parseString(rec["displayName"]);
+  const iconKey = parseString(rec["iconKey"]);
+  if (id === null || displayName === null || iconKey === null) {
+    return null;
+  }
+  return { id, displayName, iconKey };
+}
+
+const parseAuthProviders = parseArray(parseAuthProviderInfo);
+
+function parseMePayload(value: unknown): MePayload | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const userRec = parseRecord(rec["user"]);
+  if (userRec === null) return null;
+  const id = parseString(userRec["id"]);
+  const displayName = parseString(userRec["displayName"]);
+  const avatarUrl = userRec["avatarUrl"];
+  const actualRole = parseRole(rec["actualRole"]);
+  const effectiveRole = parseRole(rec["effectiveRole"]);
+  const rawPreviewRole = rec["previewRole"];
+  if (
+    id === null ||
+    displayName === null ||
+    !isNullableString(avatarUrl) ||
+    actualRole === null ||
+    effectiveRole === null ||
+    (rawPreviewRole !== null && rawPreviewRole !== "user")
+  ) {
+    return null;
+  }
+  const base: MePayload = {
+    user: { id, displayName, avatarUrl },
+    actualRole,
+    effectiveRole,
+    previewRole: rawPreviewRole,
+  };
+  const rawFeatures = rec["features"];
+  if (rawFeatures === undefined) {
+    return base;
+  }
+  const featuresRec = parseRecord(rawFeatures);
+  if (featuresRec === null) {
+    return null;
+  }
+  const rawAuditEnabled = featuresRec["userAuditLogEnabled"];
+  if (rawAuditEnabled === undefined) {
+    return { ...base, features: {} };
+  }
+  const userAuditLogEnabled = parseBoolean(rawAuditEnabled);
+  if (userAuditLogEnabled === null) {
+    return null;
+  }
+  return { ...base, features: { userAuditLogEnabled } };
+}
+
+function parseRecentPathSummary(value: unknown): RecentPathSummary | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const title = parseString(rec["title"]);
+  const mode = parseString(rec["mode"]);
+  const lastActivityAt = parseFiniteNumber(rec["lastActivityAt"]);
+  if (id === null || title === null || mode === null || lastActivityAt === null) {
+    return null;
+  }
+  return { id, title, mode, lastActivityAt };
+}
+
+const parseRecentPaths = parseArray(parseRecentPathSummary);
+
+function parseHealthPayload(value: unknown): { readonly status: "ok" } | null {
+  const rec = parseRecord(value);
+  if (rec === null || rec["status"] !== "ok") {
+    return null;
+  }
+  return { status: "ok" };
+}
 
 /**
  * Returns true for static legal routes served with zero Worker CPU.
@@ -178,6 +266,9 @@ export function App(): ReactElement {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [starters, setStarters] = useState<readonly CartridgeBundle[]>([]);
   const [activeBundle, setActiveBundle] = useState<CartridgeBundle | null>(null);
+  const [startersLoading, setStartersLoading] = useState<boolean>(true);
+  const [starterError, setStarterError] = useState<string | null>(null);
+  const starterLoadSeqRef = useRef<number>(0);
   const [recentPaths, setRecentPaths] = useState<readonly RecentPathSummary[]>([]);
   const [threadsLoaded, setThreadsLoaded] = useState(false);
   const [pendingTopic, setPendingTopic] = useState<string | null>(null);
@@ -216,13 +307,20 @@ export function App(): ReactElement {
   const checkHealth = useCallback(async (): Promise<void> => {
     setHealth((prev) => ({ ...prev, status: "loading" }));
     try {
-      const res = await fetch("/api/health");
-      const envelope = (await res.json()) as ApiEnvelope<{ readonly status: "ok" }>;
-      setHealth({
-        status: res.ok && envelope.success ? "ok" : "error",
-        requestId: envelope.requestId,
-        checkedAt: formatLocalTime(envelope.timestamp),
-      });
+      const res = await apiFetch("/api/health", parseHealthPayload);
+      if (res.envelope !== null) {
+        setHealth({
+          status: res.ok ? "ok" : "error",
+          requestId: res.envelope.requestId,
+          checkedAt: formatLocalTime(res.envelope.timestamp),
+        });
+      } else {
+        setHealth({
+          status: "error",
+          requestId: null,
+          checkedAt: formatLocalTime(Date.now()),
+        });
+      }
     } catch {
       setHealth({
         status: "error",
@@ -234,16 +332,10 @@ export function App(): ReactElement {
 
   const refreshMe = useCallback(async (): Promise<MePayload | null> => {
     try {
-      const meRes = await fetch("/api/me");
-      if (meRes.ok) {
-        const meEnv = (await meRes.json()) as ApiEnvelope<MePayload>;
-        const activeMe = meEnv.success ? meEnv.data : null;
+      const meRes = await apiFetch("/api/me", parseMePayload);
+      if (meRes.ok && meRes.envelope?.data !== null && meRes.envelope?.data !== undefined) {
+        const activeMe = meRes.envelope.data;
         setMe(activeMe);
-        if (activeMe === null) {
-          setRecentPaths([]);
-          setThreadsLoaded(false);
-          recentThreadsRequestedRef.current = false;
-        }
         return activeMe;
       }
       setMe(null);
@@ -261,15 +353,19 @@ export function App(): ReactElement {
     try {
       const shouldFetchProviders = !providersLoadedRef.current;
       const [provRes, activeMe] = await Promise.all([
-        shouldFetchProviders ? fetch("/auth/providers") : Promise.resolve(null),
+        shouldFetchProviders
+          ? apiFetch("/auth/providers", parseAuthProviders)
+          : Promise.resolve(null),
         refreshMe(),
       ]);
-      if (provRes !== null && provRes.ok) {
-        const provEnv = (await provRes.json()) as ApiEnvelope<readonly AuthProviderInfo[]>;
-        if (provEnv.success && provEnv.data !== null) {
-          setProviders(provEnv.data);
-          providersLoadedRef.current = true;
-        }
+      if (
+        provRes !== null &&
+        provRes.ok &&
+        provRes.envelope?.data !== null &&
+        provRes.envelope?.data !== undefined
+      ) {
+        setProviders(provRes.envelope.data);
+        providersLoadedRef.current = true;
       }
       if (activeMe === null) {
         setRecentPaths([]);
@@ -299,14 +395,16 @@ export function App(): ReactElement {
     let active = true;
     async function loadRecentPaths(): Promise<void> {
       try {
-        const thrRes = await fetch("/api/threads?limit=6");
-        if (active && thrRes.ok) {
-          const thrEnv = (await thrRes.json()) as ApiEnvelope<readonly RecentPathSummary[]>;
-          if (thrEnv.success && thrEnv.data !== null) {
-            setRecentPaths(thrEnv.data);
-            setThreadsLoaded(true);
-            return;
-          }
+        const thrRes = await apiFetch("/api/threads?limit=6", parseRecentPaths);
+        if (
+          active &&
+          thrRes.ok &&
+          thrRes.envelope?.data !== null &&
+          thrRes.envelope?.data !== undefined
+        ) {
+          setRecentPaths(thrRes.envelope.data);
+          setThreadsLoaded(true);
+          return;
         }
       } catch {
         // Leave recent paths empty if offline.
@@ -321,49 +419,52 @@ export function App(): ReactElement {
     };
   }, [route, me, threadsLoaded]);
 
+  const loadStarters = useCallback(async (): Promise<void> => {
+    const seq = ++starterLoadSeqRef.current;
+    setStartersLoading(true);
+    setStarterError(null);
+    try {
+      const responses = await fetchStarterBundles();
+      if (seq !== starterLoadSeqRef.current) {
+        return;
+      }
+      if (responses.length === 0) {
+        setStarterError("No starter bundles available.");
+        setStartersLoading(false);
+        startersRequestedRef.current = false;
+        return;
+      }
+      setStarters(responses);
+      const desiredMode = pendingModeRef.current;
+      pendingModeRef.current = null;
+      setActiveBundle((prev) => {
+        if (prev !== null) {
+          return prev;
+        }
+        if (desiredMode !== null) {
+          return responses.find((s) => s.mode === desiredMode) ?? responses[0] ?? null;
+        }
+        return responses[0] ?? null;
+      });
+      setStartersLoading(false);
+    } catch (err: unknown) {
+      if (seq !== starterLoadSeqRef.current) {
+        return;
+      }
+      setStarterError(formatStarterLoadError(err));
+      setStartersLoading(false);
+      startersRequestedRef.current = false;
+    }
+  }, []);
+
   // Lazily load starter cartridge bundles only when entering the workspace route.
   useEffect(() => {
     if (route !== "workspace" || startersRequestedRef.current) {
       return;
     }
     startersRequestedRef.current = true;
-    let active = true;
-    async function loadStarters(): Promise<void> {
-      try {
-        const responses = await Promise.all(
-          STARTER_PATHS.map(async (url) => {
-            const res = await fetch(url);
-            if (!res.ok) {
-              throw new Error(`Failed to fetch ${url}`);
-            }
-            return (await res.json()) as CartridgeBundle;
-          }),
-        );
-        if (active) {
-          setStarters(responses);
-          const desiredMode = pendingModeRef.current;
-          pendingModeRef.current = null;
-          setActiveBundle((prev) => {
-            if (prev !== null) {
-              return prev;
-            }
-            if (desiredMode !== null) {
-              return responses.find((s) => s.mode === desiredMode) ?? responses[0] ?? null;
-            }
-            return responses[0] ?? null;
-          });
-        }
-      } catch {
-        if (active) {
-          startersRequestedRef.current = false;
-        }
-      }
-    }
     void loadStarters();
-    return () => {
-      active = false;
-    };
-  }, [route]);
+  }, [route, loadStarters]);
 
   async function handleLogout(): Promise<void> {
     const csrf = readCookie("__Host-csrf");
@@ -431,6 +532,16 @@ export function App(): ReactElement {
     setThreadsLoaded(true);
     recentThreadsRequestedRef.current = true;
   }, []);
+
+  const handleOpenStarter = useCallback(
+    (bundle: CartridgeBundle): void => {
+      setActiveBundle(bundle);
+      setLaunchThreadId(null);
+      setPendingTopic(null);
+      navigate("workspace");
+    },
+    [navigate],
+  );
 
   const handleClearLaunchState = useCallback((): void => {
     setPendingTopic(null);
@@ -559,11 +670,13 @@ export function App(): ReactElement {
       >
         {route === "overview" && (
           <BlueprintLanding
+            starters={starters}
             signedIn={me !== null}
             recentPaths={recentPaths}
             onStartCustomPath={handleStartCustomPath}
             onOpenRecentPath={handleOpenRecentPath}
-            onOpenDiff={() => navigate("diff")}
+            onOpenStarter={handleOpenStarter}
+            onSignInClick={() => setAuthMenuOpen(true)}
           />
         )}
         {route !== "overview" && (
@@ -583,13 +696,30 @@ export function App(): ReactElement {
                   signedIn={me !== null}
                   initialThreadId={launchThreadId}
                   pendingTopic={pendingTopic}
+                  onSignInClick={() => setAuthMenuOpen(true)}
                   onClearLaunchState={handleClearLaunchState}
                   initialThreads={recentPaths}
                   threadsLoaded={threadsLoaded}
                   onThreadsLoaded={handleWorkspaceThreadsLoaded}
                 />
               )}
-              {route === "workspace" && activeBundle === null && (
+              {route === "workspace" && activeBundle === null && starterError !== null && (
+                <section className="starter-error-card" role="alert" aria-live="assertive">
+                  <h1>Unable to load starter bundles</h1>
+                  <p className="starter-error-detail">{starterError}</p>
+                  <div>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      onClick={() => void loadStarters()}
+                      disabled={startersLoading}
+                    >
+                      {startersLoading ? "Retrying..." : "Retry"}
+                    </button>
+                  </div>
+                </section>
+              )}
+              {route === "workspace" && activeBundle === null && starterError === null && (
                 <section className="legal-card">
                   <h1>Workspace</h1>
                   <p className="starter-meta" role="status" aria-live="polite">
