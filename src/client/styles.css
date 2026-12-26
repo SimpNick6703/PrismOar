@@ -240,6 +240,11 @@ a {
   padding: 28px 24px 108px;
 }
 
+.main-container.workspace-wide {
+  max-width: none;
+  padding: 14px 16px 64px;
+}
+
 .hero {
   position: relative;
   padding: 40px 28px 34px;
@@ -1128,7 +1133,7 @@ a {
 }
 
 .ws-layout-td {
-  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) 400px;
   align-items: stretch;
 }
 
@@ -1157,11 +1162,28 @@ a {
 }
 
 .ws-layout-td .ws-pan-viewport {
-  height: 490px;
+  height: calc(100vh - 210px);
+  min-height: 460px;
 }
 
 .ws-main-split.chat-hidden .ws-pan-viewport {
-  height: 520px;
+  height: calc(100vh - 210px);
+  min-height: 500px;
+}
+
+.ws-map-panel .panel-head {
+  flex-wrap: nowrap;
+}
+
+.ws-map-panel .panel-head strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-chat-panel .ws-msg-scroll {
+  max-height: calc(100vh - 280px);
 }
 
 .ws-pan-viewport:active {
@@ -1225,6 +1247,38 @@ a {
   border: 1px solid var(--border);
   border-radius: 4px;
   padding: 1px 5px;
+}
+
+.md-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin: 6px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+}
+
+.md-table th,
+.md-table td {
+  padding: 6px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.md-table th {
+  background: var(--bg-panel);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.md-table tr:last-child td {
+  border-bottom: 0;
 }
 
 .footer {

@@ -132,8 +132,9 @@ export function registerWorkspaceRoutes(
       );
     }
     try {
+      const includeProvisioned = c.req.query("includeProvisioned") === "true";
       const allModels = await fetchModels({ baseUrl: creds.baseUrl, apiKey: creds.apiKey });
-      const models = filterChatModels(allModels);
+      const models = filterChatModels(allModels, includeProvisioned);
       return jsonResponse(
         requestId,
         okEnvelope({
