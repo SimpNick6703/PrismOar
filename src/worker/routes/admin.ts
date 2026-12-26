@@ -147,14 +147,26 @@ export function registerAdminRoutes(
     const versionId = `pv_${crypto.randomUUID()}`;
     const sha = await sha256Hex(contentMd);
     const now = Date.now();
-    const stmts: D1PreparedStatement[] = [
+    const stmts: D1PreparedStatement[] = [];
+    if (publish) {
+      stmts.push(
+        auth.db
+          .prepare(
+            `UPDATE prompt_versions
+             SET status = 'archived'
+             WHERE prompt_slug = ?1 AND status = 'published'`,
+          )
+          .bind(slug),
+      );
+    }
+    stmts.push(
       auth.db
         .prepare(
           `INSERT INTO prompt_versions (id, prompt_slug, version_number, content_md, content_sha256, change_summary, status, created_by, created_at)
            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
         )
         .bind(versionId, slug, nextVersion, contentMd, sha, changeSummary, publish ? "published" : "draft", auth.session.userId, now),
-    ];
+    );
     if (publish) {
       stmts.push(
         auth.db
@@ -803,6 +815,25 @@ export function registerAdminRoutes(
     }
     const provider = c.req.param("provider") ?? "";
     const providerUserId = c.req.param("providerUserId") ?? "";
+    const existing = await auth.db
+      .prepare(
+        `SELECT 1 AS exists_flag
+         FROM admin_allowlist
+         WHERE provider = ?1 AND provider_user_id = ?2
+         LIMIT 1`,
+      )
+      .bind(provider, providerUserId)
+      .first<{ exists_flag: number }>();
+    if (existing === null) {
+      return jsonResponse(
+        requestId,
+        okEnvelope({
+          requestId,
+          data: { provider, providerUserId, removed: false, noOp: true },
+          message: "Admin not present.",
+        }),
+      );
+    }
     const countRow = await auth.db
       .prepare(`SELECT COUNT(*) AS cnt FROM admin_allowlist`)
       .first<{ cnt: number }>();
@@ -811,34 +842,41 @@ export function registerAdminRoutes(
         requestId,
         errorEnvelope({
           requestId,
-          statusCode: 400,
-          responseCode: "CANNOT_REMOVE_LAST_ADMIN",
+          statusCode: 409,
+          responseCode: "LAST_ADMIN_PROTECTED",
           message: "At least one admin must remain in the allowlist.",
           retryable: false,
         }),
       );
     }
-    await auth.db
-      .prepare(`DELETE FROM admin_allowlist WHERE provider = ?1 AND provider_user_id = ?2`)
+    const res = await auth.db
+      .prepare(
+        `DELETE FROM admin_allowlist
+         WHERE provider = ?1 AND provider_user_id = ?2
+           AND (SELECT COUNT(*) FROM admin_allowlist) > 1`,
+      )
       .bind(provider, providerUserId)
       .run();
-    await writeAuditLog(auth.db, {
-      scope: "admin",
-      actorUserId: auth.session.userId,
-      actorRole: "admin",
-      actorDisplay: auth.session.displayName,
-      action: "admin.remove",
-      resourceType: "admin_allowlist",
-      resourceId: `${provider}:${providerUserId}`,
-      summary: `Removed admin ${provider}:${providerUserId}.`,
-      requestId,
-    });
+    const removed = (res.meta.changes ?? 0) > 0;
+    if (removed) {
+      await writeAuditLog(auth.db, {
+        scope: "admin",
+        actorUserId: auth.session.userId,
+        actorRole: "admin",
+        actorDisplay: auth.session.displayName,
+        action: "admin.remove",
+        resourceType: "admin_allowlist",
+        resourceId: `${provider}:${providerUserId}`,
+        summary: `Removed admin ${provider}:${providerUserId}.`,
+        requestId,
+      });
+    }
     return jsonResponse(
       requestId,
       okEnvelope({
         requestId,
-        data: { provider, providerUserId, removed: true },
-        message: "Admin removed.",
+        data: { provider, providerUserId, removed, noOp: !removed },
+        message: removed ? "Admin removed." : "Admin not removed.",
       }),
     );
   });

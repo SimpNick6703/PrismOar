@@ -507,7 +507,7 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
         }),
       );
     }
-    if (session.effectiveRole !== "admin") {
+    if (session.actualRole !== "admin") {
       return jsonResponse<null>(
         requestId,
         errorEnvelope({

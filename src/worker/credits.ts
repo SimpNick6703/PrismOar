@@ -52,17 +52,105 @@ function utcDateKey(nowMs: number): string {
  * ```
  */
 export function evaluateCreditPolicy(policy: CreditPolicy): CreditPolicyCheck {
-  if (!Number.isFinite(policy.dailyLimitInr) || policy.dailyLimitInr <= 0) {
+  if (
+    !Number.isFinite(policy.dailyLimitInr) ||
+    policy.dailyLimitInr <= 0 ||
+    !Number.isFinite(policy.nowMs)
+  ) {
     return { allowed: false, responseCode: "HOSTED_CREDITS_DISABLED" };
   }
   const expiresMs = Date.parse(policy.expiresAtIso);
-  if (Number.isNaN(expiresMs)) {
+  if (!Number.isFinite(expiresMs)) {
     return { allowed: false, responseCode: "HOSTED_CREDITS_DISABLED" };
   }
   if (policy.nowMs >= expiresMs) {
     return { allowed: false, responseCode: "HOSTED_CREDITS_EXPIRED" };
   }
   return { allowed: true };
+}
+
+/**
+ * Atomically transitions a D1 credit reservation from 'reserved' to 'settled'
+ * and adjusts credit_balances only when the guarded UPDATE modifies one row.
+ */
+export async function settleCreditReservation(
+  db: D1Database,
+  input: {
+    readonly reservationId: string;
+    readonly userId: string;
+    readonly usageDate: string;
+    readonly estimatedInr: number;
+    readonly actualInr: number;
+    readonly nowMs: number;
+  },
+): Promise<boolean> {
+  if (
+    !Number.isFinite(input.estimatedInr) ||
+    input.estimatedInr < 0 ||
+    !Number.isFinite(input.actualInr) ||
+    input.actualInr < 0
+  ) {
+    return false;
+  }
+  const resUpdate = await db
+    .prepare(
+      `UPDATE credit_reservations
+       SET status = 'settled', actual_inr = ?1
+       WHERE id = ?2 AND status = 'reserved'`,
+    )
+    .bind(input.actualInr, input.reservationId)
+    .run();
+  if ((resUpdate.meta.changes ?? 0) !== 1) {
+    return false;
+  }
+  await db
+    .prepare(
+      `UPDATE credit_balances
+       SET reserved_inr = MAX(0, reserved_inr - ?1), spent_inr = spent_inr + ?2, updated_at = ?3
+       WHERE user_id = ?4 AND usage_date = ?5`,
+    )
+    .bind(input.estimatedInr, input.actualInr, input.nowMs, input.userId, input.usageDate)
+    .run();
+  return true;
+}
+
+/**
+ * Atomically transitions a D1 credit reservation from 'reserved' to 'released'
+ * and decrements credit_balances.reserved_inr only when the guarded UPDATE modifies one row.
+ */
+export async function releaseCreditReservation(
+  db: D1Database,
+  input: {
+    readonly reservationId: string;
+    readonly userId: string;
+    readonly usageDate: string;
+    readonly estimatedInr: number;
+    readonly nowMs: number;
+  },
+): Promise<boolean> {
+  if (!Number.isFinite(input.estimatedInr) || input.estimatedInr < 0) {
+    return false;
+  }
+  const resUpdate = await db
+    .prepare(
+      `UPDATE credit_reservations
+       SET status = 'released'
+       WHERE id = ?1 AND status = 'reserved'`,
+    )
+    .bind(input.reservationId)
+    .run();
+  if ((resUpdate.meta.changes ?? 0) !== 1) {
+    return false;
+  }
+  await db
+    .prepare(
+      `UPDATE credit_balances
+       SET reserved_inr = MAX(0, reserved_inr - ?1), updated_at = ?2
+       WHERE user_id = ?3 AND usage_date = ?4`,
+    )
+    .bind(input.estimatedInr, input.nowMs, input.userId, input.usageDate)
+    .run();
+  return true;
 }
 
 /**
@@ -94,7 +182,14 @@ export class InMemoryCreditLedger {
         responseCode: policyCheck.responseCode ?? "HOSTED_CREDITS_DISABLED",
       };
     }
-    const estimated = Math.max(0, input.estimatedInr);
+    if (!Number.isFinite(input.estimatedInr) || input.estimatedInr < 0) {
+      return {
+        ok: false,
+        statusCode: 402,
+        responseCode: "HOSTED_CREDITS_DISABLED",
+      };
+    }
+    const estimated = input.estimatedInr;
     const usageDate = utcDateKey(input.policy.nowMs);
     const bKey = this.balanceKey(input.userId, usageDate);
     const bal = this.balances.get(bKey) ?? { spentInr: 0, reservedInr: 0 };
@@ -120,6 +215,9 @@ export class InMemoryCreditLedger {
   }
 
   settle(reservationId: string, actualInr: number): boolean {
+    if (!Number.isFinite(actualInr) || actualInr < 0) {
+      return false;
+    }
     const res = this.reservations.get(reservationId);
     if (res === undefined || res.status !== "reserved") {
       return false;
@@ -128,7 +226,7 @@ export class InMemoryCreditLedger {
     const bal = this.balances.get(this.balanceKey(res.userId, res.usageDate));
     if (bal !== undefined) {
       bal.reservedInr = Math.max(0, bal.reservedInr - res.estimatedInr);
-      bal.spentInr += Math.max(0, actualInr);
+      bal.spentInr += actualInr;
     }
     return true;
   }
@@ -147,7 +245,11 @@ export class InMemoryCreditLedger {
   }
 
   getPercentUsed(userId: string, policy: CreditPolicy): { readonly percentUsed: number } {
-    if (!Number.isFinite(policy.dailyLimitInr) || policy.dailyLimitInr <= 0) {
+    if (
+      !Number.isFinite(policy.dailyLimitInr) ||
+      policy.dailyLimitInr <= 0 ||
+      !Number.isFinite(policy.nowMs)
+    ) {
       return { percentUsed: 100 };
     }
     const bal = this.balances.get(this.balanceKey(userId, utcDateKey(policy.nowMs)));

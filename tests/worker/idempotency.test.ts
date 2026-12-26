@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { okEnvelope } from "../../src/shared/api-envelope.js";
 import {
+  D1IdempotencyStore,
   InMemoryIdempotencyStore,
   withIdempotency,
 } from "../../src/worker/idempotency.js";
+import { createSqliteD1, seedUserSession } from "./helpers/sqlite-d1.js";
 
 describe("withIdempotency state machine", () => {
   it("replays exact ApiEnvelope on repeated identical key and request hash", async () => {
@@ -115,5 +117,264 @@ describe("withIdempotency state machine", () => {
 
     expect(inFlight.envelope.statusCode).toBe(409);
     expect(inFlight.envelope.responseCode).toBe("REQUEST_IN_PROGRESS");
+  });
+
+  it("recovers from failed_retryable, reclaims expired leases, and expires keys after 24h TTL", async () => {
+    const store = new InMemoryIdempotencyStore();
+    const key = "44444444-4444-4444-8444-444444444444";
+
+    await expect(
+      withIdempotency(
+        store,
+        {
+          scope: "thread.turn",
+          userId: "usr_1",
+          key,
+          payloadJson: JSON.stringify({ prompt: "retry-me" }),
+          nowMs: 1_000,
+        },
+        async () => {
+          throw new Error("transient upstream outage");
+        },
+      ),
+    ).rejects.toThrow("transient upstream outage");
+
+    const recovered = await withIdempotency(
+      store,
+      {
+        scope: "thread.turn",
+        userId: "usr_1",
+        key,
+        payloadJson: JSON.stringify({ prompt: "retry-me" }),
+        nowMs: 2_000,
+      },
+      async () =>
+        okEnvelope({ requestId: "req-recovered", data: { ok: true }, message: "Recovered." }),
+    );
+    expect(recovered.replayed).toBe(false);
+    expect(recovered.envelope.requestId).toBe("req-recovered");
+
+    // Lease-expiry reclaim: claim a lease at t=1_000 for 60_000ms, then reclaim at t=62_000.
+    const leaseKey = "55555555-5555-4555-8555-555555555555";
+    await store.tryClaim({
+      scope: "thread.turn",
+      userId: "usr_1",
+      key: leaseKey,
+      requestHash: "lease-hash",
+      nowMs: 1_000,
+      leaseMs: 60_000,
+    });
+    const reclaimed = await withIdempotency(
+      store,
+      {
+        scope: "thread.turn",
+        userId: "usr_1",
+        key: leaseKey,
+        payloadJson: "ignored",
+        requestHashOverride: "lease-hash",
+        nowMs: 62_000,
+      },
+      async () =>
+        okEnvelope({ requestId: "req-reclaimed", data: { ok: true }, message: "Reclaimed." }),
+    );
+    expect(reclaimed.replayed).toBe(false);
+    expect(reclaimed.envelope.requestId).toBe("req-reclaimed");
+
+    // 24h TTL expiry allows reusing key with a fresh payload.
+    const afterTtl = await withIdempotency(
+      store,
+      {
+        scope: "thread.turn",
+        userId: "usr_1",
+        key,
+        payloadJson: JSON.stringify({ prompt: "brand-new-after-24h" }),
+        nowMs: 2_000 + 86_400_000 + 1,
+      },
+      async () =>
+        okEnvelope({ requestId: "req-fresh", data: { ok: true }, message: "Fresh." }),
+    );
+    expect(afterTtl.replayed).toBe(false);
+    expect(afterTtl.envelope.requestId).toBe("req-fresh");
+  });
+});
+
+describe("D1IdempotencyStore", () => {
+  it("persists claims, replays completed responses, enforces 422/409, reclaims retryable/expired rows, and fails closed on corrupt JSON", async () => {
+    const db = createSqliteD1();
+    try {
+      const session = await seedUserSession(db, { nowMs: 1_000 });
+      const store = new D1IdempotencyStore(db);
+      const key = "66666666-6666-4666-8666-666666666666";
+
+      let executions = 0;
+      const first = await withIdempotency(
+        store,
+        {
+          scope: "thread.create",
+          userId: session.userId,
+          key,
+          payloadJson: JSON.stringify({ mode: "diagnose" }),
+          nowMs: 1_000,
+        },
+        async () => {
+          executions += 1;
+          return okEnvelope({
+            requestId: "req-d1-first",
+            statusCode: 201,
+            data: { id: "thr_1" },
+            message: "Created.",
+          });
+        },
+      );
+      expect(first.replayed).toBe(false);
+      expect(executions).toBe(1);
+
+      const replay = await withIdempotency(
+        store,
+        {
+          scope: "thread.create",
+          userId: session.userId,
+          key,
+          payloadJson: JSON.stringify({ mode: "diagnose" }),
+          nowMs: 2_000,
+        },
+        async () => {
+          executions += 1;
+          return okEnvelope({ requestId: "req-d1-dup", data: { id: "thr_2" }, message: "Dup" });
+        },
+      );
+      expect(replay.replayed).toBe(true);
+      expect(replay.envelope.requestId).toBe("req-d1-first");
+      expect(replay.envelope.statusCode).toBe(201);
+      expect(executions).toBe(1);
+
+      const mismatch = await withIdempotency(
+        store,
+        {
+          scope: "thread.create",
+          userId: session.userId,
+          key,
+          payloadJson: JSON.stringify({ mode: "quest" }),
+          nowMs: 3_000,
+        },
+        async () => okEnvelope({ requestId: "req-nope", data: null, message: "Nope" }),
+      );
+      expect(mismatch.envelope.statusCode).toBe(422);
+      expect(mismatch.envelope.responseCode).toBe("IDEMPOTENCY_KEY_REUSED");
+
+      // In-progress active lease returns 409, then expired lease reclaims cleanly.
+      const leaseKey = "77777777-7777-4777-8777-777777777777";
+      await store.tryClaim({
+        scope: "thread.turn",
+        userId: session.userId,
+        key: leaseKey,
+        requestHash: "d1-hash",
+        nowMs: 10_000,
+        leaseMs: 60_000,
+      });
+      const inFlight = await withIdempotency(
+        store,
+        {
+          scope: "thread.turn",
+          userId: session.userId,
+          key: leaseKey,
+          payloadJson: "ignored",
+          requestHashOverride: "d1-hash",
+          nowMs: 20_000,
+        },
+        async () => okEnvelope({ requestId: "req-nope", data: null, message: "Nope" }),
+      );
+      expect(inFlight.envelope.statusCode).toBe(409);
+      expect(inFlight.envelope.responseCode).toBe("REQUEST_IN_PROGRESS");
+
+      const reclaimed = await withIdempotency(
+        store,
+        {
+          scope: "thread.turn",
+          userId: session.userId,
+          key: leaseKey,
+          payloadJson: "ignored",
+          requestHashOverride: "d1-hash",
+          nowMs: 71_000,
+        },
+        async () => okEnvelope({ requestId: "req-d1-reclaimed", data: { ok: true }, message: "OK" }),
+      );
+      expect(reclaimed.replayed).toBe(false);
+      expect(reclaimed.envelope.requestId).toBe("req-d1-reclaimed");
+
+      // failed_retryable recovery in D1.
+      const retryKey = "88888888-8888-4888-8888-888888888888";
+      await expect(
+        withIdempotency(
+          store,
+          {
+            scope: "thread.turn",
+            userId: session.userId,
+            key: retryKey,
+            payloadJson: JSON.stringify({ message: "hi" }),
+            nowMs: 10_000,
+          },
+          async () => {
+            throw new Error("boom");
+          },
+        ),
+      ).rejects.toThrow("boom");
+
+      const retryOk = await withIdempotency(
+        store,
+        {
+          scope: "thread.turn",
+          userId: session.userId,
+          key: retryKey,
+          payloadJson: JSON.stringify({ message: "hi" }),
+          nowMs: 11_000,
+        },
+        async () => okEnvelope({ requestId: "req-d1-retry-ok", data: { ok: true }, message: "OK" }),
+      );
+      expect(retryOk.replayed).toBe(false);
+      expect(retryOk.envelope.requestId).toBe("req-d1-retry-ok");
+
+      // 24h TTL expiry allows fresh payload on same key.
+      const afterTtl = await withIdempotency(
+        store,
+        {
+          scope: "thread.create",
+          userId: session.userId,
+          key,
+          payloadJson: JSON.stringify({ mode: "quest" }),
+          nowMs: 1_000 + 86_400_000 + 100,
+        },
+        async () => okEnvelope({ requestId: "req-d1-ttl", data: { id: "thr_3" }, message: "New" }),
+      );
+      expect(afterTtl.replayed).toBe(false);
+      expect(afterTtl.envelope.requestId).toBe("req-d1-ttl");
+
+      // Corrupt response_json fails closed with 500 IDEMPOTENCY_STORAGE_CORRUPT.
+      await db
+        .prepare(
+          `UPDATE idempotency_keys
+           SET response_json = '{not valid json'
+           WHERE scope = 'thread.create' AND user_id = ?1 AND key = ?2`,
+        )
+        .bind(session.userId, key)
+        .run();
+
+      const corrupt = await withIdempotency(
+        store,
+        {
+          scope: "thread.create",
+          userId: session.userId,
+          key,
+          payloadJson: JSON.stringify({ mode: "quest" }),
+          nowMs: 1_000 + 86_400_000 + 200,
+        },
+        async () => okEnvelope({ requestId: "req-unused", data: null, message: "Unused" }),
+      );
+      expect(corrupt.replayed).toBe(false);
+      expect(corrupt.envelope.statusCode).toBe(500);
+      expect(corrupt.envelope.responseCode).toBe("IDEMPOTENCY_STORAGE_CORRUPT");
+    } finally {
+      db.close();
+    }
   });
 });
