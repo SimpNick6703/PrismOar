@@ -1,9 +1,11 @@
 import { memo, useEffect, useState, type FormEvent, type ReactElement } from "react";
+import { TTS_LANGUAGES } from "../../../shared/doc-intel.js";
 import { formatLocalDateTime } from "../../../shared/format-time.js";
 import type { WorkspaceMessage } from "../../workspace-state.js";
 import { FormField } from "../FormField.js";
 import { SafeMarkdown } from "../SafeMarkdown.js";
 import type { PrefillRequest } from "./parsers.js";
+import { useTtsPlayer, type TtsStatus } from "./useTtsPlayer.js";
 
 interface ChatComposerProps {
   readonly sending: boolean;
@@ -59,20 +61,62 @@ const ChatComposer = memo(function ChatComposer({
 
 interface MessageListProps {
   readonly messages: readonly WorkspaceMessage[];
+  readonly signedIn: boolean;
+  readonly activeTtsMessageId: string | null;
+  readonly ttsStatus: TtsStatus;
+  readonly ttsErrorMessage: string | null;
+  readonly onToggleSpeak: (messageId: string, text: string) => Promise<void>;
 }
 
-const MessageList = memo(function MessageList({ messages }: MessageListProps): ReactElement {
+const MessageList = memo(function MessageList({
+  messages,
+  signedIn,
+  activeTtsMessageId,
+  ttsStatus,
+  ttsErrorMessage,
+  onToggleSpeak,
+}: MessageListProps): ReactElement {
   return (
     <div className="msg-list ws-msg-scroll">
-      {messages.map((msg) => (
-        <div key={msg.id} className={`msg-item ${msg.role}`}>
-          <div className="msg-meta">
-            <span>{msg.role === "user" ? "you" : "prismoar"}</span>
-            <span>{formatLocalDateTime(msg.createdAtMs)}</span>
+      {messages.map((msg) => {
+        const isActive = activeTtsMessageId === msg.id;
+        const isLoading = isActive && ttsStatus === "loading";
+        const isPlaying = isActive && ttsStatus === "playing";
+        const showError = isActive && ttsStatus === "error" && ttsErrorMessage !== null;
+        return (
+          <div key={msg.id} className={`msg-item ${msg.role}`}>
+            <div className="msg-meta">
+              <span>{msg.role === "user" ? "you" : "prismoar"}</span>
+              <span className="ws-msg-actions">
+                {signedIn && msg.role === "assistant" && (
+                  <button
+                    type="button"
+                    className="btn btn-sm ws-listen-btn"
+                    aria-pressed={isPlaying}
+                    aria-label={
+                      isPlaying
+                        ? "Stop audio playback"
+                        : isLoading
+                          ? "Loading audio playback"
+                          : "Listen to assistant reply"
+                    }
+                    onClick={() => void onToggleSpeak(msg.id, msg.text)}
+                  >
+                    {isLoading ? "Loading..." : isPlaying ? "Stop" : "Listen"}
+                  </button>
+                )}
+                <span>{formatLocalDateTime(msg.createdAtMs)}</span>
+              </span>
+            </div>
+            {msg.role === "assistant" ? <SafeMarkdown text={msg.text} /> : <div>{msg.text}</div>}
+            {showError && (
+              <div className="ws-tts-error" role="alert">
+                {ttsErrorMessage}
+              </div>
+            )}
           </div>
-          {msg.role === "assistant" ? <SafeMarkdown text={msg.text} /> : <div>{msg.text}</div>}
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 });
@@ -80,6 +124,7 @@ const MessageList = memo(function MessageList({ messages }: MessageListProps): R
 export interface ChatPaneProps {
   readonly lastRequestId: string | null;
   readonly activeTopicTitle: string;
+  readonly activeThreadId?: string | null;
   readonly signedIn: boolean;
   readonly onSignInClick?: (() => void) | undefined;
   readonly messages: readonly WorkspaceMessage[];
@@ -91,6 +136,7 @@ export interface ChatPaneProps {
 export function ChatPane({
   lastRequestId,
   activeTopicTitle,
+  activeThreadId = null,
   signedIn,
   onSignInClick,
   messages,
@@ -98,12 +144,36 @@ export function ChatPane({
   prefillRequest,
   onSubmitMessage,
 }: ChatPaneProps): ReactElement {
+  const { activeMessageId, status, errorMessage, toggleSpeak, stop } = useTtsPlayer();
+  const [speechLanguage, setSpeechLanguage] = useState("");
+
+  useEffect(() => {
+    stop();
+  }, [activeThreadId, signedIn, stop]);
+
   return (
     <div className="panel ws-chat-panel">
       <div className="panel-head">
         <strong>CONVERSATION</strong>
-        <span className="starter-meta">
-          {lastRequestId !== null ? `req: ${lastRequestId.slice(0, 8)}` : activeTopicTitle}
+        <span className="ws-msg-actions">
+          {signedIn && (
+            <select
+              className="text-input ws-tts-lang-select"
+              value={speechLanguage}
+              aria-label="Speech language"
+              onChange={(e) => setSpeechLanguage(e.target.value)}
+            >
+              <option value="">TTS: Auto</option>
+              {TTS_LANGUAGES.map((lang) => (
+                <option key={lang.code} value={lang.code}>
+                  {lang.label} ({lang.code})
+                </option>
+              ))}
+            </select>
+          )}
+          <span className="starter-meta">
+            {lastRequestId !== null ? `req: ${lastRequestId.slice(0, 8)}` : activeTopicTitle}
+          </span>
         </span>
       </div>
       <div className="panel-body ws-chat-body">
@@ -121,7 +191,16 @@ export function ChatPane({
             )}
           </div>
         )}
-        <MessageList messages={messages} />
+        <MessageList
+          messages={messages}
+          signedIn={signedIn}
+          activeTtsMessageId={activeMessageId}
+          ttsStatus={status}
+          ttsErrorMessage={errorMessage}
+          onToggleSpeak={(messageId, text) =>
+            toggleSpeak(messageId, text, speechLanguage || undefined)
+          }
+        />
         <ChatComposer
           sending={sending}
           prefillRequest={prefillRequest}

@@ -1,6 +1,7 @@
-import { memo, useState, type FormEvent, type ReactElement } from "react";
+import { memo, useEffect, useState, type FormEvent, type ReactElement } from "react";
 import type { CartridgeBundle } from "../../../shared/cartridge-schema.js";
 import { formatLocalDateTime } from "../../../shared/format-time.js";
+import { FormField } from "../FormField.js";
 import type { ThreadSummary } from "./parsers.js";
 
 interface TranscriptSearchFormProps {
@@ -42,8 +43,11 @@ export interface ThreadSidebarProps {
   readonly activeTopicTitle: string;
   readonly searchNote: string | null;
   readonly exportStatus: string | null;
+  readonly renaming: boolean;
+  readonly renameError: string | null;
   readonly onNewThread: () => Promise<void>;
   readonly onOpenThread: (threadId: string) => Promise<void>;
+  readonly onRenameThread: (newTitle: string) => Promise<boolean>;
   readonly onSwitchStarter: (bundle: CartridgeBundle) => void;
   readonly onSearchTranscript: (query: string) => Promise<void>;
 }
@@ -56,23 +60,108 @@ export function ThreadSidebar({
   activeTopicTitle,
   searchNote,
   exportStatus,
+  renaming,
+  renameError,
   onNewThread,
   onOpenThread,
+  onRenameThread,
   onSwitchStarter,
   onSearchTranscript,
 }: ThreadSidebarProps): ReactElement {
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [draftTitle, setDraftTitle] = useState(activeTopicTitle);
+
+  useEffect(() => {
+    setRenameOpen(false);
+    setDraftTitle(activeTopicTitle);
+  }, [activeThreadId]);
+
+  function handleOpenRename(): void {
+    setDraftTitle(activeTopicTitle);
+    setRenameOpen(true);
+  }
+
+  async function handleRenameSubmit(e: FormEvent): Promise<void> {
+    e.preventDefault();
+    const trimmed = draftTitle.trim();
+    if (trimmed.length === 0 || renaming) {
+      return;
+    }
+    const ok = await onRenameThread(trimmed);
+    if (ok) {
+      setRenameOpen(false);
+    }
+  }
+
   return (
     <aside className="ws-col ws-sidebar">
       <div className="panel">
         <div className="panel-body">
           <div className="starter-meta">THREADS</div>
-          <button
-            type="button"
-            className="btn btn-sm btn-primary"
-            onClick={() => void onNewThread()}
-          >
-            + New Path
-          </button>
+          <div className="ws-sidebar-actions">
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => void onNewThread()}
+            >
+              + New Path
+            </button>
+            {signedIn && activeThreadId !== null && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-expanded={renameOpen}
+                onClick={handleOpenRename}
+              >
+                Rename
+              </button>
+            )}
+          </div>
+          {signedIn && activeThreadId !== null && renameOpen && (
+            <form className="ws-rename-form" onSubmit={(e) => void handleRenameSubmit(e)}>
+              <FormField label="Rename active thread" visuallyHidden>
+                {({ id }) => (
+                  <input
+                    id={id}
+                    type="text"
+                    className="text-input"
+                    value={draftTitle}
+                    onChange={(e) => setDraftTitle(e.target.value)}
+                    maxLength={80}
+                    placeholder="New thread title"
+                    disabled={renaming}
+                  />
+                )}
+              </FormField>
+              <div className="ws-rename-actions">
+                <button
+                  type="submit"
+                  className="btn btn-sm btn-primary"
+                  disabled={renaming || draftTitle.trim().length === 0}
+                >
+                  {renaming ? "Saving..." : "Save"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={renaming}
+                  onClick={() => setRenameOpen(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+              {renameError !== null && (
+                <span className="ws-inline-error" role="alert">
+                  {renameError}
+                </span>
+              )}
+            </form>
+          )}
+          {!renameOpen && renameError !== null && (
+            <span className="ws-inline-error" role="alert">
+              {renameError}
+            </span>
+          )}
           <div className="ws-list">
             {signedIn && threads.length > 0
               ? threads.slice(0, 8).map((t) => (

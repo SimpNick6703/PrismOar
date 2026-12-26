@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import type { CartridgeBundle } from "../../shared/cartridge-schema.js";
+import type { DocIntelProviderId } from "../../shared/doc-intel.js";
 import { buildLearningMap, buildStarterLearningMap } from "../../shared/learning-map.js";
+import { parseLiteral, parseRecord } from "../../shared/runtime-guards.js";
 import { apiFetch } from "../api.js";
 import {
   formatSubmitError,
@@ -11,15 +13,26 @@ import {
   type WorkspaceModelItem,
 } from "../workspace-state.js";
 import { ChatPane } from "./workspace/ChatPane.js";
+import { DocIntelPanel } from "./workspace/DocIntelPanel.js";
+import {
+  buildThreadExportFiles,
+  finalizeGitExportHead,
+  parseGitExportPrepareResult,
+  type GitSnapshotState,
+} from "./workspace/git-export.js";
+import { GitSnapshotPanel } from "./workspace/GitSnapshotPanel.js";
 import { LearningMapCanvas } from "./workspace/LearningMapCanvas.js";
 import {
   computeMapLayout,
   LAST_MODEL_STORAGE_KEY,
+  normalizeThreadImportPayload,
   parseCreditsSummary,
   parseModelsResponse,
   parseThreadDetail,
+  parseThreadImportResult,
   parseThreadSummaries,
   parseThreadSummary,
+  parseThreadUpdatedResult,
   parseTranscriptSearchHits,
   parseTurnResponse,
   SHOW_PROVISIONED_STORAGE_KEY,
@@ -31,7 +44,16 @@ import {
 } from "./workspace/parsers.js";
 import { StarterNotesPanel } from "./workspace/StarterNotesPanel.js";
 import { ThreadSidebar } from "./workspace/ThreadSidebar.js";
+import { useDocIntel } from "./workspace/useDocIntel.js";
 import { WorkspaceToolbar } from "./workspace/WorkspaceToolbar.js";
+
+const parseDocProviderLiteral = parseLiteral<DocIntelProviderId>("sarvam", "azure");
+
+function parsePreferredDocProvider(value: unknown): DocIntelProviderId | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  return parseDocProviderLiteral(rec["docIntelProvider"]);
+}
 
 export type { ThreadSummary } from "./workspace/parsers.js";
 
@@ -79,6 +101,16 @@ export function WorkspaceView({
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [lastRequestId, setLastRequestId] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [importing, setImporting] = useState(false);
+  const [preparingGitSnapshot, setPreparingGitSnapshot] = useState(false);
+  const [gitSnapshot, setGitSnapshot] = useState<GitSnapshotState | null>(null);
+  const [finalizingGitHead, setFinalizingGitHead] = useState(false);
+  const [gitFinalizeError, setGitFinalizeError] = useState<string | null>(null);
+  const [docIntelOpen, setDocIntelOpen] = useState(false);
+  const [docIntelProvider, setDocIntelProvider] = useState<DocIntelProviderId>("sarvam");
+  const docIntel = useDocIntel();
   const [threads, setThreads] = useState<readonly ThreadSummary[]>(() => initialThreads ?? []);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [activeTopicTitle, setActiveTopicTitle] = useState<string>(activeBundle.title);
@@ -132,10 +164,11 @@ export function WorkspaceView({
       }
       const modelsPath = includeProvisioned ? "/api/models?includeProvisioned=true" : "/api/models";
       try {
-        const [thrRes, modRes, credRes] = await Promise.all([
+        const [thrRes, modRes, credRes, prefRes] = await Promise.all([
           threadsLoaded ? Promise.resolve(null) : apiFetch("/api/threads", parseThreadSummaries),
           apiFetch(modelsPath, parseModelsResponse),
           apiFetch("/api/me/credits", parseCreditsSummary),
+          apiFetch("/api/me/preferences", parsePreferredDocProvider),
         ]);
         if (cancelled) {
           return;
@@ -165,6 +198,9 @@ export function WorkspaceView({
         if (credRes.ok && credRes.envelope?.data) {
           setCredits(credRes.envelope.data);
         }
+        if (prefRes.ok && prefRes.envelope?.data) {
+          setDocIntelProvider(prefRes.envelope.data);
+        }
       } catch (err: unknown) {
         if (cancelled) {
           return;
@@ -185,13 +221,16 @@ export function WorkspaceView({
 
   const handleOpenThread = useCallback(
     async (threadId: string): Promise<void> => {
-      const res = await apiFetch(`/api/threads/${threadId}`, parseThreadDetail);
+      const res = await apiFetch(`/api/threads/${encodeURIComponent(threadId)}`, parseThreadDetail);
       if (res.ok && res.envelope?.data) {
         setActiveThreadId(threadId);
         setUsingStarterPreview(false);
         setActiveTopicTitle(res.envelope.data.thread.title);
         setLastRequestId(res.envelope.requestId);
         setExportStatus(null);
+        setRenameError(null);
+        setGitSnapshot(null);
+        setGitFinalizeError(null);
         requestViewReset();
         setMessages(
           res.envelope.data.messages.map((m) => ({
@@ -220,6 +259,9 @@ export function WorkspaceView({
       setUsingStarterPreview(false);
       setActiveTopicTitle(pendingTopic);
       setSelectedNodeId("node-start");
+      setRenameError(null);
+      setGitSnapshot(null);
+      setGitFinalizeError(null);
       requestViewReset();
       setMessages([
         {
@@ -296,6 +338,9 @@ export function WorkspaceView({
     setSelectedFilePath(
       bundle.files.find((f) => f.path.endsWith(".md"))?.path ?? bundle.files[0]?.path ?? "",
     );
+    setRenameError(null);
+    setGitSnapshot(null);
+    setGitFinalizeError(null);
     requestViewReset();
     setMessages([
       {
@@ -314,6 +359,9 @@ export function WorkspaceView({
     setUsingStarterPreview(false);
     setActiveTopicTitle("New learning goal");
     setSelectedNodeId("node-start");
+    setRenameError(null);
+    setGitSnapshot(null);
+    setGitFinalizeError(null);
     requestViewReset();
     requestComposerText("");
     setMessages([
@@ -464,6 +512,199 @@ export function WorkspaceView({
     [signedIn, activeThreadId],
   );
 
+  const handleRenameThread = useCallback(
+    async (rawTitle: string): Promise<boolean> => {
+      if (!signedIn || activeThreadId === null || renaming) {
+        return false;
+      }
+      const trimmed = rawTitle.trim();
+      if (trimmed.length === 0) {
+        setRenameError("Thread title cannot be empty.");
+        return false;
+      }
+      setRenaming(true);
+      setRenameError(null);
+      try {
+        const res = await apiFetch(
+          `/api/threads/${encodeURIComponent(activeThreadId)}`,
+          parseThreadUpdatedResult,
+          {
+            method: "PATCH",
+            body: JSON.stringify({ title: trimmed }),
+          },
+        );
+        setLastRequestId(res.envelope?.requestId ?? null);
+        if (res.ok && res.envelope?.data?.updated === true) {
+          const nextTitle = res.envelope.data.title ?? trimmed;
+          setActiveTopicTitle(nextTitle);
+          setThreads((prev) =>
+            prev.map((t) => (t.id === activeThreadId ? { ...t, title: nextTitle } : t)),
+          );
+          return true;
+        }
+        if (res.status === 404) {
+          setThreads((prev) => prev.filter((t) => t.id !== activeThreadId));
+          setActiveThreadId(null);
+          setRenameError("Thread no longer exists.");
+          return false;
+        }
+        setRenameError(res.envelope?.message ?? "Could not rename thread.");
+        return false;
+      } catch (err: unknown) {
+        setRenameError(formatSubmitError(err, "Network error while renaming thread."));
+        return false;
+      } finally {
+        setRenaming(false);
+      }
+    },
+    [activeThreadId, renaming, signedIn],
+  );
+
+  const handleImportJsonFile = useCallback(
+    async (file: File): Promise<void> => {
+      if (!signedIn || importing) {
+        return;
+      }
+      if (file.size > 512_000) {
+        setWorkspaceError("Import JSON file must be 512 KB or smaller.");
+        return;
+      }
+      setImporting(true);
+      setWorkspaceError(null);
+      setExportStatus(null);
+      try {
+        const rawText = await file.text();
+        const normalized = normalizeThreadImportPayload(rawText);
+        if (!normalized.ok) {
+          setWorkspaceError(normalized.message);
+          return;
+        }
+        const res = await apiFetch("/api/threads/import-json", parseThreadImportResult, {
+          method: "POST",
+          body: normalized.payloadJson,
+        });
+        setLastRequestId(res.envelope?.requestId ?? null);
+        if (!res.ok || !res.envelope?.data) {
+          setWorkspaceError(res.envelope?.message ?? "Could not import thread JSON.");
+          return;
+        }
+        const imported = res.envelope.data;
+        const listRes = await apiFetch("/api/threads", parseThreadSummaries);
+        if (listRes.ok && listRes.envelope?.data) {
+          setThreads(listRes.envelope.data);
+          onThreadsLoaded?.(listRes.envelope.data);
+        }
+        await handleOpenThread(imported.id);
+        setExportStatus(
+          imported.deduplicated
+            ? "Thread already imported; opened existing copy."
+            : "Imported thread JSON.",
+        );
+      } catch (err: unknown) {
+        setWorkspaceError(formatSubmitError(err, "Failed to import thread JSON."));
+      } finally {
+        setImporting(false);
+      }
+    },
+    [handleOpenThread, importing, onThreadsLoaded, signedIn],
+  );
+
+  const handlePrepareGitSnapshot = useCallback(async (): Promise<void> => {
+    if (!signedIn || activeThreadId === null || preparingGitSnapshot) {
+      return;
+    }
+    setPreparingGitSnapshot(true);
+    setGitFinalizeError(null);
+    setWorkspaceError(null);
+    try {
+      const files = buildThreadExportFiles({
+        topicTitle: activeTopicTitle,
+        mode: activeBundle.mode,
+        messages,
+        learningMap,
+      });
+      const res = await apiFetch(
+        `/api/threads/${encodeURIComponent(activeThreadId)}/export-git/prepare`,
+        parseGitExportPrepareResult,
+        {
+          method: "POST",
+          body: JSON.stringify({ files }),
+        },
+      );
+      setLastRequestId(res.envelope?.requestId ?? null);
+      if (res.ok && res.envelope?.data) {
+        const data = res.envelope.data;
+        if (!data.changed) {
+          setGitSnapshot({ kind: "unchanged", contentSha256: data.contentSha256 });
+        } else {
+          setGitSnapshot({
+            kind: "prepared",
+            repoName: data.repoName,
+            branch: data.branch,
+            contentSha256: data.contentSha256,
+            expiresAt: data.expiresAt,
+            finalizedHeadSha: null,
+          });
+        }
+      } else {
+        setGitSnapshot({
+          kind: "error",
+          responseCode: res.envelope?.responseCode ?? null,
+          message: res.envelope?.message ?? "Could not prepare Git snapshot.",
+        });
+      }
+    } catch (err: unknown) {
+      setGitSnapshot({
+        kind: "error",
+        responseCode: null,
+        message: formatSubmitError(err, "Network error while preparing Git snapshot."),
+      });
+    } finally {
+      setPreparingGitSnapshot(false);
+    }
+  }, [activeBundle.mode, activeThreadId, activeTopicTitle, learningMap, messages, preparingGitSnapshot, signedIn]);
+
+  const handleFinalizeGitHead = useCallback(
+    async (headSha: string): Promise<boolean> => {
+      if (
+        !signedIn ||
+        activeThreadId === null ||
+        gitSnapshot === null ||
+        gitSnapshot.kind !== "prepared" ||
+        finalizingGitHead
+      ) {
+        return false;
+      }
+      setFinalizingGitHead(true);
+      setGitFinalizeError(null);
+      try {
+        const res = await finalizeGitExportHead(activeThreadId, {
+          repoName: gitSnapshot.repoName,
+          headSha,
+          contentSha256: gitSnapshot.contentSha256,
+        });
+        setLastRequestId(res.envelope?.requestId ?? null);
+        if (res.ok && res.envelope?.data) {
+          const confirmedSha = res.envelope.data.headSha;
+          setGitSnapshot((prev) =>
+            prev !== null && prev.kind === "prepared"
+              ? { ...prev, finalizedHeadSha: confirmedSha }
+              : prev,
+          );
+          return true;
+        }
+        setGitFinalizeError(res.envelope?.message ?? "Could not finalize commit SHA.");
+        return false;
+      } catch (err: unknown) {
+        setGitFinalizeError(formatSubmitError(err, "Network error while finalizing commit SHA."));
+        return false;
+      } finally {
+        setFinalizingGitHead(false);
+      }
+    },
+    [activeThreadId, finalizingGitHead, gitSnapshot, signedIn],
+  );
+
   function handleExportJson(): void {
     const payload = JSON.stringify(
       {
@@ -500,14 +741,51 @@ export function WorkspaceView({
         chatCollapsed={chatCollapsed}
         onToggleChat={() => setChatCollapsed((prev) => !prev)}
         signedIn={signedIn}
+        activeThreadId={activeThreadId}
         models={models}
         selectedModel={selectedModel}
         onSelectModel={setSelectedModel}
         credits={credits}
+        importing={importing}
+        preparingGitSnapshot={preparingGitSnapshot}
+        docIntelOpen={docIntelOpen}
+        onToggleDocIntel={() => setDocIntelOpen((prev) => !prev)}
+        onImportJsonFile={handleImportJsonFile}
+        onPrepareGitSnapshot={handlePrepareGitSnapshot}
         onExportJson={handleExportJson}
         workspaceError={workspaceError}
         onDismissError={() => setWorkspaceError(null)}
       />
+
+      {signedIn && docIntelOpen && (
+        <DocIntelPanel
+          provider={docIntelProvider}
+          state={docIntel.state}
+          onSubmitFile={docIntel.submitFile}
+          onInsertIntoChat={(markdown, language) => {
+            const snippet = markdown.trim().slice(0, 8_000);
+            requestComposerText(
+              `Help me study these extracted document notes (${language}):\n\n${snippet}`,
+            );
+            setChatCollapsed(false);
+          }}
+          onReset={docIntel.reset}
+          onDismiss={() => setDocIntelOpen(false)}
+        />
+      )}
+
+      {gitSnapshot !== null && (
+        <GitSnapshotPanel
+          state={gitSnapshot}
+          finalizing={finalizingGitHead}
+          finalizeError={gitFinalizeError}
+          onFinalizeHead={handleFinalizeGitHead}
+          onDismiss={() => {
+            setGitSnapshot(null);
+            setGitFinalizeError(null);
+          }}
+        />
+      )}
 
       <div className={`ws-workbench${leftCollapsed ? " no-left" : ""}`}>
         {!leftCollapsed && (
@@ -519,8 +797,11 @@ export function WorkspaceView({
             activeTopicTitle={activeTopicTitle}
             searchNote={searchNote}
             exportStatus={exportStatus}
+            renaming={renaming}
+            renameError={renameError}
             onNewThread={handleNewThread}
             onOpenThread={handleOpenThread}
+            onRenameThread={handleRenameThread}
             onSwitchStarter={handleSwitchStarter}
             onSearchTranscript={handleSearchTranscript}
           />
@@ -555,6 +836,7 @@ export function WorkspaceView({
             <ChatPane
               lastRequestId={lastRequestId}
               activeTopicTitle={activeTopicTitle}
+              activeThreadId={activeThreadId}
               signedIn={signedIn}
               onSignInClick={onSignInClick}
               messages={messages}

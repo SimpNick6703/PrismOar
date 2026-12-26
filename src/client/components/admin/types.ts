@@ -243,3 +243,11 @@ export function parseAddedResult(value: unknown): { readonly added: boolean } | 
   if (added === null) return null;
   return { added };
 }
+
+export function parseRemovedResult(value: unknown): { readonly removed: boolean } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const removed = parseBoolean(rec["removed"]);
+  if (removed === null) return null;
+  return { removed };
+}

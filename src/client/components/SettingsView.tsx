@@ -11,6 +11,10 @@ import {
   parseString,
 } from "../../shared/runtime-guards.js";
 import { apiFetch, getSessionByokKey, setSessionByokKey } from "../api.js";
+import {
+  getSessionAzureDocConfig,
+  setSessionAzureDocConfig,
+} from "../doc-intel-session.js";
 import { FormField } from "./FormField.js";
 
 export interface CreditsData {
@@ -206,6 +210,12 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
     () => getSessionByokKey().length > 0,
   );
   const [saveToD1, setSaveToD1] = useState(false);
+  const [azureEndpoint, setAzureEndpoint] = useState<string>(
+    () => getSessionAzureDocConfig().endpoint,
+  );
+  const [azureKey, setAzureKey] = useState<string>(
+    () => getSessionAzureDocConfig().apiKey,
+  );
   const [showProvisioned, setShowProvisioned] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem("prismoar.showProvisionedModels") === "true";
@@ -425,6 +435,53 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
               <option value="sarvam">Sarvam (default)</option>
               <option value="azure">Azure Document Intelligence (BYOK)</option>
             </select>
+            {prefs.docIntelProvider === "azure" && (
+              <form
+                className="settings-azure-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  setSessionAzureDocConfig({ endpoint: azureEndpoint, apiKey: azureKey });
+                  setStatusMsg(
+                    azureEndpoint.trim().length > 0 && azureKey.trim().length > 0
+                      ? "Azure Document Intelligence session credentials saved (this tab only)."
+                      : "Azure Document Intelligence session credentials cleared.",
+                  );
+                }}
+              >
+                <FormField id="azure-doc-endpoint" label="Azure Foundry endpoint (HTTPS)">
+                  {({ id }) => (
+                    <input
+                      id={id}
+                      type="url"
+                      className="text-input"
+                      value={azureEndpoint}
+                      onChange={(e) => setAzureEndpoint(e.target.value)}
+                      placeholder="https://your-resource.cognitiveservices.azure.com"
+                      autoComplete="off"
+                    />
+                  )}
+                </FormField>
+                <FormField id="azure-doc-key" label="Azure Document Intelligence API key">
+                  {({ id }) => (
+                    <input
+                      id={id}
+                      type="password"
+                      className="text-input"
+                      value={azureKey}
+                      onChange={(e) => setAzureKey(e.target.value)}
+                      placeholder="Paste Azure key (session-only)"
+                      autoComplete="off"
+                    />
+                  )}
+                </FormField>
+                <button type="submit" className="btn btn-sm btn-primary">
+                  Save Azure Session Config
+                </button>
+              </form>
+            )}
+            <span className="starter-meta">
+              Doc AI limits: 1 file/job · 20 MB Sarvam / 10 MB Azure (28 MB base64 RAM guard) · 100 MB Worker body cap · 23 languages.
+            </span>
           </div>
         </div>
 

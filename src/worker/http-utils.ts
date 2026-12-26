@@ -24,6 +24,7 @@ const CSP_BASE_PREFIX = [
   "style-src 'self'",
   "img-src 'self' data: https://cdn.discordapp.com https://avatars.githubusercontent.com",
   "font-src 'self'",
+  "media-src 'self' blob:",
 ].join("; ");
 
 const CSP_BASE_SUFFIX = [

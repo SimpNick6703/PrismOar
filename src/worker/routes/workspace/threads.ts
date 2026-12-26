@@ -275,11 +275,20 @@ export function registerWorkspaceThreadRoutes(
       );
     }
 
+    let resolvedTitle = title;
+    if (resolvedTitle.length === 0) {
+      const current = await auth.db
+        .prepare(`SELECT title FROM threads WHERE id = ?1 AND user_id = ?2 LIMIT 1`)
+        .bind(threadId, auth.session.userId)
+        .first<{ title: string }>();
+      resolvedTitle = current?.title ?? "";
+    }
+
     return jsonResponse(
       requestId,
       okEnvelope({
         requestId,
-        data: { id: threadId, updated: true },
+        data: { id: threadId, updated: true, title: resolvedTitle },
         message: "Thread updated.",
       }),
     );
