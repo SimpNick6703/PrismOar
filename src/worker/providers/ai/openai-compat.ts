@@ -16,6 +16,10 @@ export interface ModelPricing {
 
 export interface ModelMetadata {
   readonly id: string;
+  readonly displayName?: string | undefined;
+  readonly type?: string | undefined;
+  readonly access?: string | undefined;
+  readonly accessLabel?: string | undefined;
   readonly contextLength?: number | undefined;
   readonly pricing?: ModelPricing | undefined;
   readonly reasoning: boolean;
@@ -116,6 +120,10 @@ export function parseModelsResponse(payload: unknown): ModelMetadata[] {
 
     result.push({
       id,
+      displayName: asString(rec["display_name"]) ?? asString(rec["name"]),
+      type: asString(rec["type"]),
+      access: asString(rec["access"]),
+      accessLabel: asString(rec["access_label"]),
       contextLength: asNumber(rec["context_length"]),
       pricing:
         pricingPrompt !== undefined || pricingCompletion !== undefined
@@ -156,13 +164,24 @@ const NON_CHAT_MODEL_RE = /(?:prism|embed|embedding|rerank|tts|stt|bulbul|saaras
  * const chatModels = filterChatModels(await fetchModels(cfg));
  * ```
  */
-export function filterChatModels(models: readonly ModelMetadata[]): ModelMetadata[] {
+export function filterChatModels(
+  models: readonly ModelMetadata[],
+  includeProvisioned = false,
+): ModelMetadata[] {
   return models.filter((model) => {
+    if (model.type !== undefined && model.type.toLowerCase() !== "chat") {
+      return false;
+    }
     if (NON_CHAT_MODEL_RE.test(model.id)) {
       return false;
     }
-    if (model.endpoints.length > 0) {
-      return model.endpoints.some((ep) => ep.toLowerCase().includes("chat/completions"));
+    if (model.endpoints.length > 0 && !model.endpoints.some((ep) => ep.toLowerCase().includes("chat/completions"))) {
+      return false;
+    }
+    if (!includeProvisioned) {
+      if (model.access?.toLowerCase() === "provisioned" || model.whitelisted === false) {
+        return false;
+      }
     }
     return true;
   });

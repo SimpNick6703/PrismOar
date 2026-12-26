@@ -105,20 +105,24 @@ describe("openai-compat adapter", () => {
     expect("thought_signature" in (chatCallBody.messages[0] ?? {})).toBe(false);
   });
 
-  it("filters out decision, embedding, audio, and moderation models from chat list", () => {
+  it("filters out decision, embedding, audio, moderation, and provisioned models by default", () => {
     const parsed = parseModelsResponse({
       data: [
-        { id: "sarvam-105b", endpoints: ["/v2/chat/completions"] },
-        { id: "glm5.3-flash", endpoints: ["/chat/completions"] },
-        { id: "sarvam-prism", endpoints: ["/v2/systemone"] },
-        { id: "embeddinggemma-2", endpoints: ["/embeddings"] },
-        { id: "clef", endpoints: ["/v2/systemone"] },
-        { id: "deepseekv4-pro" },
+        { id: "sarvam-105b", display_name: "Sarvam 105B", type: "chat", access: "standard", access_label: "Serverless", whitelisted: true, endpoints: ["/v2/chat/completions"] },
+        { id: "glm5.3-flash", display_name: "GLM 5.3 Flash", type: "chat", access: "standard", whitelisted: true, endpoints: ["/chat/completions"] },
+        { id: "sarvam-prism", type: "decision", access: "standard", whitelisted: true, endpoints: ["/v2/systemone"] },
+        { id: "embeddinggemma-2", type: "embedding", access: "standard", whitelisted: true, endpoints: ["/embeddings"] },
+        { id: "clef", type: "decision", endpoints: ["/v2/systemone"] },
+        { id: "deepseekv4-pro", display_name: "DeepSeek V4 Pro", type: "chat", access: "provisioned", access_label: "Provisioned Throughput", whitelisted: false },
         { id: "omni-moderation-latest" },
       ],
     });
-    const chatOnly = filterChatModels(parsed);
-    expect(chatOnly.map((m) => m.id)).toEqual([
+    const serverlessOnly = filterChatModels(parsed, false);
+    expect(serverlessOnly.map((m) => m.id)).toEqual(["sarvam-105b", "glm5.3-flash"]);
+    expect(serverlessOnly[0]?.displayName).toBe("Sarvam 105B");
+
+    const withProvisioned = filterChatModels(parsed, true);
+    expect(withProvisioned.map((m) => m.id)).toEqual([
       "sarvam-105b",
       "glm5.3-flash",
       "deepseekv4-pro",
