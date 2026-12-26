@@ -104,49 +104,15 @@ export async function syncWalBatch(
  * and stale credit reservations.
  */
 export async function expireTransientRecords(db: D1Database, nowMs = Date.now()): Promise<void> {
-  const expiredReservations = await db
-    .prepare(
-      `SELECT id, user_id, usage_date, estimated_inr
-       FROM credit_reservations
-       WHERE status = 'reserved' AND expires_at <= ?1
-       ORDER BY expires_at ASC
-       LIMIT 100`,
-    )
-    .bind(nowMs)
-    .all<{
-      id: string;
-      user_id: string;
-      usage_date: string;
-      estimated_inr: number;
-    }>();
-
-  const stmts: D1PreparedStatement[] = [
+  await db.batch([
     db.prepare(`DELETE FROM oauth_states WHERE expires_at <= ?1`).bind(nowMs),
     db.prepare(`DELETE FROM sessions WHERE expires_at <= ?1`).bind(nowMs),
     db.prepare(`DELETE FROM byok_credentials WHERE expires_at <= ?1`).bind(nowMs),
     db.prepare(`DELETE FROM idempotency_keys WHERE expires_at <= ?1`).bind(nowMs),
-  ];
-
-  for (const res of expiredReservations.results ?? []) {
-    stmts.push(
-      db
-        .prepare(
-          `UPDATE credit_reservations
-           SET status = 'released'
-           WHERE id = ?1 AND status = 'reserved'`,
-        )
-        .bind(res.id),
-      db
-        .prepare(
-          `UPDATE credit_balances
-           SET reserved_inr = MAX(0, reserved_inr - ?1), updated_at = ?2
-           WHERE user_id = ?3 AND usage_date = ?4 AND changes() = 1`,
-        )
-        .bind(res.estimated_inr, nowMs, res.user_id, res.usage_date),
-    );
-  }
-
-  await db.batch(stmts);
+    db
+      .prepare(`UPDATE credit_reservations SET status = 'released' WHERE status = 'reserved' AND expires_at <= ?1`)
+      .bind(nowMs),
+  ]);
 }
 
 /**

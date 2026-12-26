@@ -2,11 +2,7 @@ import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope, type ApiEnvelope } from "../../shared/api-envelope.js";
 import { writeAuditLog, queryAuditLogs } from "../audit.js";
 import { estimateTokens, runCompactionIfNeeded, searchTranscriptFts } from "../compaction.js";
-import {
-  evaluateCreditPolicy,
-  releaseCreditReservation,
-  settleCreditReservation,
-} from "../credits.js";
+import { evaluateCreditPolicy } from "../credits.js";
 import { decryptWithAad, encryptWithAad, sha256Hex } from "../crypto.js";
 import type { AppEnv } from "../env.js";
 import {
@@ -811,6 +807,22 @@ export function registerWorkspaceRoutes(
             );
           }
 
+          if (reservationId !== null) {
+            const actualInr = Math.max(0.01, Number(((completion.usage.totalTokens / 1000) * 0.05).toFixed(4)));
+            batchStmts.push(
+              auth.db
+                .prepare(`UPDATE credit_reservations SET status = 'settled', actual_inr = ?1 WHERE id = ?2`)
+                .bind(actualInr, reservationId),
+              auth.db
+                .prepare(
+                  `UPDATE credit_balances
+                   SET reserved_inr = MAX(0, reserved_inr - ?1), spent_inr = spent_inr + ?2, updated_at = ?3
+                   WHERE user_id = ?4 AND usage_date = ?5`,
+                )
+                .bind(estimatedInr, actualInr, endNow, auth.session.userId, usageDate),
+            );
+          }
+
           const batchResults = await auth.db.batch(batchStmts);
 
           if (titleStmtIndex >= 0 && (batchResults[titleStmtIndex]?.meta.changes ?? 0) === 0) {
@@ -822,18 +834,6 @@ export function registerWorkspaceRoutes(
               updatedTitle = latestThread.title;
               updatedTitleSource = latestThread.title_source;
             }
-          }
-
-          if (reservationId !== null) {
-            const actualInr = Math.max(0.01, Number(((completion.usage.totalTokens / 1000) * 0.05).toFixed(4)));
-            await settleCreditReservation(auth.db, {
-              reservationId,
-              userId: auth.session.userId,
-              usageDate,
-              estimatedInr,
-              actualInr,
-              nowMs: endNow,
-            });
           }
 
           return okEnvelope({
@@ -857,13 +857,15 @@ export function registerWorkspaceRoutes(
           });
         } catch {
           if (reservationId !== null) {
-            await releaseCreditReservation(auth.db, {
-              reservationId,
-              userId: auth.session.userId,
-              usageDate,
-              estimatedInr,
-              nowMs: Date.now(),
-            });
+            await auth.db.batch([
+              auth.db.prepare(`UPDATE credit_reservations SET status = 'released' WHERE id = ?1`).bind(reservationId),
+              auth.db
+                .prepare(
+                  `UPDATE credit_balances SET reserved_inr = MAX(0, reserved_inr - ?1), updated_at = ?2
+                   WHERE user_id = ?3 AND usage_date = ?4`,
+                )
+                .bind(estimatedInr, Date.now(), auth.session.userId, usageDate),
+            ]);
           }
           return errorEnvelope({
             requestId,
@@ -1015,109 +1017,22 @@ export function registerWorkspaceRoutes(
         }),
       );
     }
-    const repo = await auth.db
-      .prepare(
-        `SELECT repo_name, head_sha, content_sha256, status, expires_at
-         FROM exported_repos
-         WHERE repo_name = ?1 AND user_id = ?2 AND thread_id = ?3`,
-      )
-      .bind(repoName, auth.session.userId, threadId)
-      .first<{
-        repo_name: string;
-        head_sha: string | null;
-        content_sha256: string;
-        status: "pending_push" | "active" | "expired" | "deleted";
-        expires_at: number;
-      }>();
-
-    if (repo === null) {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 404,
-          responseCode: "EXPORT_NOT_FOUND",
-          message: "Exported repository not found.",
-          retryable: false,
-        }),
-      );
-    }
-
-    const now = Date.now();
-    if (repo.status === "expired" || repo.status === "deleted" || repo.expires_at <= now) {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 409,
-          responseCode: "EXPORT_EXPIRED",
-          message: "Git export repository has expired.",
-          retryable: false,
-        }),
-      );
-    }
-
-    if (repo.status === "active" && repo.head_sha === headSha) {
-      return jsonResponse(
-        requestId,
-        okEnvelope({
-          requestId,
-          data: { repoName, headSha, status: "active", noOp: true },
-          message: "Git export head already matches.",
-        }),
-      );
-    }
-
-    if (body !== null && ("expectedPrevSha" in body || "expected_prev_sha" in body)) {
-      const rawExpected = "expectedPrevSha" in body ? body["expectedPrevSha"] : body["expected_prev_sha"];
-      const expectedPrev =
-        typeof rawExpected === "string" && rawExpected.trim().length > 0 ? rawExpected.trim() : null;
-      if (repo.head_sha !== expectedPrev) {
-        return jsonResponse<null>(
-          requestId,
-          errorEnvelope({
-            requestId,
-            statusCode: 409,
-            responseCode: "HEAD_CONFLICT",
-            message: "Repository head SHA does not match expected_prev_sha.",
-            retryable: false,
-          }),
-        );
-      }
-    }
-
-    const updateResults = await auth.db.batch([
+    await auth.db.batch([
       auth.db
         .prepare(
-          `UPDATE exported_repos
-           SET head_sha = ?1, status = 'active'
-           WHERE repo_name = ?2 AND user_id = ?3 AND thread_id = ?4
-             AND status IN ('pending_push', 'active') AND expires_at > ?5`,
+          `UPDATE exported_repos SET head_sha = ?1, status = 'active'
+           WHERE repo_name = ?2 AND user_id = ?3 AND thread_id = ?4`,
         )
-        .bind(headSha, repoName, auth.session.userId, threadId, now),
+        .bind(headSha, repoName, auth.session.userId, threadId),
       auth.db
         .prepare(`UPDATE threads SET last_export_hash = ?1 WHERE id = ?2 AND user_id = ?3`)
         .bind(contentSha256, threadId, auth.session.userId),
     ]);
-
-    if ((updateResults[0]?.meta.changes ?? 0) === 0) {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 409,
-          responseCode: "EXPORT_EXPIRED",
-          message: "Git export repository is no longer active.",
-          retryable: false,
-        }),
-      );
-    }
-
     return jsonResponse(
       requestId,
       okEnvelope({
         requestId,
-        data: { repoName, headSha, status: "active", noOp: false },
+        data: { repoName, headSha, status: "active" },
         message: "Git export finalized.",
       }),
     );
@@ -1364,27 +1279,6 @@ export function registerWorkspaceRoutes(
       return csrfErr;
     }
     const provider = c.req.param("provider") ?? "";
-    const target = await auth.db
-      .prepare(
-        `SELECT provider, provider_user_id
-         FROM user_identities
-         WHERE user_id = ?1 AND provider = ?2
-         LIMIT 1`,
-      )
-      .bind(auth.session.userId, provider)
-      .first<{ provider: string; provider_user_id: string }>();
-
-    if (target === null) {
-      return jsonResponse(
-        requestId,
-        okEnvelope({
-          requestId,
-          data: { provider, unlinked: false, noOp: true },
-          message: "Identity not linked.",
-        }),
-      );
-    }
-
     const countRow = await auth.db
       .prepare(`SELECT COUNT(*) AS cnt FROM user_identities WHERE user_id = ?1`)
       .bind(auth.session.userId)
@@ -1394,77 +1288,35 @@ export function registerWorkspaceRoutes(
         requestId,
         errorEnvelope({
           requestId,
-          statusCode: 409,
-          responseCode: "LAST_IDENTITY_PROTECTED",
+          statusCode: 400,
+          responseCode: "CANNOT_UNLINK_LAST_IDENTITY",
           message: "At least one linked identity must remain.",
           retryable: false,
         }),
       );
     }
-
-    const targetIsAdmin = await auth.db
-      .prepare(
-        `SELECT 1 AS is_admin
-         FROM admin_allowlist
-         WHERE provider = ?1 AND provider_user_id = ?2
-         LIMIT 1`,
-      )
-      .bind(target.provider, target.provider_user_id)
-      .first<{ is_admin: number }>();
-
-    if (targetIsAdmin !== null) {
-      const otherAdmins = await auth.db
-        .prepare(
-          `SELECT COUNT(*) AS cnt
-           FROM user_identities ui
-           JOIN admin_allowlist aa
-             ON aa.provider = ui.provider AND aa.provider_user_id = ui.provider_user_id
-           WHERE NOT (ui.provider = ?1 AND ui.provider_user_id = ?2)`,
-        )
-        .bind(target.provider, target.provider_user_id)
-        .first<{ cnt: number }>();
-      if ((otherAdmins?.cnt ?? 0) === 0) {
-        return jsonResponse<null>(
-          requestId,
-          errorEnvelope({
-            requestId,
-            statusCode: 409,
-            responseCode: "LAST_ADMIN_PROTECTED",
-            message: "Cannot unlink the last reachable administrator identity.",
-            retryable: false,
-          }),
-        );
-      }
-    }
-
-    const res = await auth.db
-      .prepare(
-        `DELETE FROM user_identities
-         WHERE user_id = ?1 AND provider = ?2 AND provider_user_id = ?3`,
-      )
-      .bind(auth.session.userId, target.provider, target.provider_user_id)
+    await auth.db
+      .prepare(`DELETE FROM user_identities WHERE user_id = ?1 AND provider = ?2`)
+      .bind(auth.session.userId, provider)
       .run();
 
-    const unlinked = (res.meta.changes ?? 0) > 0;
-    if (unlinked) {
-      await writeAuditLog(auth.db, {
-        scope: "user",
-        actorUserId: auth.session.userId,
-        actorRole: auth.session.effectiveRole,
-        actorDisplay: auth.session.displayName,
-        action: "identity.unlink",
-        resourceType: "user_identity",
-        resourceId: provider,
-        summary: `Unlinked ${provider} identity.`,
-        requestId,
-      });
-    }
+    await writeAuditLog(auth.db, {
+      scope: "user",
+      actorUserId: auth.session.userId,
+      actorRole: auth.session.effectiveRole,
+      actorDisplay: auth.session.displayName,
+      action: "identity.unlink",
+      resourceType: "user_identity",
+      resourceId: provider,
+      summary: `Unlinked ${provider} identity.`,
+      requestId,
+    });
     return jsonResponse(
       requestId,
       okEnvelope({
         requestId,
-        data: { provider, unlinked, noOp: !unlinked },
-        message: unlinked ? "Identity unlinked." : "Identity not linked.",
+        data: { provider, unlinked: true },
+        message: "Identity unlinked.",
       }),
     );
   });

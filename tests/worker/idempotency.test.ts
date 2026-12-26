@@ -1,3 +1,7 @@
+/// <reference types="node" />
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { okEnvelope } from "../../src/shared/api-envelope.js";
 import {
@@ -5,7 +9,131 @@ import {
   InMemoryIdempotencyStore,
   withIdempotency,
 } from "../../src/worker/idempotency.js";
-import { createSqliteD1, seedUserSession } from "./helpers/sqlite-d1.js";
+
+function toSqlValue(value: unknown): SQLInputValue {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string" || typeof value === "number" || typeof value === "bigint") {
+    return value;
+  }
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (value instanceof Uint8Array) return value;
+  return String(value);
+}
+
+interface InlineSqliteD1 extends D1Database {
+  close(): void;
+}
+
+function createSqliteD1(): InlineSqliteD1 {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec("PRAGMA foreign_keys = ON;");
+  const initSql = readFileSync(resolve(process.cwd(), "migrations/0001_init.sql"), "utf8");
+  sqlite.exec(initSql);
+
+  const makeStmt = (sql: string, bound: readonly SQLInputValue[] = []): D1PreparedStatement => {
+    const stmt: D1PreparedStatement = {
+      bind(...values: unknown[]): D1PreparedStatement {
+        return makeStmt(sql, values.map(toSqlValue));
+      },
+      async first<T = unknown>(colName?: string): Promise<T | null> {
+        const row = sqlite.prepare(sql).get(...bound) as Record<string, unknown> | undefined;
+        if (row === undefined) return null;
+        if (colName !== undefined) return (row[colName] ?? null) as T | null;
+        return row as unknown as T;
+      },
+      async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+        const res = sqlite.prepare(sql).run(...bound);
+        return {
+          results: [],
+          success: true,
+          meta: {
+            duration: 0,
+            size_after: 0,
+            rows_read: 0,
+            rows_written: Number(res.changes),
+            last_row_id: Number(res.lastInsertRowid),
+            changed_db: Number(res.changes) > 0,
+            changes: Number(res.changes),
+          },
+        };
+      },
+      async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+        const rows = sqlite.prepare(sql).all(...bound) as unknown as T[];
+        return {
+          results: rows,
+          success: true,
+          meta: {
+            duration: 0,
+            size_after: 0,
+            rows_read: rows.length,
+            rows_written: 0,
+            last_row_id: 0,
+            changed_db: false,
+            changes: 0,
+          },
+        };
+      },
+      raw: (async (options?: { columnNames?: boolean }): Promise<unknown[]> => {
+        const rows = sqlite.prepare(sql).all(...bound) as Record<string, unknown>[];
+        if (options?.columnNames) {
+          const cols = rows.length > 0 ? Object.keys(rows[0] ?? {}) : [];
+          return [cols, ...rows.map((r) => Object.values(r))];
+        }
+        return rows.map((r) => Object.values(r));
+      }) as D1PreparedStatement["raw"],
+    };
+    return stmt;
+  };
+
+  return {
+    prepare(query: string): D1PreparedStatement {
+      return makeStmt(query);
+    },
+    async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+      sqlite.exec("BEGIN");
+      try {
+        const results: D1Result<T>[] = [];
+        for (const s of statements) {
+          results.push(await s.run<T>());
+        }
+        sqlite.exec("COMMIT");
+        return results;
+      } catch (err) {
+        sqlite.exec("ROLLBACK");
+        throw err;
+      }
+    },
+    async exec(query: string): Promise<D1ExecResult> {
+      sqlite.exec(query);
+      return { count: 1, duration: 0 };
+    },
+    withSession(): D1DatabaseSession {
+      throw new Error("withSession not implemented in inline test harness");
+    },
+    async dump(): Promise<ArrayBuffer> {
+      return new ArrayBuffer(0);
+    },
+    close(): void {
+      sqlite.close();
+    },
+  };
+}
+
+async function seedUserSession(
+  db: D1Database,
+  opts: { readonly nowMs?: number } = {},
+): Promise<{ readonly userId: string }> {
+  const now = opts.nowMs ?? Date.now();
+  const userId = `usr_${crypto.randomUUID()}`;
+  await db
+    .prepare(
+      `INSERT INTO users (id, display_name, avatar_url, created_at, updated_at)
+       VALUES (?1, ?2, NULL, ?3, ?3)`,
+    )
+    .bind(userId, "Idempotency Tester", now)
+    .run();
+  return { userId };
+}
 
 describe("withIdempotency state machine", () => {
   it("replays exact ApiEnvelope on repeated identical key and request hash", async () => {
