@@ -2,12 +2,53 @@ import { useEffect, useState, type FormEvent, type ReactElement } from "react";
 import { formatLocalDateTime } from "../../shared/format-time.js";
 import { apiFetch, getSessionByokKey, setSessionByokKey } from "../api.js";
 
-interface CreditsData {
+export interface CreditsData {
   readonly percentUsed: number;
   readonly dailyLimitInr: number;
   readonly expiresAt: string;
   readonly byokSaved: boolean;
   readonly byokExpiresAt: number | null;
+}
+
+export interface CreditMeterAriaProps {
+  readonly valueNow: number;
+  readonly valueText: string;
+}
+
+/**
+ * Computes clamped 0..100 numeric value and spoken value text for the hosted
+ * credit meter.
+ */
+export function buildCreditMeterProps(credits: CreditsData | null): CreditMeterAriaProps {
+  const raw = credits?.percentUsed ?? 0;
+  const safe = Number.isFinite(raw) ? raw : 0;
+  const valueNow = Math.max(0, Math.min(100, Math.round(safe)));
+  const valueText = credits?.byokSaved ? "BYOK active" : `${valueNow}% used`;
+  return { valueNow, valueText };
+}
+
+/**
+ * Accessible hosted credit usage meter exposing WCAG 4.1.2 meter semantics.
+ */
+export function CreditMeter({ credits }: { readonly credits: CreditsData | null }): ReactElement {
+  const { valueNow, valueText } = buildCreditMeterProps(credits);
+  return (
+    <div
+      className="meter-track"
+      role="meter"
+      aria-label="Hosted credits used"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={valueNow}
+      aria-valuetext={valueText}
+    >
+      <div
+        className="meter-fill"
+        aria-hidden="true"
+        style={{ width: `${valueNow}%` }}
+      />
+    </div>
+  );
 }
 
 interface PreferencesData {
@@ -147,7 +188,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
         {statusMsg !== null && <span className="starter-meta">{statusMsg}</span>}
       </div>
 
-      <div className="tile-grid" style={{ gridTemplateColumns: "repeat(2, minmax(0, 1fr))" }}>
+      <div className="settings-grid">
         <div className="panel">
           <div className="panel-head">
             <strong>Hosted Credits</strong>
@@ -164,12 +205,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
                 Expires: {formatLocalDateTime(credits.expiresAt)}
               </div>
             )}
-            <div className="meter-track" aria-label="Hosted credits used">
-              <div
-                className="meter-fill"
-                style={{ width: `${Math.min(100, credits?.percentUsed ?? 0)}%` }}
-              />
-            </div>
+            <CreditMeter credits={credits} />
             {credits?.byokSaved && (
               <button
                 type="button"
@@ -188,7 +224,11 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
             <span className="tile-tag">session-only default</span>
           </div>
           <form className="panel-body" onSubmit={(e) => void handleSaveByok(e)}>
+            <label className="starter-meta" htmlFor="byok-api-key-input">
+              Provider API key
+            </label>
             <input
+              id="byok-api-key-input"
               type="password"
               className="text-input"
               value={byokInput}
