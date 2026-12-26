@@ -15,7 +15,8 @@
     "isolatedModules": true,
     "resolveJsonModule": true,
     "skipLibCheck": true,
-    "noEmit": true
+    "noEmit": true,
+    "types": ["node", "vite/client"]
   },
   "include": ["tests", "src/client/vite-env.d.ts", "vite.config.ts", "vitest.config.ts", "worker-configuration.d.ts"]
 }
