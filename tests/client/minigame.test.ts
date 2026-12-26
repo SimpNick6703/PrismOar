@@ -1,79 +1,122 @@
 import { describe, expect, it } from "vitest";
 import {
-  chooseBotMove,
+  chooseBestBotMove,
   createInitialDuel,
   findWinningLine,
+  getAdjacentCells,
+  getLegalMoves,
   playDuelCell,
+  type DuelCell,
 } from "../../src/client/minigame.js";
 
-describe("straight-line alignment duel (100% client-side)", () => {
-  it("starts with an empty 3x3 board, player turn, zero moves", () => {
-    const state = createInitialDuel();
-    expect(state.cells).toEqual(Array(9).fill(null));
-    expect(state.status).toBe("playing");
-    expect(state.moves).toBe(0);
-    expect(state.selectedIndex).toBeNull();
-    expect(state.winningLine).toBeNull();
+describe("center-line adjacent alignment duel (AI heuristic)", () => {
+  it("enforces exact 3x3 orthogonal + center-diagonal adjacency", () => {
+    expect(getAdjacentCells(4)).toEqual([0, 1, 2, 3, 5, 6, 7, 8]);
+    expect(getAdjacentCells(0)).toEqual([1, 3, 4]);
+    expect(getAdjacentCells(2)).toEqual([1, 4, 5]);
+    expect(getAdjacentCells(6)).toEqual([3, 4, 7]);
+    expect(getAdjacentCells(8)).toEqual([4, 5, 7]);
+    expect(getAdjacentCells(1)).toEqual([0, 2, 4]);
+    expect(getAdjacentCells(3)).toEqual([0, 4, 6]);
+    expect(getAdjacentCells(5)).toEqual([2, 4, 8]);
+    expect(getAdjacentCells(7)).toEqual([4, 6, 8]);
   });
 
-  it("places player piece and bot responds immediately without mutating prior state", () => {
-    const initial = createInitialDuel();
-    const after = playDuelCell(initial, 0);
-    expect(initial.cells[0]).toBeNull();
-    expect(after.cells[0]).toBe("player");
-    expect(after.cells.filter((c) => c === "bot")).toHaveLength(1);
-    expect(after.moves).toBe(1);
-  });
-
-  it("ignores clicks on occupied cells during placement phase", () => {
-    const after = playDuelCell(createInitialDuel(), 4);
-    const same = playDuelCell(after, 4);
-    expect(same).toEqual(after);
-  });
-
-  it("detects horizontal, vertical, and diagonal winning lines", () => {
-    expect(findWinningLine(["player", "player", "player", null, null, null, null, null, null], "player")).toEqual([0, 1, 2]);
-    expect(findWinningLine([null, "bot", null, null, "bot", null, null, "bot", null], "bot")).toEqual([1, 4, 7]);
-    expect(findWinningLine(["player", null, null, null, "player", null, null, null, "player"], "player")).toEqual([0, 4, 8]);
-    expect(findWinningLine(["player", "bot", "player", null, null, null, null, null, null], "player")).toBeNull();
-  });
-
-  it("bot chooses an immediate winning move or blocks player win", () => {
-    const winMove = chooseBotMove([
-      "bot", "bot", null,
+  it("counts only straight lines through the center as wins", () => {
+    const outerBottom: readonly DuelCell[] = [
       "player", "player", null,
-      null, null, null,
-    ]);
-    expect(winMove).toBe(2);
+      null, null, "player",
+      "bot", "bot", "bot",
+    ];
+    expect(findWinningLine(outerBottom, "bot")).toBeNull();
 
-    const blockMove = chooseBotMove([
-      "player", "player", null,
+    const outerLeft: readonly DuelCell[] = [
+      "player", null, null,
+      "player", null, "bot",
+      "player", "bot", "bot",
+    ];
+    expect(findWinningLine(outerLeft, "player")).toBeNull();
+
+    const centerDiag: readonly DuelCell[] = [
       "bot", null, null,
-      null, null, null,
-    ]);
-    expect(blockMove).toBe(2);
+      "player", "bot", "player",
+      null, "player", "bot",
+    ];
+    expect(findWinningLine(centerDiag, "bot")).toEqual([0, 4, 8]);
+
+    const centerCross: readonly DuelCell[] = [
+      null, "player", null,
+      "bot", "player", "bot",
+      "bot", "player", null,
+    ];
+    expect(findWinningLine(centerCross, "player")).toEqual([1, 4, 7]);
   });
 
-  it("shifts an existing player marker once 3 player pieces are placed", () => {
-    const midGame = {
-      cells: [
-        "player", "bot", "player",
-        "bot", null, null,
-        null, "player", "bot",
-      ] as const,
-      status: "playing" as const,
-      selectedIndex: null,
-      winningLine: null,
-      moves: 3,
-    };
-    const selected = playDuelCell(midGame, 7);
-    expect(selected.selectedIndex).toBe(7);
-    expect(selected.moves).toBe(3);
+  it("starts directly in movement phase with 3 player and 3 bot pieces and no immediate win", () => {
+    for (let seed = 0; seed < 10; seed += 1) {
+      const state = createInitialDuel();
+      expect(state.cells.filter((c) => c === "player")).toHaveLength(3);
+      expect(state.cells.filter((c) => c === "bot")).toHaveLength(3);
+      expect(state.status).toBe("playing");
+      expect(findWinningLine(state.cells, "player")).toBeNull();
+      expect(findWinningLine(state.cells, "bot")).toBeNull();
+    }
+  });
 
-    const moved = playDuelCell(selected, 4);
-    expect(moved.selectedIndex).toBeNull();
-    expect(moved.cells[7]).toBeNull();
-    expect(moved.cells[4]).toBe("player");
-    expect(moved.moves).toBe(4);
+  it("restricts player moves strictly to adjacent empty cells", () => {
+    const state = {
+      cells: [
+        "player", null, "player",
+        null, null, "player",
+        "bot", "bot", "bot",
+      ] as readonly DuelCell[],
+      status: "playing" as const,
+      selectedIndex: 5,
+      winningLine: null,
+      moves: 0,
+      score: { player: 0, bot: 0 },
+    };
+
+    // Legal from 5 are [2, 4, 8]; 1 is an invalid edge-to-edge diagonal.
+    const illegal = playDuelCell(state, 1);
+    expect(illegal.cells[5]).toBe("player");
+    expect(illegal.cells[1]).toBeNull();
+    expect(illegal.moves).toBe(0);
+
+    // 4 is adjacent and empty, so moving 5 -> 4 succeeds and bot responds.
+    const legal = playDuelCell(state, 4);
+    expect(legal.cells[5]).toBeNull();
+    expect(legal.cells[4]).toBe("player");
+    expect(legal.moves).toBe(1);
+    expect(legal.selectedIndex).toBeNull();
+  });
+
+  it("heuristic bot takes an immediate win and blocks an immediate player win", () => {
+    const botWinBoard: readonly DuelCell[] = [
+      "player", "bot", "player",
+      "player", null, null,
+      null, "bot", "bot",
+    ];
+    // Bot can move 8 -> 4 to complete [1, 4, 7] or 8 -> 4? Check legal win:
+    const botWinMove = chooseBestBotMove(botWinBoard);
+    expect(botWinMove).not.toBeNull();
+    expect(botWinMove?.to).toBe(4);
+    const wonBoard = [...botWinBoard];
+    if (botWinMove !== null) {
+      wonBoard[botWinMove.from] = null;
+      wonBoard[botWinMove.to] = "bot";
+    }
+    expect(findWinningLine(wonBoard, "bot")).toEqual([1, 4, 7]);
+
+    const blockBoard: readonly DuelCell[] = [
+      null, "player", "bot",
+      null, null, "bot",
+      "bot", "player", "player",
+    ];
+    // Player threatens 1/7 -> 4 to complete [1, 4, 7]. Bot can reach 4 from 2, 5, or 6.
+    const legal = getLegalMoves(blockBoard, "bot");
+    expect(legal.some((m) => m.to === 4)).toBe(true);
+    const blockMove = chooseBestBotMove(blockBoard);
+    expect(blockMove?.to).toBe(4);
   });
 });

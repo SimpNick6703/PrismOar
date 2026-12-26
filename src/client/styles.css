@@ -734,6 +734,13 @@ a {
   box-shadow: 0 0 0 2px var(--teal);
 }
 
+.minigame-cell.valid {
+  border-color: var(--teal);
+  border-style: dashed;
+  color: var(--teal);
+  background: rgba(45, 212, 191, 0.08);
+}
+
 .minigame-cell.win {
   background: var(--add-soft);
   border-color: var(--sage);
