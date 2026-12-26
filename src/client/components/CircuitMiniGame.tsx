@@ -1,5 +1,10 @@
-import { useState, type ReactElement } from "react";
-import { createInitialDuel, getAdjacentCells, playDuelCell } from "../minigame.js";
+import { useEffect, useRef, useState, type ReactElement } from "react";
+import {
+  createInitialDuel,
+  describeDuelCell,
+  getAdjacentCells,
+  playDuelCell,
+} from "../minigame.js";
 
 /**
  * Optional 100% client-side AI-only 3x3 adjacent alignment duel.
@@ -14,6 +19,41 @@ import { createInitialDuel, getAdjacentCells, playDuelCell } from "../minigame.j
 export function CircuitMiniGame(): ReactElement {
   const [open, setOpen] = useState(false);
   const [state, setState] = useState(() => createInitialDuel());
+  const dockRef = useRef<HTMLElement | null>(null);
+  const launcherRef = useRef<HTMLButtonElement | null>(null);
+  const hideButtonRef = useRef<HTMLButtonElement | null>(null);
+  const hasInteractedRef = useRef(false);
+  const returnFocusRef = useRef(false);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === "Escape") {
+        const focusInsideDock =
+          dockRef.current !== null &&
+          document.activeElement !== null &&
+          dockRef.current.contains(document.activeElement);
+        returnFocusRef.current = focusInsideDock;
+        setOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open]);
+
+  useEffect(() => {
+    if (!hasInteractedRef.current) {
+      return;
+    }
+    if (open) {
+      hideButtonRef.current?.focus();
+    } else if (returnFocusRef.current) {
+      returnFocusRef.current = false;
+      launcherRef.current?.focus();
+    }
+  }, [open]);
 
   const validTargets = new Set<number>(
     state.selectedIndex !== null
@@ -36,9 +76,15 @@ export function CircuitMiniGame(): ReactElement {
     return (
       <div className="minigame-dock">
         <button
+          ref={launcherRef}
           type="button"
           className="btn btn-sm"
-          onClick={() => setOpen(true)}
+          aria-expanded={false}
+          aria-controls="board-duel-panel"
+          onClick={() => {
+            hasInteractedRef.current = true;
+            setOpen(true);
+          }}
         >
           Board Duel
         </button>
@@ -47,19 +93,32 @@ export function CircuitMiniGame(): ReactElement {
   }
 
   return (
-    <aside className="minigame-dock" aria-label="Adjacent Alignment Duel vs AI">
+    <aside
+      ref={dockRef}
+      id="board-duel-panel"
+      className="minigame-dock"
+      aria-label="Adjacent Alignment Duel vs AI"
+    >
       <div className="minigame-card">
         <div className="tile-head">
           <span className="tile-tag">vs ai</span>
           <button
+            ref={hideButtonRef}
             type="button"
             className="btn btn-sm"
-            onClick={() => setOpen(false)}
+            aria-expanded={true}
+            aria-controls="board-duel-panel"
+            onClick={() => {
+              returnFocusRef.current = true;
+              setOpen(false);
+            }}
           >
             Hide
           </button>
         </div>
-        <p className="starter-meta">{hint}</p>
+        <p className="starter-meta" role="status" aria-live="polite">
+          {hint}
+        </p>
         <div className="starter-meta">
           You (X): {state.score.player} · AI (O): {state.score.bot} · Moves: {state.moves}
         </div>
@@ -68,6 +127,7 @@ export function CircuitMiniGame(): ReactElement {
             const isSelected = state.selectedIndex === idx;
             const isValidTarget = validTargets.has(idx);
             const isWin = state.winningLine?.includes(idx) ?? false;
+            const cellA11y = describeDuelCell(idx, owner, isSelected, isValidTarget, isWin);
             const classes = [
               "minigame-cell",
               owner === "player" ? "on" : "",
@@ -83,7 +143,8 @@ export function CircuitMiniGame(): ReactElement {
                 key={idx}
                 type="button"
                 className={classes}
-                aria-label={`Cell ${idx + 1} ${owner ?? (isValidTarget ? "valid move" : "empty")}`}
+                aria-label={cellA11y.ariaLabel}
+                aria-pressed={cellA11y.ariaPressed}
                 onClick={() => setState((prev) => playDuelCell(prev, idx))}
               >
                 {owner === "player" ? "X" : owner === "bot" ? "O" : isValidTarget ? "+" : ""}
@@ -92,7 +153,7 @@ export function CircuitMiniGame(): ReactElement {
           })}
         </div>
         <div className="tile-head">
-          <span className="starter-meta">
+          <span className="starter-meta" role="status" aria-live="polite">
             {state.status === "playing" ? "Adjacent only · local" : "Round over"}
           </span>
           <button
