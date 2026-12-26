@@ -75,15 +75,44 @@ describe("thread titles", () => {
     );
     expect(result.source).toBe("fallback");
     expect(result.title).toBe("Compare Hyperdrive versus HTTP Postgres");
+    expect(result.usage).toBeUndefined();
+  });
+
+  it("returns token usage on successful title generation", async () => {
+    const okFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          model: "sarvam-105b",
+          choices: [{ message: { content: "Hyperdrive vs HTTP sync" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 40, completion_tokens: 8, total_tokens: 48 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const result = await generateThreadTitle(
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "test-key", model: "sarvam-105b" },
+      "Compare Hyperdrive versus HTTP Postgres sync",
+      "Return short title:\n{{first_message}}",
+      okFetch,
+    );
+    expect(result.source).toBe("auto");
+    expect(result.title).toBe("Hyperdrive vs HTTP sync");
+    expect(result.usage).toEqual({ promptTokens: 40, completionTokens: 8, totalTokens: 48 });
   });
 });
 
 describe("compaction helpers", () => {
-  it("computes min(90% context, 600K) and triggers only when threshold reached", () => {
+  it("computes min(90% context, 600K) and enforces minimum context floor", () => {
     expect(computeCompactionThreshold(128_000)).toBe(115_200);
     expect(computeCompactionThreshold(1_000_000)).toBe(600_000);
+    expect(computeCompactionThreshold(1)).toBe(7_372);
+    expect(computeCompactionThreshold(0.001)).toBe(7_372);
+    expect(computeCompactionThreshold(0)).toBe(115_200);
+    expect(computeCompactionThreshold(-100)).toBe(115_200);
+    expect(computeCompactionThreshold(Number.NaN)).toBe(115_200);
     expect(shouldCompactOnPromptSend(115_199, 128_000)).toBe(false);
     expect(shouldCompactOnPromptSend(115_200, 128_000)).toBe(true);
+    expect(shouldCompactOnPromptSend(50, 1)).toBe(false);
     expect(estimateTokens("12345678")).toBe(2);
   });
 

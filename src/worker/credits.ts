@@ -20,8 +20,9 @@ export type ReserveResult =
   | { readonly ok: true; readonly exempt: boolean; readonly reservationId: string }
   | {
       readonly ok: false;
-      readonly statusCode: 402 | 429;
+      readonly statusCode: 400 | 402 | 429;
       readonly responseCode:
+        | "INVALID_CREDIT_AMOUNT"
         | "HOSTED_CREDITS_DISABLED"
         | "HOSTED_CREDITS_EXPIRED"
         | "DAILY_CREDIT_LIMIT_REACHED";
@@ -100,12 +101,23 @@ export class InMemoryCreditLedger {
         responseCode: policyCheck.responseCode ?? "HOSTED_CREDITS_DISABLED",
       };
     }
-    const estimated = Math.max(0, input.estimatedInr);
+    if (!Number.isFinite(input.estimatedInr) || input.estimatedInr < 0) {
+      return {
+        ok: false,
+        statusCode: 400,
+        responseCode: "INVALID_CREDIT_AMOUNT",
+      };
+    }
+    const estimated = input.estimatedInr;
     const usageDate = utcDateKey(input.policy.nowMs);
     const bKey = this.balanceKey(input.userId, usageDate);
     const bal = this.balances.get(bKey) ?? { spentInr: 0, reservedInr: 0 };
 
-    if (bal.spentInr + bal.reservedInr + estimated > input.policy.dailyLimitInr) {
+    if (
+      !Number.isFinite(bal.spentInr) ||
+      !Number.isFinite(bal.reservedInr) ||
+      bal.spentInr + bal.reservedInr + estimated > input.policy.dailyLimitInr
+    ) {
       return {
         ok: false,
         statusCode: 429,
@@ -126,6 +138,9 @@ export class InMemoryCreditLedger {
   }
 
   settle(reservationId: string, actualInr: number): boolean {
+    if (!Number.isFinite(actualInr) || actualInr < 0) {
+      return false;
+    }
     const res = this.reservations.get(reservationId);
     if (res === undefined || res.status !== "reserved") {
       return false;
@@ -134,7 +149,7 @@ export class InMemoryCreditLedger {
     const bal = this.balances.get(this.balanceKey(res.userId, res.usageDate));
     if (bal !== undefined) {
       bal.reservedInr = Math.max(0, bal.reservedInr - res.estimatedInr);
-      bal.spentInr += Math.max(0, actualInr);
+      bal.spentInr += actualInr;
     }
     return true;
   }
@@ -161,6 +176,12 @@ export class InMemoryCreditLedger {
       return { percentUsed: 0 };
     }
     const total = bal.spentInr + bal.reservedInr;
+    if (!Number.isFinite(total)) {
+      return { percentUsed: 100 };
+    }
+    if (total <= 0) {
+      return { percentUsed: 0 };
+    }
     return { percentUsed: Math.min(100, (total / policy.dailyLimitInr) * 100) };
   }
 }

@@ -1,5 +1,6 @@
 import {
   createChatCompletion,
+  type ChatUsage,
   type OpenAiCompatConfig,
 } from "./providers/ai/openai-compat.js";
 import { renderPromptTemplate } from "./prompts.js";
@@ -7,6 +8,8 @@ import { renderPromptTemplate } from "./prompts.js";
 const ABSOLUTE_COMPACTION_CAP_TOKENS = 600_000;
 const CONTEXT_COMPACTION_RATIO = 0.9;
 const DEFAULT_FALLBACK_CONTEXT_LENGTH = 128_000;
+export const MIN_CONTEXT_LENGTH = 8_192;
+export const MAX_CONTEXT_LENGTH = 2_000_000;
 
 export interface TranscriptSearchHit {
   readonly messageId: string;
@@ -22,6 +25,7 @@ export interface CompactionResult {
   readonly summaryMarkdown?: string | undefined;
   readonly coveredMessageCount: number;
   readonly sourceTokenEstimate: number;
+  readonly usage?: ChatUsage | undefined;
 }
 
 /**
@@ -40,7 +44,7 @@ export function estimateTokens(text: string): number {
 }
 
 /**
- * Computes the active-model compaction threshold: min(floor(0.90 * contextLength), 600_000).
+ * Computes the active-model compaction threshold: min(floor(0.90 * clampedContextLength), 600_000).
  *
  * Example:
  * ```ts
@@ -50,7 +54,7 @@ export function estimateTokens(text: string): number {
 export function computeCompactionThreshold(contextLength: number): number {
   const effectiveContext =
     Number.isFinite(contextLength) && contextLength > 0
-      ? contextLength
+      ? Math.min(MAX_CONTEXT_LENGTH, Math.max(MIN_CONTEXT_LENGTH, Math.floor(contextLength)))
       : DEFAULT_FALLBACK_CONTEXT_LENGTH;
   return Math.min(Math.floor(effectiveContext * CONTEXT_COMPACTION_RATIO), ABSOLUTE_COMPACTION_CAP_TOKENS);
 }
@@ -214,5 +218,6 @@ export async function runCompactionIfNeeded(
     summaryMarkdown: completion.content,
     coveredMessageCount: toCompact.length,
     sourceTokenEstimate,
+    usage: completion.usage,
   };
 }
