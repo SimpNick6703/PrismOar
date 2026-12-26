@@ -1811,6 +1811,27 @@ a {
   background: var(--bg-inset);
 }
 
+.md-math-block {
+  width: 100%;
+  overflow-x: auto;
+  margin: 8px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+  text-align: center;
+}
+
+.md-math-display {
+  font-size: 1.05em;
+  color: var(--text);
+}
+
+.md-math-inline {
+  font-size: 1.02em;
+  color: var(--text);
+}
+
 .md-table-wrap {
   width: 100%;
   overflow-x: auto;

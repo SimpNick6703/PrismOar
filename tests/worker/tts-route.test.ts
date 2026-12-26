@@ -119,15 +119,21 @@ describe("POST /api/tts", () => {
     }
   });
 
-  it("streams validated audio with strict security headers and supports session BYOK override", async () => {
+  it("streams validated audio from Sarvam root endpoint with api-subscription-key and BYOK override", async () => {
     const { harness, env, headers } = await seedAuthedEnv();
-    let seenAuthHeader = "";
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
-      seenAuthHeader = new Headers(init?.headers).get("Authorization") ?? "";
-      return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x03]), {
-        status: 200,
-        headers: { "Content-Type": "audio/mpeg" },
-      });
+    let seenUrl = "";
+    let seenApiKeyHeader = "";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      seenUrl = String(input);
+      seenApiKeyHeader = new Headers(init?.headers).get("api-subscription-key") ?? "";
+      const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03]);
+      return new Response(
+        JSON.stringify({ audios: [Buffer.from(mp3Bytes).toString("base64")] }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        },
+      );
     });
 
     try {
@@ -140,7 +146,8 @@ describe("POST /api/tts", () => {
         env,
       );
       expect(res.status).toBe(200);
-      expect(seenAuthHeader).toBe("Bearer byok-session-tts-key");
+      expect(seenUrl).toBe("https://api.sarvam.ai/text-to-speech");
+      expect(seenApiKeyHeader).toBe("byok-session-tts-key");
       expect(res.headers.get("Content-Type")).toBe("audio/mpeg");
       expect(res.headers.get("Cache-Control")).toBe("no-store");
       expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");

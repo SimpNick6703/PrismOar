@@ -24,8 +24,10 @@ export interface GeneratedTitle {
   readonly usage?: ChatUsage | undefined;
 }
 
+const THINK_BLOCK_RE = /<think>[\s\S]*?<\/think>/gi;
+
 /**
- * Strips emojis, surrounding quotes, trailing punctuation, and truncates to at most 5 words.
+ * Strips thinking blocks, emojis, surrounding quotes, trailing punctuation, and truncates to at most 5 words.
  *
  * Example:
  * ```ts
@@ -34,6 +36,7 @@ export interface GeneratedTitle {
  */
 export function sanitizeTitle(raw: string): string {
   const cleaned = raw
+    .replace(THINK_BLOCK_RE, " ")
     .replace(EMOJI_RE, "")
     .replace(/\s+/g, " ")
     .replace(EDGE_PUNCT_RE, "");
@@ -94,30 +97,42 @@ export async function generateThreadTitle(
   fetchImpl: typeof fetch = fetch,
 ): Promise<GeneratedTitle> {
   let usage: ChatUsage | undefined;
-  try {
-    const promptText = renderPromptTemplate(
-      promptTemplateMd,
-      { first_message: firstMessage.slice(0, 600) },
-      ["first_message"],
-    );
-    const completion = await createChatCompletion(
-      config,
-      {
-        model: config.model,
-        messages: [{ role: "user", content: promptText }],
-        maxTokens: 32,
-        temperature: 0.2,
-        reasoningEffort: "low",
-      },
-      fetchImpl,
-    );
-    usage = completion.usage;
-    const title = sanitizeTitle(completion.content);
-    if (title.length > 0) {
-      return { title, source: "auto", usage };
+  const promptText = renderPromptTemplate(
+    promptTemplateMd,
+    { first_message: firstMessage.slice(0, 800) },
+    ["first_message"],
+  );
+
+  // First try low reasoning effort with headroom for thinking tokens; retry once
+  // without reasoning_effort if a model rejects the parameter or returns empty text.
+  const attempts: ReadonlyArray<{ readonly reasoningEffort?: "low" | undefined }> = [
+    { reasoningEffort: "low" },
+    {},
+  ];
+
+  for (const attempt of attempts) {
+    try {
+      const completion = await createChatCompletion(
+        config,
+        {
+          model: config.model,
+          messages: [{ role: "user", content: promptText }],
+          maxTokens: 256,
+          temperature: 0.2,
+          ...(attempt.reasoningEffort !== undefined
+            ? { reasoningEffort: attempt.reasoningEffort }
+            : {}),
+        },
+        fetchImpl,
+      );
+      usage = completion.usage;
+      const title = sanitizeTitle(completion.content);
+      if (title.length > 0) {
+        return { title, source: "auto", usage };
+      }
+    } catch {
+      // Retry next configuration or fall back deterministically.
     }
-  } catch {
-    // Deterministic fallback handles upstream timeouts or errors cleanly.
   }
   return { title: buildFallbackTitle(firstMessage), source: "fallback", usage };
 }

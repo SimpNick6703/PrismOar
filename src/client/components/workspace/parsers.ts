@@ -203,6 +203,20 @@ export function parseThreadUpdatedResult(value: unknown): ThreadUpdatedData | nu
   return { id, updated, title };
 }
 
+export interface ThreadDeletedData {
+  readonly id: string;
+  readonly deleted: boolean;
+}
+
+export function parseThreadDeletedResult(value: unknown): ThreadDeletedData | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const deleted = parseBoolean(rec["deleted"]);
+  if (id === null || deleted === null) return null;
+  return { id, deleted };
+}
+
 export interface ThreadImportData {
   readonly id: string;
   readonly deduplicated: boolean;

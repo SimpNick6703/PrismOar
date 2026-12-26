@@ -14,9 +14,25 @@ export {
 
 export interface AppVariables {
   requestId: string;
+  userId?: string | undefined;
+  actualRole?: string | undefined;
+  effectiveRole?: string | undefined;
+  responseCode?: string | undefined;
+  debugInfo?: Record<string, unknown> | undefined;
 }
 
 export type AppContext = Context<{ Bindings: AppEnv; Variables: AppVariables }>;
+
+/**
+ * Records non-sensitive diagnostic metadata for persistence in request_logs.
+ */
+export function setDebugInfo(
+  c: AppContext,
+  info: Readonly<Record<string, unknown>>,
+): void {
+  const existing = c.get("debugInfo");
+  c.set("debugInfo", existing !== undefined ? { ...existing, ...info } : { ...info });
+}
 
 const CSP_BASE_PREFIX = [
   "default-src 'self'",
@@ -125,6 +141,9 @@ export async function requireSession(
       ),
     };
   }
+  c.set("userId", session.userId);
+  c.set("actualRole", session.actualRole);
+  c.set("effectiveRole", session.effectiveRole);
   return { ok: true, session, db: c.env.DB };
 }
 

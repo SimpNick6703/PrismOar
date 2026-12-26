@@ -28,6 +28,7 @@ import {
   normalizeThreadImportPayload,
   parseCreditsSummary,
   parseModelsResponse,
+  parseThreadDeletedResult,
   parseThreadDetail,
   parseThreadImportResult,
   parseThreadSummaries,
@@ -103,6 +104,8 @@ export function WorkspaceView({
   const [sending, setSending] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameError, setRenameError] = useState<string | null>(null);
+  const [deletingThread, setDeletingThread] = useState(false);
+  const [deleteThreadError, setDeleteThreadError] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
   const [preparingGitSnapshot, setPreparingGitSnapshot] = useState(false);
   const [gitSnapshot, setGitSnapshot] = useState<GitSnapshotState | null>(null);
@@ -229,6 +232,7 @@ export function WorkspaceView({
         setLastRequestId(res.envelope.requestId);
         setExportStatus(null);
         setRenameError(null);
+        setDeleteThreadError(null);
         setGitSnapshot(null);
         setGitFinalizeError(null);
         requestViewReset();
@@ -560,6 +564,56 @@ export function WorkspaceView({
     [activeThreadId, renaming, signedIn],
   );
 
+  const handleDeleteThread = useCallback(async (): Promise<boolean> => {
+    if (!signedIn || activeThreadId === null || deletingThread) {
+      return false;
+    }
+    const targetId = activeThreadId;
+    setDeletingThread(true);
+    setDeleteThreadError(null);
+    try {
+      const res = await apiFetch(
+        `/api/threads/${encodeURIComponent(targetId)}`,
+        parseThreadDeletedResult,
+        { method: "DELETE" },
+      );
+      setLastRequestId(res.envelope?.requestId ?? null);
+      if ((res.ok && res.envelope?.data?.deleted === true) || res.status === 404) {
+        setThreads((prev) => {
+          const next = prev.filter((t) => t.id !== targetId);
+          onThreadsLoaded?.(next);
+          return next;
+        });
+        setActiveThreadId(null);
+        setUsingStarterPreview(false);
+        setActiveTopicTitle("New learning goal");
+        setSelectedNodeId("node-start");
+        setRenameError(null);
+        setGitSnapshot(null);
+        setGitFinalizeError(null);
+        requestViewReset();
+        requestComposerText("");
+        setMessages([
+          {
+            id: `deleted-${Date.now()}`,
+            role: "system",
+            text: "Thread deleted. Type a new topic below to start another path.",
+            createdAtMs: Date.now(),
+          },
+        ]);
+        setExportStatus(res.status === 404 ? "Thread was already removed." : "Thread deleted.");
+        return true;
+      }
+      setDeleteThreadError(res.envelope?.message ?? "Could not delete thread.");
+      return false;
+    } catch (err: unknown) {
+      setDeleteThreadError(formatSubmitError(err, "Network error while deleting thread."));
+      return false;
+    } finally {
+      setDeletingThread(false);
+    }
+  }, [activeThreadId, deletingThread, onThreadsLoaded, requestComposerText, requestViewReset, signedIn]);
+
   const handleImportJsonFile = useCallback(
     async (file: File): Promise<void> => {
       if (!signedIn || importing) {
@@ -799,9 +853,12 @@ export function WorkspaceView({
             exportStatus={exportStatus}
             renaming={renaming}
             renameError={renameError}
+            deleting={deletingThread}
+            deleteError={deleteThreadError}
             onNewThread={handleNewThread}
             onOpenThread={handleOpenThread}
             onRenameThread={handleRenameThread}
+            onDeleteThread={handleDeleteThread}
             onSwitchStarter={handleSwitchStarter}
             onSearchTranscript={handleSearchTranscript}
           />
