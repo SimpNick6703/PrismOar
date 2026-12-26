@@ -55,6 +55,12 @@ export function evaluateCreditPolicy(policy: CreditPolicy): CreditPolicyCheck {
   if (!Number.isFinite(policy.dailyLimitInr) || policy.dailyLimitInr <= 0) {
     return { allowed: false, responseCode: "HOSTED_CREDITS_DISABLED" };
   }
+  if (!Number.isFinite(policy.nowMs)) {
+    return { allowed: false, responseCode: "HOSTED_CREDITS_DISABLED" };
+  }
+  if (policy.expiresAtIso.trim().length === 0) {
+    return { allowed: false, responseCode: "HOSTED_CREDITS_DISABLED" };
+  }
   const expiresMs = Date.parse(policy.expiresAtIso);
   if (Number.isNaN(expiresMs)) {
     return { allowed: false, responseCode: "HOSTED_CREDITS_DISABLED" };
@@ -147,7 +153,7 @@ export class InMemoryCreditLedger {
   }
 
   getPercentUsed(userId: string, policy: CreditPolicy): { readonly percentUsed: number } {
-    if (!Number.isFinite(policy.dailyLimitInr) || policy.dailyLimitInr <= 0) {
+    if (!Number.isFinite(policy.dailyLimitInr) || policy.dailyLimitInr <= 0 || !Number.isFinite(policy.nowMs)) {
       return { percentUsed: 100 };
     }
     const bal = this.balances.get(this.balanceKey(userId, utcDateKey(policy.nowMs)));

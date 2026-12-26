@@ -263,7 +263,7 @@ const LearningMapSvgContent = memo(function LearningMapSvgContent({
                 onSelectNode(node.id);
               }
             }}
-            style={{ cursor: "pointer" }}
+            className="ws-map-node"
           >
             <rect
               x={pos.x - 68}
@@ -335,9 +335,10 @@ const LearningMapCanvas = memo(function LearningMapCanvas({
 }: LearningMapCanvasProps): ReactElement {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState<{ readonly x: number; readonly y: number }>({ x: 0, y: 0 });
-  const svgRef = useRef<SVGSVGElement | null>(null);
+  const transformGroupRef = useRef<SVGGElement | null>(null);
   const zoomRef = useRef(1);
   const panRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const canvasSizeRef = useRef<{ w: number; h: number }>({ w: canvasW, h: canvasH });
   const dragRef = useRef<{
     active: boolean;
     startX: number;
@@ -350,12 +351,21 @@ const LearningMapCanvas = memo(function LearningMapCanvas({
 
   zoomRef.current = zoom;
   panRef.current = { x: pan.x, y: pan.y };
+  canvasSizeRef.current = { w: canvasW, h: canvasH };
 
-  const applyTransform = useCallback((x: number, y: number, scale: number): void => {
-    if (svgRef.current !== null) {
-      svgRef.current.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
-    }
+  const formatMapTransform = useCallback((x: number, y: number, scale: number, w: number, h: number): string => {
+    return `translate(${x + w / 2} ${y + h / 2}) scale(${scale}) translate(${-w / 2} ${-h / 2})`;
   }, []);
+
+  const applyTransform = useCallback(
+    (x: number, y: number, scale: number): void => {
+      if (transformGroupRef.current !== null) {
+        const { w, h } = canvasSizeRef.current;
+        transformGroupRef.current.setAttribute("transform", formatMapTransform(x, y, scale, w, h));
+      }
+    },
+    [formatMapTransform],
+  );
 
   const resetLocalView = useCallback((): void => {
     setZoom(1);
@@ -456,23 +466,23 @@ const LearningMapCanvas = memo(function LearningMapCanvas({
         onPointerCancel={handlePointerEnd}
       >
         <svg
-          ref={svgRef}
           className="ws-pan-svg"
           viewBox={`0 0 ${canvasW} ${canvasH}`}
-          style={{
-            transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-            transformOrigin: "center center",
-          }}
           role="img"
           aria-label="Interactive state-machine learning map"
         >
-          <LearningMapSvgContent
-            learningMap={learningMap}
-            nodeCoords={nodeCoords}
-            orientation={orientation}
-            selectedNodeId={selectedNodeId}
-            onSelectNode={onSelectNode}
-          />
+          <g
+            ref={transformGroupRef}
+            transform={formatMapTransform(pan.x, pan.y, zoom, canvasW, canvasH)}
+          >
+            <LearningMapSvgContent
+              learningMap={learningMap}
+              nodeCoords={nodeCoords}
+              orientation={orientation}
+              selectedNodeId={selectedNodeId}
+              onSelectNode={onSelectNode}
+            />
+          </g>
         </svg>
       </div>
       <div className="ws-map-footer">

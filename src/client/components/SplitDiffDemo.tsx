@@ -156,7 +156,7 @@ export function SplitDiffDemo(): ReactElement {
         <div className="panel-body">
           <div className="diff-editors">
             <label>
-              <div className="starter-meta" style={{ marginBottom: "6px" }}>
+              <div className="starter-meta diff-editor-label">
                 Version 1 (base)
               </div>
               <textarea
@@ -166,7 +166,7 @@ export function SplitDiffDemo(): ReactElement {
               />
             </label>
             <label>
-              <div className="starter-meta" style={{ marginBottom: "6px" }}>
+              <div className="starter-meta diff-editor-label">
                 Version 2 (draft)
               </div>
               <textarea
@@ -186,7 +186,14 @@ export function SplitDiffDemo(): ReactElement {
               <tbody>
                 {rowWindow.topSpacerPx > 0 && (
                   <tr aria-hidden="true" className="diff-spacer">
-                    <td colSpan={4} style={{ height: `${rowWindow.topSpacerPx}px` }} />
+                    <td colSpan={4}>
+                      <svg
+                        className="diff-spacer-svg"
+                        width={1}
+                        height={rowWindow.topSpacerPx}
+                        aria-hidden="true"
+                      />
+                    </td>
                   </tr>
                 )}
                 {visibleRows.map((row, offset) => {
@@ -219,7 +226,14 @@ export function SplitDiffDemo(): ReactElement {
                 })}
                 {rowWindow.bottomSpacerPx > 0 && (
                   <tr aria-hidden="true" className="diff-spacer">
-                    <td colSpan={4} style={{ height: `${rowWindow.bottomSpacerPx}px` }} />
+                    <td colSpan={4}>
+                      <svg
+                        className="diff-spacer-svg"
+                        width={1}
+                        height={rowWindow.bottomSpacerPx}
+                        aria-hidden="true"
+                      />
+                    </td>
                   </tr>
                 )}
               </tbody>
