@@ -1,0 +1,29 @@
+{
+  "id": "starter-outage-root-cause-lab",
+  "title": "Outage Root-Cause Lab",
+  "mode": "diagnose",
+  "graph": {
+    "nodes": [
+      { "id": "symptom", "label": "Elevated 502 Spike", "kind": "symptom" },
+      { "id": "dns", "label": "Upstream DNS TTL Drift", "kind": "hypothesis" },
+      { "id": "pool", "label": "Connection Pool Exhaustion", "kind": "hypothesis" },
+      { "id": "resolved", "label": "Verified Mitigation", "kind": "terminal" }
+    ],
+    "edges": [
+      { "src": "symptom", "dst": "dns", "label": "inspect resolver errors", "probability": 0.55 },
+      { "src": "symptom", "dst": "pool", "label": "check active sockets", "probability": 0.45 },
+      { "src": "dns", "dst": "resolved", "label": "pin healthy resolver", "probability": 0.8 },
+      { "src": "pool", "dst": "resolved", "label": "cap keep-alive timeout", "probability": 0.7 }
+    ]
+  },
+  "files": [
+    {
+      "path": "manifest.json",
+      "content": "{\n  \"id\": \"starter-outage-root-cause-lab\",\n  \"mode\": \"diagnose\"\n}\n"
+    },
+    {
+      "path": "nodes/symptom.md",
+      "content": "# Elevated 502 Spike\n\nEdge traffic began returning intermittent 502 responses after a routine config rollout.\n"
+    }
+  ]
+}

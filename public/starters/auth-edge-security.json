@@ -1,0 +1,28 @@
+{
+  "id": "starter-auth-edge-security",
+  "title": "Auth & Edge Security Walkthrough",
+  "mode": "quest",
+  "graph": {
+    "nodes": [
+      { "id": "entry", "label": "OAuth Callback Design", "kind": "choice" },
+      { "id": "csrf", "label": "Bind Single-Use State Cookie", "kind": "choice" },
+      { "id": "session", "label": "Rotate Opaque __Host- Session", "kind": "choice" },
+      { "id": "complete", "label": "Hardened Auth Flow", "kind": "terminal" }
+    ],
+    "edges": [
+      { "src": "entry", "dst": "csrf", "label": "defend login CSRF", "probability": 0.9 },
+      { "src": "csrf", "dst": "session", "label": "defend session fixation", "probability": 0.88 },
+      { "src": "session", "dst": "complete", "label": "verify exact Origin", "probability": 0.95 }
+    ]
+  },
+  "files": [
+    {
+      "path": "manifest.json",
+      "content": "{\n  \"id\": \"starter-auth-edge-security\",\n  \"mode\": \"quest\"\n}\n"
+    },
+    {
+      "path": "nodes/entry.md",
+      "content": "# OAuth Callback Design\n\nTrace how state cookies, PKCE, and fresh session rotation defend an edge BFF.\n"
+    }
+  ]
+}
