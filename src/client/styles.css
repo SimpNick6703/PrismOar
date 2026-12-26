@@ -723,6 +723,23 @@ a {
   font-weight: 700;
 }
 
+.minigame-cell.bot {
+  background: var(--change-soft);
+  border-color: var(--amber);
+  color: var(--amber);
+  font-weight: 700;
+}
+
+.minigame-cell.selected {
+  box-shadow: 0 0 0 2px var(--teal);
+}
+
+.minigame-cell.win {
+  background: var(--add-soft);
+  border-color: var(--sage);
+  color: var(--sage);
+}
+
 .footer {
   padding: 16px 24px;
   border-top: 1px solid var(--border);
