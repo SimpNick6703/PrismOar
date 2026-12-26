@@ -32,33 +32,72 @@ function buildRawRows(
   leftLines: readonly string[],
   rightLines: readonly string[],
 ): { readonly rows: readonly SplitDiffRow[]; readonly changedCount: number } {
-  const maxLen = Math.max(leftLines.length, rightLines.length);
+  const m = leftLines.length;
+  const n = rightLines.length;
+
+  // Classic LCS DP table so mid-file insertions/deletions do not shift downstream lines.
+  const dp: Uint32Array[] = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
+  for (let i = m - 1; i >= 0; i -= 1) {
+    const row = dp[i]!;
+    const nextRow = dp[i + 1]!;
+    const leftVal = leftLines[i];
+    for (let j = n - 1; j >= 0; j -= 1) {
+      if (leftVal === rightLines[j]) {
+        row[j] = (nextRow[j + 1] ?? 0) + 1;
+      } else {
+        const down = nextRow[j] ?? 0;
+        const right = row[j + 1] ?? 0;
+        row[j] = down >= right ? down : right;
+      }
+    }
+  }
+
   const rows: SplitDiffRow[] = [];
+  let i = 0;
+  let j = 0;
   let changedCount = 0;
 
-  for (let i = 0; i < maxLen; i += 1) {
-    const leftText = leftLines[i];
-    const rightText = rightLines[i];
+  while (i < m || j < n) {
+    const leftText = i < m ? leftLines[i] : undefined;
+    const rightText = j < n ? rightLines[j] : undefined;
 
-    if (leftText !== undefined && rightText !== undefined) {
-      if (leftText === rightText) {
-        rows.push({
-          kind: "equal",
-          leftLine: i + 1,
-          rightLine: i + 1,
-          leftText,
-          rightText,
-        });
-      } else {
-        changedCount += 1;
-        rows.push({
-          kind: "change",
-          leftLine: i + 1,
-          rightLine: i + 1,
-          leftText,
-          rightText,
-        });
-      }
+    if (leftText !== undefined && rightText !== undefined && leftText === rightText) {
+      rows.push({
+        kind: "equal",
+        leftLine: i + 1,
+        rightLine: j + 1,
+        leftText,
+        rightText,
+      });
+      i += 1;
+      j += 1;
+      continue;
+    }
+
+    const down = i < m ? (dp[i + 1]?.[j] ?? 0) : -1;
+    const right = j < n ? (dp[i]?.[j + 1] ?? 0) : -1;
+
+    if (leftText !== undefined && rightText !== undefined && down === right && (dp[i + 1]?.[j + 1] ?? 0) === down) {
+      changedCount += 1;
+      rows.push({
+        kind: "change",
+        leftLine: i + 1,
+        rightLine: j + 1,
+        leftText,
+        rightText,
+      });
+      i += 1;
+      j += 1;
+    } else if (rightText !== undefined && (leftText === undefined || right > down)) {
+      changedCount += 1;
+      rows.push({
+        kind: "add",
+        leftLine: null,
+        rightLine: j + 1,
+        leftText: "",
+        rightText,
+      });
+      j += 1;
     } else if (leftText !== undefined) {
       changedCount += 1;
       rows.push({
@@ -68,15 +107,7 @@ function buildRawRows(
         leftText,
         rightText: "",
       });
-    } else if (rightText !== undefined) {
-      changedCount += 1;
-      rows.push({
-        kind: "add",
-        leftLine: null,
-        rightLine: i + 1,
-        leftText: "",
-        rightText,
-      });
+      i += 1;
     }
   }
 

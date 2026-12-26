@@ -99,23 +99,26 @@ export function BlueprintLanding({
           PrismOar
         </div>
         <div className="hero-content">
-          <span className="eyebrow">Low-Glare Blueprint Preview</span>
+          <span className="eyebrow">Interactive Learning Workspace</span>
           <h1>Think in branches, not scrolling walls of chat.</h1>
           <p>
-            PrismOar pairs natural conversation with calibrated decision graphs,
-            versioned Markdown/XML prompts with split diffs, and on-demand text/doc
-            Git snapshots on Cloudflare Workers Free.
+            Learn outage debugging and system design step by step. Explore branching
+            decision paths, compare Markdown prompt edits with real split diffs, and
+            export clean documentation snapshots anytime.
           </p>
           <div className="hero-actions">
-            {starters[0] !== undefined && (
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => onOpenStarter(starters[0]!)}
-              >
-                Open Starter Workspace
-              </button>
-            )}
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={starters[0] === undefined}
+              onClick={() => {
+                if (starters[0] !== undefined) {
+                  onOpenStarter(starters[0]);
+                }
+              }}
+            >
+              Open Starter Workspace
+            </button>
             <button type="button" className="btn" onClick={onOpenDiff}>
               Try Split Diff Viewer
             </button>
@@ -132,7 +135,9 @@ export function BlueprintLanding({
         <div className="tile">
           <div className="tile-head">
             <span className="tile-tag">DecisionRamp()</span>
-            <span className="starter-meta">H = {entropy.toFixed(2)}</span>
+            <span className="starter-meta" title="Normalized Shannon entropy (0 = certain, 1 = even split)">
+              uncertainty {entropy.toFixed(2)}
+            </span>
           </div>
           <div className="tower-chart" aria-label="Calibrated probability towers">
             {(["DNS", "Pool", "Cache"] as const).map((label, i) => {
@@ -158,6 +163,7 @@ export function BlueprintLanding({
             <span>DNS</span>
             <input
               type="range"
+              aria-label="DNS probability weight"
               min={0}
               max={100}
               value={weights[0]}
@@ -169,6 +175,7 @@ export function BlueprintLanding({
             <span>Pool</span>
             <input
               type="range"
+              aria-label="Pool probability weight"
               min={0}
               max={100}
               value={weights[1]}
@@ -180,6 +187,7 @@ export function BlueprintLanding({
             <span>Cache</span>
             <input
               type="range"
+              aria-label="Cache probability weight"
               min={0}
               max={100}
               value={weights[2]}
@@ -226,6 +234,7 @@ export function BlueprintLanding({
                   type="button"
                   className={`scrubber-dot${idx === stepIdx ? " active" : ""}`}
                   aria-label={step.label}
+                  title={step.label}
                   onClick={() => setStepIdx(idx)}
                 />
               ))}

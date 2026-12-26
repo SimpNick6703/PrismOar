@@ -74,6 +74,7 @@ export function WorkspaceView({
   const [selectedNodeId, setSelectedNodeId] = useState<string>(
     activeBundle.graph.nodes[0]?.id ?? "",
   );
+  const [selectedFileIdx, setSelectedFileIdx] = useState<number>(0);
   const [input, setInput] = useState("");
   const [exportStatus, setExportStatus] = useState<string | null>(null);
   const [lastRequestId, setLastRequestId] = useState<string | null>(null);
@@ -168,6 +169,7 @@ export function WorkspaceView({
   function handleSwitch(bundle: CartridgeBundle): void {
     onSelectBundle(bundle);
     setSelectedNodeId(bundle.graph.nodes[0]?.id ?? "");
+    setSelectedFileIdx(0);
     setExportStatus(null);
     setMessages([
       {
@@ -340,7 +342,16 @@ export function WorkspaceView({
                 return (
                   <g
                     key={node.id}
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`${node.label} (${node.kind})`}
                     onClick={() => setSelectedNodeId(node.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setSelectedNodeId(node.id);
+                      }
+                    }}
                     style={{ cursor: "pointer" }}
                   >
                     <rect
@@ -382,7 +393,7 @@ export function WorkspaceView({
               <div className="starter-meta">
                 Active node: <strong>{activeNode?.label}</strong> ({activeNode?.kind})
               </div>
-              {outbound.length > 0 && (
+              {outbound.length > 0 ? (
                 <div className="hero-actions" style={{ marginTop: "8px" }}>
                   {outbound.map((edge) => (
                     <button
@@ -395,6 +406,10 @@ export function WorkspaceView({
                     </button>
                   ))}
                 </div>
+              ) : (
+                <p className="starter-meta" style={{ marginTop: "8px" }}>
+                  Path complete at terminal node. Export your bundle JSON or switch to another starter path.
+                </p>
               )}
             </div>
 
@@ -476,12 +491,23 @@ export function WorkspaceView({
               </button>
             </form>
 
-            {activeBundle.files[0] !== undefined && (
+            {activeBundle.files.length > 0 && (
               <div>
-                <div className="starter-meta" style={{ marginBottom: "6px" }}>
-                  Attached doc preview: {activeBundle.files[0].path}
+                <div className="hero-actions" style={{ marginBottom: "6px" }}>
+                  {activeBundle.files.map((file, idx) => (
+                    <button
+                      key={file.path}
+                      type="button"
+                      className={`btn btn-sm${idx === selectedFileIdx ? " btn-primary" : ""}`}
+                      onClick={() => setSelectedFileIdx(idx)}
+                    >
+                      {file.path}
+                    </button>
+                  ))}
                 </div>
-                <pre className="file-preview">{activeBundle.files[0].content}</pre>
+                <pre className="file-preview">
+                  {(activeBundle.files[selectedFileIdx] ?? activeBundle.files[0])?.content ?? ""}
+                </pre>
               </div>
             )}
           </div>
