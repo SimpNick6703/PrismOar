@@ -3,6 +3,7 @@ import {
   buildSetCookie,
   clearCookie,
   exchangeOAuthCode,
+  OAUTH_STATE_COOKIE,
   parseCookieHeader,
   parseInitialAdminIdentities,
   readOAuthConfigsFromEnv,
@@ -170,6 +171,334 @@ describe("exchangeOAuthCode runtime JSON validation", () => {
     await expect(
       exchangeOAuthCode(discordAuthProvider, oauthConfig, "code-123", "verifier-123"),
     ).rejects.toThrow("OAuth provider returned a non-object profile response.");
+  });
+});
+
+interface MockPreparedStatement {
+  readonly sql: string;
+  readonly bindings: readonly unknown[];
+  bind: (...values: unknown[]) => MockPreparedStatement;
+  first: <T>() => Promise<T | null>;
+  run: () => Promise<{ success: boolean }>;
+}
+
+interface MockD1Controller {
+  readonly db: D1Database;
+  readonly adminSeedBatches: readonly (readonly MockPreparedStatement[])[];
+  readonly allBatches: readonly (readonly MockPreparedStatement[])[];
+}
+
+function createMockD1(options?: {
+  onAdminSeedBatch?: (
+    stmts: readonly MockPreparedStatement[],
+  ) => Promise<D1Result<unknown>[]>;
+  existingUserId?: string | null;
+}): MockD1Controller {
+  const adminSeedBatches: (readonly MockPreparedStatement[])[] = [];
+  const allBatches: (readonly MockPreparedStatement[])[] = [];
+
+  const dbLike = {
+    prepare(sql: string): MockPreparedStatement {
+      let boundValues: readonly unknown[] = [];
+      const stmt: MockPreparedStatement = {
+        sql,
+        get bindings(): readonly unknown[] {
+          return boundValues;
+        },
+        bind(...values: unknown[]): MockPreparedStatement {
+          boundValues = values;
+          return stmt;
+        },
+        async first<T>(): Promise<T | null> {
+          if (sql.includes("DELETE FROM oauth_states")) {
+            return { pkce_verifier: "pkce-verifier-123" } as unknown as T;
+          }
+          if (sql.includes("SELECT user_id FROM user_identities")) {
+            if (options?.existingUserId) {
+              return { user_id: options.existingUserId } as unknown as T;
+            }
+            return null;
+          }
+          return null;
+        },
+        async run(): Promise<{ success: boolean }> {
+          return { success: true };
+        },
+      };
+      return stmt;
+    },
+    async batch(
+      stmts: readonly MockPreparedStatement[],
+    ): Promise<D1Result<unknown>[]> {
+      allBatches.push(stmts);
+      const isAdminSeed =
+        stmts.length > 0 && stmts.some((s) => s.sql.includes("admin_allowlist"));
+      if (isAdminSeed) {
+        adminSeedBatches.push(stmts);
+        if (options?.onAdminSeedBatch !== undefined) {
+          return options.onAdminSeedBatch(stmts);
+        }
+      }
+      return stmts.map(
+        () =>
+          ({
+            results: [],
+            success: true,
+            meta: {},
+          }) as unknown as D1Result<unknown>,
+      );
+    },
+  };
+
+  return {
+    db: dbLike as unknown as D1Database,
+    adminSeedBatches,
+    allBatches,
+  };
+}
+
+function createDeferred<T>(): {
+  readonly promise: Promise<T>;
+  readonly resolve: (value: T) => void;
+  readonly reject: (reason?: unknown) => void;
+} {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe("seedInitialAdmins isolate memoization", () => {
+  it("runs db.batch once across repeated calls on one D1Database instance", async () => {
+    const mock = createMockD1();
+    await seedInitialAdmins(mock.db, "discord:12345, github:67890");
+    await seedInitialAdmins(mock.db, "discord:12345, github:67890");
+    await seedInitialAdmins(mock.db, "  DISCORD:12345 , github:67890 , badentry ");
+
+    expect(mock.adminSeedBatches).toHaveLength(1);
+    expect(mock.adminSeedBatches[0]).toHaveLength(3);
+  });
+
+  it("isolates memoization across distinct D1Database instances", async () => {
+    const mockA = createMockD1();
+    const mockB = createMockD1();
+
+    await seedInitialAdmins(mockA.db, "discord:12345");
+    await seedInitialAdmins(mockB.db, "discord:12345");
+
+    expect(mockA.adminSeedBatches).toHaveLength(1);
+    expect(mockB.adminSeedBatches).toHaveLength(1);
+  });
+
+  it("re-runs db.batch when INITIAL_ADMIN_IDENTITIES changes", async () => {
+    const mock = createMockD1();
+
+    await seedInitialAdmins(mock.db, "discord:12345");
+    await seedInitialAdmins(mock.db, "discord:12345, github:67890");
+    await seedInitialAdmins(mock.db, "discord:12345, github:67890");
+
+    expect(mock.adminSeedBatches).toHaveLength(2);
+  });
+
+  it("deduplicates concurrent cold-start calls into a single db.batch", async () => {
+    const batchStarted = createDeferred<void>();
+    const deferred = createDeferred<D1Result<unknown>[]>();
+    const mock = createMockD1({
+      onAdminSeedBatch: () => {
+        batchStarted.resolve();
+        return deferred.promise;
+      },
+    });
+
+    const p1 = seedInitialAdmins(mock.db, "discord:12345");
+    const p2 = seedInitialAdmins(mock.db, "discord:12345");
+    await batchStarted.promise;
+    expect(mock.adminSeedBatches).toHaveLength(1);
+
+    deferred.resolve([]);
+    await Promise.all([p1, p2]);
+    expect(mock.adminSeedBatches).toHaveLength(1);
+  });
+
+  it("evicts rejected promises so transient D1 failures retry on the next call", async () => {
+    let attempts = 0;
+    const mock = createMockD1({
+      onAdminSeedBatch: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error("transient D1 error");
+        }
+        return [];
+      },
+    });
+
+    await expect(seedInitialAdmins(mock.db, "discord:12345")).rejects.toThrow(
+      "transient D1 error",
+    );
+    await seedInitialAdmins(mock.db, "discord:12345");
+    await seedInitialAdmins(mock.db, "discord:12345");
+
+    expect(attempts).toBe(2);
+    expect(mock.adminSeedBatches).toHaveLength(2);
+  });
+
+  it("returns early without calling db.batch for empty or invalid configs", async () => {
+    const mock = createMockD1();
+
+    await seedInitialAdmins(mock.db, undefined);
+    await seedInitialAdmins(mock.db, "");
+    await seedInitialAdmins(mock.db, "   ");
+    await seedInitialAdmins(mock.db, "badentry, :missing, provider:");
+
+    expect(mock.adminSeedBatches).toHaveLength(0);
+    expect(mock.allBatches).toHaveLength(0);
+  });
+});
+
+describe("GET /auth/:provider/callback seeding memoization and deferred execution", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function mockSuccessfulGitHubOAuthFetch(): ReturnType<typeof vi.spyOn> {
+    return vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "https://github.com/login/oauth/access_token") {
+        return new Response(JSON.stringify({ access_token: "gho_test_token" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "https://api.github.com/user") {
+        return new Response(
+          JSON.stringify({
+            id: 67890,
+            login: "octocat",
+            name: "Octocat",
+            avatar_url: "https://avatars.githubusercontent.com/u/67890",
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+  }
+
+  function buildCallbackRequest(state: string): Request {
+    return new Request(
+      `https://prismoar.simpnick6703.dpdns.org/auth/github/callback?code=oauth_code_1&state=${state}`,
+      {
+        headers: {
+          Cookie: `${OAUTH_STATE_COOKIE}=${state}`,
+        },
+      },
+    );
+  }
+
+  it("executes 1 admin-seed db.batch across N warm logins on one isolate", async () => {
+    mockSuccessfulGitHubOAuthFetch();
+    const mock = createMockD1({ existingUserId: "usr_existing" });
+    const env = { ...BASE_ENV, DB: mock.db };
+
+    const loginCount = 5;
+    for (let i = 0; i < loginCount; i += 1) {
+      const res = await worker.fetch(buildCallbackRequest(`state_${i}`), env);
+      expect(res.status).toBe(302);
+      expect(res.headers.get("Location")).toBe("/");
+    }
+
+    expect(mock.adminSeedBatches).toHaveLength(1);
+  });
+
+  it("defers admin seeding until after exchangeOAuthCode succeeds", async () => {
+    const events: string[] = [];
+    const mock = createMockD1({
+      existingUserId: "usr_existing",
+      onAdminSeedBatch: async () => {
+        events.push("admin_seed");
+        return [];
+      },
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "https://github.com/login/oauth/access_token") {
+        events.push("oauth_token");
+        return new Response(JSON.stringify({ access_token: "gho_test_token" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "https://api.github.com/user") {
+        events.push("oauth_user");
+        return new Response(JSON.stringify({ id: 67890, login: "octocat" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const res = await worker.fetch(buildCallbackRequest("state_order"), {
+      ...BASE_ENV,
+      DB: mock.db,
+    });
+
+    expect(res.status).toBe(302);
+    expect(events).toEqual(["oauth_token", "oauth_user", "admin_seed"]);
+    expect(mock.adminSeedBatches).toHaveLength(1);
+  });
+
+  it("does not run admin seeding when exchangeOAuthCode fails with 502", async () => {
+    const mock = createMockD1({ existingUserId: "usr_existing" });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response("provider error", { status: 500 }),
+    );
+
+    const res = await worker.fetch(buildCallbackRequest("state_502"), {
+      ...BASE_ENV,
+      DB: mock.db,
+    });
+
+    expect(res.status).toBe(502);
+    const body = (await res.json()) as ApiEnvelope<null>;
+    expect(body.success).toBe(false);
+    expect(body.responseCode).toBe("OAUTH_EXCHANGE_FAILED");
+    expect(mock.adminSeedBatches).toHaveLength(0);
+
+    // Confirm a subsequent successful login runs seeding once.
+    fetchSpy.mockRestore();
+    mockSuccessfulGitHubOAuthFetch();
+    const retryRes = await worker.fetch(buildCallbackRequest("state_retry"), {
+      ...BASE_ENV,
+      DB: mock.db,
+    });
+    expect(retryRes.status).toBe(302);
+    expect(mock.adminSeedBatches).toHaveLength(1);
+  });
+
+  it("propagates D1 seeding failures as 500 server errors when OAuth exchange succeeds", async () => {
+    mockSuccessfulGitHubOAuthFetch();
+    const mock = createMockD1({
+      onAdminSeedBatch: async () => {
+        throw new Error("D1 write failure");
+      },
+    });
+
+    const res = await worker.fetch(buildCallbackRequest("state_500"), {
+      ...BASE_ENV,
+      DB: mock.db,
+    });
+
+    expect(res.status).toBe(500);
+    const body = (await res.json()) as ApiEnvelope<null>;
+    expect(body.success).toBe(false);
   });
 });
 
