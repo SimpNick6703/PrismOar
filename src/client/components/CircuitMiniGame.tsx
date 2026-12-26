@@ -27,9 +27,9 @@ export function CircuitMiniGame(): ReactElement {
       : state.status === "bot_won"
         ? "AI aligned a center line."
         : state.selectedIndex === null
-          ? "Pick one of your markers (X). Center lines win."
+          ? "Pick X, then move to a + cell. Align 3 through the center to win."
           : validTargets.size > 0
-            ? "Move to a highlighted adjacent cell."
+            ? "Move to a + cell (row/col/center diagonal)."
             : "No adjacent empty cells for that marker.";
 
   if (!open) {
