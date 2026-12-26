@@ -38,9 +38,7 @@ export function applySecurityHeaders(headers: Headers, requestId: string): void 
   headers.set("X-Frame-Options", "DENY");
   headers.set("Referrer-Policy", "no-referrer");
   headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
-  if (!headers.has("Cache-Control")) {
-    headers.set("Cache-Control", "no-store");
-  }
+  headers.set("Cache-Control", "no-store");
   headers.set("Content-Security-Policy", buildCspHeader());
 }
 

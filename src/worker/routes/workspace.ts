@@ -259,10 +259,6 @@ export function registerWorkspaceRoutes(
           data: { source: creds.source, models },
           message: "Models loaded.",
         }),
-        {
-          "Cache-Control": "private, max-age=300",
-          Vary: "Cookie, X-Sarvam-Key",
-        },
       );
     } catch {
       return jsonResponse<null>(

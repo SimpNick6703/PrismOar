@@ -48,7 +48,7 @@ const SAMPLE_UPSTREAM_MODELS = {
   ],
 };
 
-describe("GET /api/models isolate TTL cache and HTTP Cache-Control headers", () => {
+describe("GET /api/models isolate TTL cache and no-store HTTP headers", () => {
   beforeEach(() => {
     clearModelsCatalogCache();
     vi.useFakeTimers();
@@ -61,7 +61,7 @@ describe("GET /api/models isolate TTL cache and HTTP Cache-Control headers", () 
     vi.restoreAllMocks();
   });
 
-  it("caches upstream catalog for 300s, reuses across includeProvisioned toggles, and sets private cache headers", async () => {
+  it("caches upstream catalog for 300s, reuses across includeProvisioned toggles, and keeps Cache-Control: no-store", async () => {
     const db = createModelsMockDb();
     const env = {
       APP_ORIGIN: "https://prismoar.example.com",
@@ -84,13 +84,16 @@ describe("GET /api/models isolate TTL cache and HTTP Cache-Control headers", () 
       env,
     );
     expect(res1.status).toBe(200);
-    expect(res1.headers.get("Cache-Control")).toBe("private, max-age=300");
-    expect(res1.headers.get("Vary")).toBe("Cookie, X-Sarvam-Key");
-    const body1 = (await res1.json()) as ApiEnvelope<{ models: ReadonlyArray<{ id: string }> }>;
+    expect(res1.headers.get("Cache-Control")).toBe("no-store");
+    const body1 = (await res1.json()) as ApiEnvelope<{
+      source: string;
+      models: ReadonlyArray<{ id: string }>;
+    }>;
+    expect(body1.data?.source).toBe("hosted");
     expect(body1.data?.models.map((m) => m.id)).toEqual(["sarvam-105b"]);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
 
-    // Repeat with includeProvisioned=true reuses the exact same cached raw catalog.
+    // Repeat with includeProvisioned=true reuses the exact same cached raw catalog with no-store.
     const res2 = await worker.fetch(
       new Request("https://prismoar.example.com/api/models?includeProvisioned=true", {
         headers: { Cookie: "__Host-session=session_token_models_0123456789abcdef" },
@@ -98,11 +101,16 @@ describe("GET /api/models isolate TTL cache and HTTP Cache-Control headers", () 
       env,
     );
     expect(res2.status).toBe(200);
-    const body2 = (await res2.json()) as ApiEnvelope<{ models: ReadonlyArray<{ id: string }> }>;
+    expect(res2.headers.get("Cache-Control")).toBe("no-store");
+    const body2 = (await res2.json()) as ApiEnvelope<{
+      source: string;
+      models: ReadonlyArray<{ id: string }>;
+    }>;
+    expect(body2.data?.source).toBe("hosted");
     expect(body2.data?.models.map((m) => m.id)).toEqual(["sarvam-105b", "sarvam-provisioned-pro"]);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
 
-    // Different session BYOK key is isolated from hosted cache entry.
+    // Different session BYOK key is isolated from hosted cache entry and reflects new source immediately.
     const res3 = await worker.fetch(
       new Request("https://prismoar.example.com/api/models", {
         headers: {
@@ -113,6 +121,12 @@ describe("GET /api/models isolate TTL cache and HTTP Cache-Control headers", () 
       env,
     );
     expect(res3.status).toBe(200);
+    expect(res3.headers.get("Cache-Control")).toBe("no-store");
+    const body3 = (await res3.json()) as ApiEnvelope<{
+      source: string;
+      models: ReadonlyArray<{ id: string }>;
+    }>;
+    expect(body3.data?.source).toBe("byok_session");
     expect(fetchSpy).toHaveBeenCalledTimes(2);
 
     // Advance past 300s TTL -> refreshes upstream.
