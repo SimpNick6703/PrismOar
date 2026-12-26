@@ -11,10 +11,17 @@ export interface WorkspaceToolbarProps {
   readonly chatCollapsed: boolean;
   readonly onToggleChat: () => void;
   readonly signedIn: boolean;
+  readonly activeThreadId: string | null;
   readonly models: readonly WorkspaceModelItem[];
   readonly selectedModel: string;
   readonly onSelectModel: (modelId: string) => void;
   readonly credits: CreditsSummary | null;
+  readonly importing: boolean;
+  readonly preparingGitSnapshot: boolean;
+  readonly docIntelOpen?: boolean;
+  readonly onToggleDocIntel?: () => void;
+  readonly onImportJsonFile: (file: File) => Promise<void>;
+  readonly onPrepareGitSnapshot: () => Promise<void>;
   readonly onExportJson: () => void;
   readonly workspaceError: string | null;
   readonly onDismissError: () => void;
@@ -28,10 +35,17 @@ export function WorkspaceToolbar({
   chatCollapsed,
   onToggleChat,
   signedIn,
+  activeThreadId,
   models,
   selectedModel,
   onSelectModel,
   credits,
+  importing,
+  preparingGitSnapshot,
+  docIntelOpen = false,
+  onToggleDocIntel,
+  onImportJsonFile,
+  onPrepareGitSnapshot,
   onExportJson,
   workspaceError,
   onDismissError,
@@ -109,6 +123,53 @@ export function WorkspaceToolbar({
           <button type="button" className="btn btn-sm btn-primary" onClick={onExportJson}>
             Export
           </button>
+          {signedIn && (
+            <>
+              <label className={`btn btn-sm ws-import-label${importing ? " is-disabled" : ""}`}>
+                {importing ? "Importing..." : "Import JSON"}
+                <input
+                  type="file"
+                  className="sr-only"
+                  accept=".json,application/json"
+                  disabled={importing}
+                  aria-label="Import thread JSON file"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = "";
+                    if (file !== undefined) {
+                      void onImportJsonFile(file);
+                    }
+                  }}
+                />
+              </label>
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-expanded={docIntelOpen}
+                onClick={onToggleDocIntel}
+              >
+                Doc AI
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={activeThreadId === null || preparingGitSnapshot}
+                aria-label={
+                  activeThreadId === null
+                    ? "Git Snapshot (open or start a saved thread first)"
+                    : "Prepare Git Snapshot"
+                }
+                title={
+                  activeThreadId === null
+                    ? "Open or start a saved thread before creating a Git snapshot."
+                    : undefined
+                }
+                onClick={() => void onPrepareGitSnapshot()}
+              >
+                {preparingGitSnapshot ? "Preparing..." : "Git Snapshot"}
+              </button>
+            </>
+          )}
         </div>
       </div>
 

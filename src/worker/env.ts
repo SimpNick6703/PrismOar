@@ -27,6 +27,7 @@ export interface AppEnv {
   readonly OAUTH_GITHUB_REDIRECT_URI?: string;
   readonly SARVAM_API_KEY?: string;
   readonly HOSTED_AI_BASE_URL?: string;
+  readonly DOC_AI_BASE_URL?: string;
   readonly PRISM_BASE_URL?: string;
   readonly TTS_BASE_URL?: string;
   readonly MODERATION_API_KEY?: string;

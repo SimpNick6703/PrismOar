@@ -16,6 +16,7 @@ import {
   parseOtlpTestResult,
   parsePromptDetail,
   parsePromptRows,
+  parseRemovedResult,
   parseSecretRows,
   parseSettingRows,
   parseUpdatedResult,
@@ -56,6 +57,7 @@ export function AdminConsole(): ReactElement {
   const [admins, setAdmins] = useState<readonly AdminAllowRow[]>([]);
   const [newAdminProv, setNewAdminProv] = useState("discord");
   const [newAdminId, setNewAdminId] = useState("");
+  const [removingAdminKey, setRemovingAdminKey] = useState<string | null>(null);
 
   async function loadTab(next: AdminTab): Promise<void> {
     if (next === "prompts") {
@@ -195,8 +197,39 @@ export function AdminConsole(): ReactElement {
       setNewAdminId("");
       setStatus("Admin added.");
       void loadTab("admins");
+      void loadTab("audit");
     } else {
       setStatus(res.envelope?.message ?? "Failed to add admin.");
+    }
+  }
+
+  async function handleRemoveAdmin(provider: string, providerUserId: string): Promise<void> {
+    const entryKey = `${provider}:${providerUserId}`;
+    setRemovingAdminKey(entryKey);
+    try {
+      const res = await apiFetch(
+        `/api/admin/admins/${encodeURIComponent(provider)}/${encodeURIComponent(providerUserId)}`,
+        parseRemovedResult,
+        { method: "DELETE" },
+      );
+      if (res.ok && res.envelope?.data?.removed === true) {
+        setStatus(`Removed admin ${entryKey}.`);
+        await Promise.all([loadTab("admins"), loadTab("audit")]);
+      } else {
+        const code = res.envelope?.responseCode;
+        setStatus(
+          code === "CANNOT_REMOVE_LAST_ADMIN"
+            ? "Cannot remove the last remaining admin."
+            : (res.envelope?.message ?? `Failed to remove admin (${res.status}).`),
+        );
+        if (res.status === 404) {
+          void loadTab("admins");
+        }
+      }
+    } catch {
+      setStatus("Network error while removing admin.");
+    } finally {
+      setRemovingAdminKey(null);
     }
   }
 
@@ -291,9 +324,11 @@ export function AdminConsole(): ReactElement {
           admins={admins}
           provider={newAdminProv}
           providerUserId={newAdminId}
+          removingKey={removingAdminKey}
           onProviderChange={setNewAdminProv}
           onProviderUserIdChange={setNewAdminId}
           onAddAdmin={(e) => void handleAddAdmin(e)}
+          onRemoveAdmin={(prov, id) => void handleRemoveAdmin(prov, id)}
         />
       )}
     </section>
