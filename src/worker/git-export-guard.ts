@@ -1,11 +1,14 @@
 import { sha256Hex } from "./crypto.js";
 
 const ALLOWED_EXTENSIONS = new Set<string>([".md", ".json", ".txt", ".log", ".diff"]);
+const SAFE_SEGMENT_PATTERN = /^[A-Za-z0-9._-]+$/;
+const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
+const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:/;
 const MAX_FILES_PER_EXPORT = 20;
 const MAX_LINES_PER_FILE = 500;
 const MAX_BYTES_PER_FILE = 64 * 1024;
 const MAX_TOTAL_BYTES = 256 * 1024;
-const DEFAULT_MAX_EXPORTS_PER_24H = 5;
+export const DEFAULT_MAX_EXPORTS_PER_24H = 5;
 
 export interface ExportFileEntry {
   readonly path: string;
@@ -27,15 +30,18 @@ export interface CanExportResult {
 const TEXT_ENCODER = new TextEncoder();
 
 function extensionOf(path: string): string {
-  const idx = path.lastIndexOf(".");
-  if (idx < 0) {
+  const lastSlash = path.lastIndexOf("/");
+  const base = path.slice(lastSlash + 1);
+  const idx = base.lastIndexOf(".");
+  if (idx <= 0) {
     return "";
   }
-  return path.slice(idx).toLowerCase();
+  return base.slice(idx).toLowerCase();
 }
 
 /**
- * Validates allow-listed doc/text extensions, safe relative paths, and line/byte caps.
+ * Validates allow-listed doc/text extensions, safe relative paths, binary null bytes,
+ * duplicate paths, and line/byte caps.
  */
 export function validateExportFiles(files: readonly ExportFileEntry[]): ExportValidationResult {
   if (files.length === 0 || files.length > MAX_FILES_PER_EXPORT) {
@@ -47,13 +53,26 @@ export function validateExportFiles(files: readonly ExportFileEntry[]): ExportVa
   }
 
   let totalBytes = 0;
+  const seenPaths = new Set<string>();
   for (const file of files) {
-    const cleanPath = file.path.trim();
+    const rawPath = file.path;
     if (
-      cleanPath.length === 0 ||
-      cleanPath.startsWith("/") ||
-      cleanPath.includes("\\") ||
-      cleanPath.split("/").some((segment) => segment === ".." || segment.length === 0)
+      rawPath.length === 0 ||
+      rawPath !== rawPath.trim() ||
+      CONTROL_CHAR_PATTERN.test(rawPath) ||
+      rawPath.startsWith("/") ||
+      rawPath.includes("\\") ||
+      WINDOWS_DRIVE_PATTERN.test(rawPath) ||
+      rawPath
+        .split("/")
+        .some(
+          (segment) =>
+            segment.length === 0 ||
+            segment === "." ||
+            segment === ".." ||
+            segment.toLowerCase() === ".git" ||
+            !SAFE_SEGMENT_PATTERN.test(segment),
+        )
     ) {
       return {
         ok: false,
@@ -62,11 +81,28 @@ export function validateExportFiles(files: readonly ExportFileEntry[]): ExportVa
       };
     }
 
-    if (!ALLOWED_EXTENSIONS.has(extensionOf(cleanPath))) {
+    if (seenPaths.has(rawPath)) {
+      return {
+        ok: false,
+        responseCode: "INVALID_EXPORT_PATH",
+        message: "Export contains duplicate file paths.",
+      };
+    }
+    seenPaths.add(rawPath);
+
+    if (!ALLOWED_EXTENSIONS.has(extensionOf(rawPath))) {
       return {
         ok: false,
         responseCode: "DISALLOWED_FILE_TYPE",
         message: "Only .md, .json, .txt, .log, and .diff files may be exported.",
+      };
+    }
+
+    if (file.content.includes("\0")) {
+      return {
+        ok: false,
+        responseCode: "DISALLOWED_FILE_TYPE",
+        message: "Binary null bytes are not allowed in exported text files.",
       };
     }
 
@@ -87,10 +123,12 @@ export function validateExportFiles(files: readonly ExportFileEntry[]): ExportVa
 }
 
 /**
- * Computes a deterministic SHA-256 hash over sorted relative paths and contents.
+ * Computes a deterministic SHA-256 hash over sorted trimmed relative paths and contents.
  */
 export async function computeCanonicalExportHash(files: readonly ExportFileEntry[]): Promise<string> {
-  const sorted = [...files].sort((a, b) => a.path.localeCompare(b.path));
+  const sorted = files
+    .map((f) => ({ path: f.path.trim(), content: f.content }))
+    .sort((a, b) => a.path.localeCompare(b.path));
   const canonical = sorted.map((f) => `${f.path}\n${f.content.length}\n${f.content}`).join("\n---\n");
   return sha256Hex(canonical);
 }

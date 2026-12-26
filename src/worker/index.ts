@@ -733,7 +733,8 @@ const worker = {
       if (controller.cron === "0 * * * *") {
         const flushDaysRaw = await getAppSetting(db, "postgres_sync.flush_after_days");
         const flushDays = typeof flushDaysRaw === "number" ? flushDaysRaw : 30;
-        await flushAgedSyncedRows(db, flushDays, nowMs);
+        const resolvedSyncMode = typeof mode === "string" ? mode : "disabled";
+        await flushAgedSyncedRows(db, flushDays, nowMs, resolvedSyncMode);
         await expireExportedRepos(db, 20, nowMs);
       }
     };
