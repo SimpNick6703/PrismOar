@@ -5,7 +5,11 @@ import {
 } from "../../src/worker/archive/archive-sink.js";
 import { encryptWithAad } from "../../src/worker/crypto.js";
 import worker from "../../src/worker/index.js";
-import { computeBackoffMs, expireTransientRecords } from "../../src/worker/maintenance.js";
+import {
+  computeBackoffMs,
+  expireTransientRecords,
+  flushAgedSyncedRows,
+} from "../../src/worker/maintenance.js";
 import { createSqliteD1Harness } from "./helpers/sqlite-d1.js";
 
 const TEST_ENC_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -444,6 +448,114 @@ describe("expireTransientRecords", () => {
       expect(balRowAfter.reserved_inr).toBeCloseTo(0.5, 4);
     } finally {
       harness.close();
+    }
+  });
+});
+
+describe("expired thread cleanup in maintenance", () => {
+  it("purges expired threads and cascades messages/FTS5 when postgres_sync.mode is disabled", async () => {
+    const testDb = createSqliteD1Harness();
+    try {
+      const now = Date.now();
+      testDb.sqlite
+        .prepare(
+          `INSERT INTO users (id, display_name, created_at, updated_at)
+           VALUES ('usr_1', 'Test User', ?, ?)`,
+        )
+        .run(now, now);
+      testDb.sqlite
+        .prepare(
+          `INSERT INTO threads (id, user_id, title, title_source, mode, last_activity_at, expires_at, created_at)
+           VALUES ('thr_expired', 'usr_1', 'Old thread', 'manual', 'guided_chat', ?, ?, ?)`,
+        )
+        .run(now - 100_000, now - 60_000, now - 100_000);
+      testDb.sqlite
+        .prepare(
+          `INSERT INTO threads (id, user_id, title, title_source, mode, last_activity_at, expires_at, created_at)
+           VALUES ('thr_active', 'usr_1', 'Active thread', 'manual', 'guided_chat', ?, ?, ?)`,
+        )
+        .run(now, now + 86_400_000, now);
+      testDb.sqlite
+        .prepare(
+          `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
+           VALUES ('msg_exp_1', 'thr_expired', 'user', 'retentioncheckmarker secret', 4, ?)`,
+        )
+        .run(now - 100_000);
+
+      const pendingPromises: Promise<unknown>[] = [];
+      const ctx = {
+        waitUntil(promise: Promise<unknown>): void {
+          pendingPromises.push(promise);
+        },
+        passThroughOnException(): void {},
+        props: {},
+      } as unknown as ExecutionContext;
+      const controller = {
+        cron: "0 * * * *",
+        scheduledTime: now,
+        noRetry(): void {},
+      } as unknown as ScheduledController;
+
+      await worker.scheduled(controller, { DB: testDb.db }, ctx);
+      await Promise.all(pendingPromises);
+
+      const remainingThreads = testDb.sqlite
+        .prepare(`SELECT id FROM threads ORDER BY id ASC`)
+        .all() as Array<{ id: string }>;
+      expect(remainingThreads).toEqual([{ id: "thr_active" }]);
+
+      const remainingMsgs = testDb.sqlite
+        .prepare(`SELECT id FROM messages WHERE thread_id = 'thr_expired'`)
+        .all() as Array<{ id: string }>;
+      expect(remainingMsgs).toHaveLength(0);
+
+      const remainingFts = testDb.sqlite
+        .prepare(`SELECT message_id FROM messages_fts WHERE thread_id = 'thr_expired'`)
+        .all() as Array<{ message_id: string }>;
+      expect(remainingFts).toHaveLength(0);
+    } finally {
+      testDb.close();
+    }
+  });
+
+  it("preserves unsynced expired threads when postgres_sync.mode is http and deletes only synced ones", async () => {
+    const testDb = createSqliteD1Harness();
+    try {
+      const now = Date.now();
+      testDb.sqlite
+        .prepare(
+          `INSERT INTO users (id, display_name, created_at, updated_at)
+           VALUES ('usr_1', 'Test User', ?, ?)`,
+        )
+        .run(now, now);
+      testDb.sqlite
+        .prepare(
+          `INSERT INTO threads (id, user_id, title, title_source, mode, last_activity_at, expires_at, synced_seq, created_at)
+           VALUES ('thr_unsynced', 'usr_1', 'Unsynced', 'manual', 'guided_chat', ?, ?, NULL, ?)`,
+        )
+        .run(now - 100_000, now - 60_000, now - 100_000);
+      testDb.sqlite
+        .prepare(
+          `INSERT INTO threads (id, user_id, title, title_source, mode, last_activity_at, expires_at, synced_seq, created_at)
+           VALUES ('thr_synced', 'usr_1', 'Synced', 'manual', 'guided_chat', ?, ?, 5, ?)`,
+        )
+        .run(now - 100_000, now - 60_000, now - 100_000);
+
+      // Before WAL sync advances, nothing is deleted in http mode.
+      const deletedBeforeSync = await flushAgedSyncedRows(testDb.db, 30, now, "http");
+      expect(deletedBeforeSync).toBe(0);
+
+      // Advance last_synced_seq to 5 -> only thr_synced is deleted.
+      testDb.sqlite.prepare(`UPDATE wal_sync_state SET last_synced_seq = 5 WHERE id = 1`).run();
+      const deletedAfterSync = await flushAgedSyncedRows(testDb.db, 30, now, "http");
+      expect(deletedAfterSync).toBe(1);
+
+      const remaining = testDb.sqlite
+        .prepare(`SELECT id FROM threads ORDER BY id ASC`)
+        .all() as Array<{ id: string }>;
+      expect(remaining).toEqual([{ id: "thr_unsynced" }]);
+    } finally {
+      testDb.close();
     }
   });
 });

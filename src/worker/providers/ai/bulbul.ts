@@ -1,6 +1,6 @@
+import { safeFetch } from "../../outbound-fetch.js";
 import { buildEndpointUrl } from "./openai-compat.js";
 
-const DEFAULT_USER_AGENT = "PrismOar/1.0";
 const DEFAULT_TIMEOUT_MS = 15_000;
 
 const ALLOWED_AUDIO_CONTENT_TYPES = new Set<string>([
@@ -46,41 +46,44 @@ export async function synthesizeSpeech(
   fetchImpl: typeof fetch = fetch,
 ): Promise<SpeechResponse> {
   const endpoint = buildEndpointUrl(config.baseUrl, "/text-to-speech");
-  const response = await fetchImpl(endpoint, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${config.apiKey}`,
-      "Content-Type": "application/json",
-      Accept: "audio/mpeg, audio/wav, audio/ogg",
-      "User-Agent": DEFAULT_USER_AGENT,
+  return safeFetch(
+    endpoint,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${config.apiKey}`,
+        "Content-Type": "application/json",
+        Accept: "audio/mpeg, audio/wav, audio/ogg",
+      },
+      body: JSON.stringify({
+        text: request.text,
+        ...(request.voice !== undefined ? { voice: request.voice } : {}),
+        ...(request.language !== undefined ? { language: request.language } : {}),
+        ...(request.model !== undefined ? { model: request.model } : {}),
+      }),
+      timeoutMs: config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      fetchImpl,
     },
-    body: JSON.stringify({
-      text: request.text,
-      ...(request.voice !== undefined ? { voice: request.voice } : {}),
-      ...(request.language !== undefined ? { language: request.language } : {}),
-      ...(request.model !== undefined ? { model: request.model } : {}),
-    }),
-    redirect: "manual",
-    signal: AbortSignal.timeout(config.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-  });
+    async (response): Promise<SpeechResponse> => {
+      if (!response.ok) {
+        throw new Error(`TTS request failed with status ${response.status}.`);
+      }
 
-  if (!response.ok) {
-    throw new Error(`TTS request failed with status ${response.status}.`);
-  }
+      const rawType = (response.headers.get("Content-Type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+      if (!ALLOWED_AUDIO_CONTENT_TYPES.has(rawType)) {
+        throw new Error(`Unsupported audio content type: ${rawType || "missing"}`);
+      }
 
-  const rawType = (response.headers.get("Content-Type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
-  if (!ALLOWED_AUDIO_CONTENT_TYPES.has(rawType)) {
-    throw new Error(`Unsupported audio content type: ${rawType || "missing"}`);
-  }
-
-  const bytes = await response.arrayBuffer();
-  return {
-    bytes,
-    contentType: rawType,
-    headers: {
-      "Content-Type": rawType,
-      "X-Content-Type-Options": "nosniff",
-      "Cache-Control": "no-store",
+      const bytes = await response.arrayBuffer();
+      return {
+        bytes,
+        contentType: rawType,
+        headers: {
+          "Content-Type": rawType,
+          "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "no-store",
+        },
+      };
     },
-  };
+  );
 }

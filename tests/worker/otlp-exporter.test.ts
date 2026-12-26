@@ -109,4 +109,44 @@ describe("OtlpMultiExporter", () => {
     expect(results[1]?.ok).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
+
+  it("prevents dest.headers and dest.authHeaderName from overwriting User-Agent, Content-Type, or Host", async () => {
+    const destinations: OtlpDestinationConfig[] = [
+      {
+        id: "d-override",
+        endpointUrl: "https://otlp-safe.example.com/v1/traces",
+        authHeaderName: "user-agent",
+        authHeaderValue: "SpoofedAuth/2.0",
+        headers: {
+          "user-agent": "SpoofedHeader/1.0",
+          "content-type": "text/plain",
+          host: "evil.example.com",
+          "x-tenant": "acme",
+        },
+      },
+    ];
+
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get("User-Agent")).toBe("PrismOar/1.0");
+      expect(headers.get("Content-Type")).toBe("application/json");
+      expect(headers.get("Host")).toBeNull();
+      expect(headers.get("x-tenant")).toBe("acme");
+      return new Response("ok", { status: 200 });
+    });
+
+    const payload = buildOtlpTracePayload({
+      traceId: "0123456789abcdef0123456789abcdef",
+      spanId: "0123456789abcdef",
+      name: "prismoar.header.guard",
+      requestId: "req-789",
+      startTimeUnixNano: "1700000000000000000",
+      endTimeUnixNano: "1700000000100000000",
+      attributes: {},
+    });
+
+    const results = await exportToDestinations(destinations, payload, 1, fetchMock);
+    expect(results[0]?.ok).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });

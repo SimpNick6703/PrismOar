@@ -14,6 +14,7 @@ import type { AppEnv } from "../env.js";
 import {
   canExportGit,
   computeCanonicalExportHash,
+  DEFAULT_MAX_EXPORTS_PER_24H,
   validateExportFiles,
   type ExportFileEntry,
 } from "../git-export-guard.js";
@@ -44,6 +45,7 @@ const MAX_ACTIVE_NODE_CONTEXT_CHARS = 500;
 const MAX_MODEL_ID_LENGTH = 128;
 const MODEL_ID_RE = /^[A-Za-z0-9._:/-]+$/;
 const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]+/g;
+const HEX_SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
 const HOSTED_MODELS_CACHE_TTL_MS = 5 * 60_000;
 const MAX_HOSTED_MODELS_CACHE_ENTRIES = 16;
 
@@ -389,12 +391,13 @@ export function registerWorkspaceRoutes(
       return auth.response;
     }
     const threadId = c.req.param("id") ?? "";
+    const now = Date.now();
     const thread = await auth.db
       .prepare(
         `SELECT id, title, title_source, mode, starter_id, graph_state_json, active_compaction_id, last_export_hash, last_activity_at, expires_at, created_at
-         FROM threads WHERE id = ?1 AND user_id = ?2`,
+         FROM threads WHERE id = ?1 AND user_id = ?2 AND expires_at > ?3`,
       )
-      .bind(threadId, auth.session.userId)
+      .bind(threadId, auth.session.userId, now)
       .first<{
         id: string;
         title: string;
@@ -509,7 +512,7 @@ export function registerWorkspaceRoutes(
              title_source = CASE WHEN ?1 != '' THEN 'manual' ELSE title_source END,
              last_activity_at = ?2,
              expires_at = ?3
-         WHERE id = ?4 AND user_id = ?5`,
+         WHERE id = ?4 AND user_id = ?5 AND expires_at > ?2`,
       )
       .bind(title, now, now + THIRTY_DAYS_MS, threadId, auth.session.userId)
       .run();
@@ -593,8 +596,8 @@ export function registerWorkspaceRoutes(
     }
     const threadId = c.req.param("id") ?? "";
     const owned = await auth.db
-      .prepare(`SELECT id FROM threads WHERE id = ?1 AND user_id = ?2`)
-      .bind(threadId, auth.session.userId)
+      .prepare(`SELECT id FROM threads WHERE id = ?1 AND user_id = ?2 AND expires_at > ?3`)
+      .bind(threadId, auth.session.userId, Date.now())
       .first<{ id: string }>();
     if (owned === null) {
       return jsonResponse<null>(
@@ -644,9 +647,9 @@ export function registerWorkspaceRoutes(
         const thread = await auth.db
           .prepare(
             `SELECT id, title, title_source, mode, active_compaction_id
-             FROM threads WHERE id = ?1 AND user_id = ?2`,
+             FROM threads WHERE id = ?1 AND user_id = ?2 AND expires_at > ?3`,
           )
-          .bind(threadId, auth.session.userId)
+          .bind(threadId, auth.session.userId, Date.now())
           .first<{
             id: string;
             title: string;
@@ -991,9 +994,9 @@ export function registerWorkspaceRoutes(
               .prepare(
                 `UPDATE threads
                  SET last_activity_at = ?1, expires_at = ?2
-                 WHERE id = ?3`,
+                 WHERE id = ?3 AND user_id = ?4 AND expires_at > ?1`,
               )
-              .bind(endNow, endNow + THIRTY_DAYS_MS, threadId),
+              .bind(endNow, endNow + THIRTY_DAYS_MS, threadId, auth.session.userId),
           ];
 
           const titleStmtIndex = attemptedAutoTitle ? batchStmts.length : -1;
@@ -1147,9 +1150,10 @@ export function registerWorkspaceRoutes(
       return csrfErr;
     }
     const threadId = c.req.param("id") ?? "";
+    const now = Date.now();
     const thread = await auth.db
-      .prepare(`SELECT id, last_export_hash FROM threads WHERE id = ?1 AND user_id = ?2`)
-      .bind(threadId, auth.session.userId)
+      .prepare(`SELECT id, last_export_hash FROM threads WHERE id = ?1 AND user_id = ?2 AND expires_at > ?3`)
+      .bind(threadId, auth.session.userId, now)
       .first<{ id: string; last_export_hash: string | null }>();
     if (thread === null) {
       return jsonResponse<null>(
@@ -1192,27 +1196,10 @@ export function registerWorkspaceRoutes(
         }),
       );
     }
-    const now = Date.now();
-    const countRow = await auth.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM exported_repos WHERE user_id = ?1 AND created_at > ?2`)
-      .bind(auth.session.userId, now - TWENTY_FOUR_HOURS_MS)
-      .first<{ cnt: number }>();
 
     const nextHash = await computeCanonicalExportHash(files);
-    const gate = canExportGit(thread.last_export_hash, nextHash, countRow?.cnt ?? 0);
-    if (!gate.allowed) {
-      if (gate.statusCode === 429) {
-        return jsonResponse<null>(
-          requestId,
-          errorEnvelope({
-            requestId,
-            statusCode: 429,
-            responseCode: gate.responseCode,
-            message: "Daily Git export limit reached.",
-            retryable: false,
-          }),
-        );
-      }
+    const noOpGate = canExportGit(thread.last_export_hash, nextHash, 0);
+    if (!noOpGate.allowed) {
       return jsonResponse(
         requestId,
         okEnvelope({
@@ -1223,20 +1210,45 @@ export function registerWorkspaceRoutes(
         }),
       );
     }
-    const repoName = `prismoar-${threadId.slice(0, 12)}-${now}`;
-    await auth.db
+
+    const insertNow = Date.now();
+    const repoName = `prismoar-${threadId.slice(0, 12)}-${insertNow}-${crypto.randomUUID().slice(0, 8)}`;
+    const insertRes = await auth.db
       .prepare(
         `INSERT INTO exported_repos (repo_name, user_id, thread_id, branch, content_sha256, status, created_at, expires_at)
-         VALUES (?1, ?2, ?3, 'main', ?4, 'pending_push', ?5, ?6)`,
+         SELECT ?1, ?2, ?3, 'main', ?4, 'pending_push', ?5, ?6
+         WHERE (SELECT COUNT(*) FROM exported_repos WHERE user_id = ?2 AND created_at > ?7) < ?8`,
       )
-      .bind(repoName, auth.session.userId, threadId, nextHash, now, now + TWENTY_FOUR_HOURS_MS)
+      .bind(
+        repoName,
+        auth.session.userId,
+        threadId,
+        nextHash,
+        insertNow,
+        insertNow + TWENTY_FOUR_HOURS_MS,
+        insertNow - TWENTY_FOUR_HOURS_MS,
+        DEFAULT_MAX_EXPORTS_PER_24H,
+      )
       .run();
+
+    if ((insertRes.meta.changes ?? 0) === 0) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 429,
+          responseCode: "EXPORT_RATE_LIMITED",
+          message: "Daily Git export limit reached.",
+          retryable: false,
+        }),
+      );
+    }
 
     return jsonResponse(
       requestId,
       okEnvelope({
         requestId,
-        data: { changed: true, repoName, branch: "main", contentSha256: nextHash, expiresAt: now + TWENTY_FOUR_HOURS_MS },
+        data: { changed: true, repoName, branch: "main", contentSha256: nextHash, expiresAt: insertNow + TWENTY_FOUR_HOURS_MS },
         message: "Git export prepared.",
       }),
     );
@@ -1274,17 +1286,76 @@ export function registerWorkspaceRoutes(
         }),
       );
     }
-    await auth.db.batch([
-      auth.db
-        .prepare(
-          `UPDATE exported_repos SET head_sha = ?1, status = 'active'
-           WHERE repo_name = ?2 AND user_id = ?3 AND thread_id = ?4`,
-        )
-        .bind(headSha, repoName, auth.session.userId, threadId),
-      auth.db
-        .prepare(`UPDATE threads SET last_export_hash = ?1 WHERE id = ?2 AND user_id = ?3`)
-        .bind(contentSha256, threadId, auth.session.userId),
-    ]);
+    if (!HEX_SHA_PATTERN.test(headSha)) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 400,
+          responseCode: "INVALID_PAYLOAD",
+          message: "headSha must be a valid hexadecimal commit SHA.",
+          retryable: false,
+        }),
+      );
+    }
+    const now = Date.now();
+    const thread = await auth.db
+      .prepare(`SELECT id FROM threads WHERE id = ?1 AND user_id = ?2 AND expires_at > ?3`)
+      .bind(threadId, auth.session.userId, now)
+      .first<{ id: string }>();
+    if (thread === null) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 404,
+          responseCode: "THREAD_NOT_FOUND",
+          message: "Thread not found.",
+          retryable: false,
+        }),
+      );
+    }
+
+    const exportRes = await auth.db
+      .prepare(
+        `UPDATE exported_repos
+         SET head_sha = ?1, status = 'active'
+         WHERE repo_name = ?2 AND user_id = ?3 AND thread_id = ?4 AND content_sha256 = ?5 AND status = 'pending_push'`,
+      )
+      .bind(headSha, repoName, auth.session.userId, threadId, contentSha256)
+      .run();
+
+    if ((exportRes.meta.changes ?? 0) !== 1) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 404,
+          responseCode: "EXPORT_NOT_FOUND",
+          message: "Pending Git export not found.",
+          retryable: false,
+        }),
+      );
+    }
+
+    const threadRes = await auth.db
+      .prepare(`UPDATE threads SET last_export_hash = ?1 WHERE id = ?2 AND user_id = ?3 AND expires_at > ?4`)
+      .bind(contentSha256, threadId, auth.session.userId, now)
+      .run();
+
+    if ((threadRes.meta.changes ?? 0) === 0) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 404,
+          responseCode: "THREAD_NOT_FOUND",
+          message: "Thread not found.",
+          retryable: false,
+        }),
+      );
+    }
+
     return jsonResponse(
       requestId,
       okEnvelope({
@@ -1336,9 +1407,10 @@ export function registerWorkspaceRoutes(
           });
         }
         const importHash = await sha256Hex(rawText);
+        const now = Date.now();
         const existing = await auth.db
-          .prepare(`SELECT id FROM threads WHERE user_id = ?1 AND import_hash = ?2`)
-          .bind(auth.session.userId, importHash)
+          .prepare(`SELECT id FROM threads WHERE user_id = ?1 AND import_hash = ?2 AND expires_at > ?3`)
+          .bind(auth.session.userId, importHash, now)
           .first<{ id: string }>();
         if (existing !== null) {
           return okEnvelope({
@@ -1348,7 +1420,6 @@ export function registerWorkspaceRoutes(
           });
         }
         const threadId = `thr_${crypto.randomUUID()}`;
-        const now = Date.now();
         const stmts: D1PreparedStatement[] = [
           auth.db
             .prepare(

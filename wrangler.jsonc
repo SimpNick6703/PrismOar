@@ -3,6 +3,7 @@
   "name": "prismoar",
   "main": "src/worker/index.ts",
   "compatibility_date": "2026-12-24",
+  "minify": true,
   "workers_dev": false,
   "preview_urls": false,
   "routes": [
@@ -13,7 +14,6 @@
   ],
   "assets": {
     "directory": "dist/client",
-    "binding": "ASSETS",
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*", "/auth/*"]
   },
