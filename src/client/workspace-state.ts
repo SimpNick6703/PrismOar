@@ -1,0 +1,100 @@
+export interface WorkspaceModelItem {
+  readonly id: string;
+  readonly displayName?: string | undefined;
+  readonly contextLength?: number | undefined;
+}
+
+export interface WorkspaceMessage {
+  readonly id: string;
+  readonly role: "user" | "system" | "assistant";
+  readonly text: string;
+  readonly createdAtMs: number;
+}
+
+export interface ModelSelectionResolution {
+  readonly selectedModel: string;
+  readonly shouldPersist: boolean;
+}
+
+export interface ModelsRefreshFailureState {
+  readonly models: readonly WorkspaceModelItem[];
+  readonly selectedModel: string;
+  readonly errorMessage: string;
+}
+
+/**
+ * Reconciles the currently selected model ID against a freshly loaded model list
+ * without performing storage side effects inside React state updaters.
+ */
+export function resolveSelectedModel(
+  currentModel: string,
+  availableModels: readonly WorkspaceModelItem[],
+): ModelSelectionResolution {
+  if (availableModels.length === 0) {
+    return { selectedModel: "", shouldPersist: false };
+  }
+  if (availableModels.some((m) => m.id === currentModel)) {
+    return { selectedModel: currentModel, shouldPersist: false };
+  }
+  const fallback = availableModels[0]?.id ?? "";
+  return {
+    selectedModel: fallback,
+    shouldPersist: fallback.length > 0,
+  };
+}
+
+/**
+ * Produces a clean state reset when /api/models fails so stale model IDs
+ * from localStorage are never kept active.
+ */
+export function resolveModelsRefreshFailure(apiMessage?: string | null): ModelsRefreshFailureState {
+  const trimmed = apiMessage?.trim() ?? "";
+  return {
+    models: [],
+    selectedModel: "",
+    errorMessage:
+      trimmed.length > 0
+        ? trimmed
+        : "Could not load available models. Check your API configuration and try again.",
+  };
+}
+
+/**
+ * Removes an optimistic user message when its corresponding chat turn fails.
+ */
+export function rollbackFailedMessage(
+  messages: readonly WorkspaceMessage[],
+  failedMessageId: string,
+): readonly WorkspaceMessage[] {
+  return messages.filter((msg) => msg.id !== failedMessageId);
+}
+
+/**
+ * Formats an unknown caught error into a concise user-facing banner message.
+ */
+export function formatSubmitError(err: unknown, fallbackMessage: string): string {
+  if (err instanceof Error && err.message.trim().length > 0) {
+    return err.message.trim();
+  }
+  return fallbackMessage;
+}
+
+/**
+ * Returns true if the pointer event target belongs to an interactive map node,
+ * safely ignoring non-Element targets such as Text nodes or null.
+ */
+export function isMapNodeTarget(target: EventTarget | null): boolean {
+  if (typeof Element === "undefined" || !(target instanceof Element)) {
+    return false;
+  }
+  return target.closest("[data-map-node='true']") !== null;
+}
+
+/**
+ * Clamps map canvas zoom level for wheel zoom interactions.
+ */
+export function clampZoom(currentZoom: number, deltaY: number): number {
+  const safeZoom = Number.isFinite(currentZoom) ? currentZoom : 1;
+  const factor = deltaY < 0 ? 1.12 : 0.89;
+  return Math.max(0.45, Math.min(2.5, Number((safeZoom * factor).toFixed(2))));
+}

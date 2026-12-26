@@ -29,6 +29,7 @@ function splitNormalizedLines(text: string): readonly string[] {
 }
 
 const MAX_DP_CELLS = 250_000;
+export const MAX_LCS_CELLS = MAX_DP_CELLS;
 const MAX_MYERS_D = 384;
 
 type EditOp = "equal" | "remove" | "add";
@@ -436,7 +437,7 @@ function foldUnchangedRows(
   contextLines: number,
 ): readonly SplitDiffRow[] {
   const visible = new Array<boolean>(rows.length).fill(false);
-  const ctx = Math.max(0, contextLines);
+  const ctx = Number.isFinite(contextLines) ? Math.max(0, Math.floor(contextLines)) : 0;
 
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i];

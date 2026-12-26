@@ -111,4 +111,56 @@ describe("line-diff split viewer", () => {
     expect(result.rows[1999]?.rightLine).toBe(2000);
     expect(elapsedMs).toBeLessThan(100);
   });
+
+  it("uses bounded linear fallback for oversized inputs and preserves 1-based line numbers", () => {
+    const size = 1500;
+    const leftArr = Array.from({ length: size }, (_, i) => `row-${i + 1}`);
+    const rightArr = [...leftArr];
+    rightArr[750] = "row-751-modified";
+    rightArr.splice(751, 0, "row-inserted");
+
+    const result = computeSplitDiff(leftArr.join("\n"), rightArr.join("\n"), {
+      hideUnchanged: false,
+      contextLines: 2,
+    });
+
+    expect(result.changedCount).toBe(2);
+    expect(result.rows[0]).toEqual({
+      kind: "equal",
+      leftLine: 1,
+      rightLine: 1,
+      leftText: "row-1",
+      rightText: "row-1",
+    });
+    const lastRow = result.rows[result.rows.length - 1];
+    expect(lastRow).toEqual({
+      kind: "equal",
+      leftLine: size,
+      rightLine: size + 1,
+      leftText: `row-${size}`,
+      rightText: `row-${size}`,
+    });
+    expect(
+      result.rows.some((r) => r.kind === "change" && r.leftLine === 751 && r.rightLine === 751),
+    ).toBe(true);
+    expect(
+      result.rows.some((r) => r.kind === "add" && r.leftLine === null && r.rightLine === 752),
+    ).toBe(true);
+  });
+
+  it("sanitizes NaN, negative, and fractional contextLines without collapsing changed rows", () => {
+    const left = "a\nb\nc\nd\ne";
+    const right = "a\nb\nc-changed\nd\ne";
+
+    for (const contextLines of [Number.NaN, -3, 1.5, Number.POSITIVE_INFINITY]) {
+      const result = computeSplitDiff(left, right, { hideUnchanged: true, contextLines });
+      expect(result.changedCount).toBe(1);
+      expect(
+        result.rows.some((r) => r.kind === "change" && r.leftText === "c" && r.rightText === "c-changed"),
+      ).toBe(true);
+    }
+
+    const fractional = computeSplitDiff(left, right, { hideUnchanged: true, contextLines: 1.9 });
+    expect(fractional.rows.filter((r) => r.kind === "equal")).toHaveLength(2);
+  });
 });
