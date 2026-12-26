@@ -92,11 +92,14 @@ function createTurnMockDb(state: MockTurnState) {
             meta: {},
           };
         }
-        if (s.sql.includes("FROM credit_balances")) {
+        if (s.sql.includes("UPDATE credit_balances") && s.sql.includes("SET reserved_inr = ROUND(reserved_inr + ?1, 4)")) {
+          const estimated = Number(s.params[0] ?? 0);
+          const limit = Number(s.params[4] ?? state.dailyLimitInr);
+          const allowed = Number((state.spentInr + estimated).toFixed(4)) <= Number(limit.toFixed(4));
           return {
             success: true,
-            results: [{ spent_inr: state.spentInr, reserved_inr: 0 }],
-            meta: {},
+            results: [],
+            meta: { changes: allowed ? 1 : 0 },
           };
         }
         if (s.sql.includes("FROM prompts p")) {
@@ -140,6 +143,7 @@ function createTurnMockDb(state: MockTurnState) {
         }
         if (s.sql.includes("UPDATE threads") && s.sql.includes("SET title = ?1")) {
           updatedTitleInFinalBatch = String(s.params[0] ?? "");
+          return { success: true, results: [], meta: { changes: 1 } };
         }
         return { success: true, results: [], meta: {} };
       });

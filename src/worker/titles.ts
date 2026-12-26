@@ -1,5 +1,6 @@
 import {
   createChatCompletion,
+  type ChatUsage,
   type OpenAiCompatConfig,
 } from "./providers/ai/openai-compat.js";
 import { renderPromptTemplate } from "./prompts.js";
@@ -20,6 +21,7 @@ export interface TitleGenerationConfig extends OpenAiCompatConfig {
 export interface GeneratedTitle {
   readonly title: string;
   readonly source: "auto" | "fallback";
+  readonly usage?: ChatUsage | undefined;
 }
 
 /**
@@ -91,6 +93,7 @@ export async function generateThreadTitle(
   promptTemplateMd: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<GeneratedTitle> {
+  let usage: ChatUsage | undefined;
   try {
     const promptText = renderPromptTemplate(
       promptTemplateMd,
@@ -108,12 +111,13 @@ export async function generateThreadTitle(
       },
       fetchImpl,
     );
+    usage = completion.usage;
     const title = sanitizeTitle(completion.content);
     if (title.length > 0) {
-      return { title, source: "auto" };
+      return { title, source: "auto", usage };
     }
   } catch {
     // Deterministic fallback handles upstream timeouts or errors cleanly.
   }
-  return { title: buildFallbackTitle(firstMessage), source: "fallback" };
+  return { title: buildFallbackTitle(firstMessage), source: "fallback", usage };
 }
