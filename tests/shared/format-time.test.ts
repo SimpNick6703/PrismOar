@@ -3,6 +3,7 @@ import {
   formatLocalDateTime,
   formatLocalTime,
   getLocalDateTimeCacheSize,
+  utcDateKey,
 } from "../../src/shared/format-time.js";
 
 describe("format-time (system local timezone)", () => {
@@ -58,5 +59,10 @@ describe("format-time (system local timezone)", () => {
     expect(getLocalDateTimeCacheSize()).toBe(512);
     expect(formatLocalDateTime(baseMs)).toBe(first);
     expect(getLocalDateTimeCacheSize()).toBe(512);
+  });
+
+  it("formats UTC calendar date keys as YYYY-MM-DD for server-side ledger partitioning", () => {
+    expect(utcDateKey(Date.UTC(2026, 0, 5, 0, 0, 0))).toBe("2026-01-05");
+    expect(utcDateKey(Date.UTC(2026, 11, 31, 23, 59, 59))).toBe("2026-12-31");
   });
 });

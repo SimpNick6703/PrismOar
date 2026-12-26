@@ -33,3 +33,20 @@ export function listModes(): readonly ModePlugin[] {
 export function getModePlugin(id: LearningModeId): ModePlugin | undefined {
   return MODE_REGISTRY.get(id);
 }
+
+/**
+ * Type guard verifying whether a raw string matches a registered learning mode identifier.
+ */
+export function isValidLearningMode(value: string): value is LearningModeId {
+  return MODE_REGISTRY.has(value as LearningModeId);
+}
+
+/**
+ * Normalizes a raw learning mode string to a valid registered LearningModeId.
+ */
+export function normalizeLearningMode(
+  value: string,
+  fallback: LearningModeId = "guided_chat",
+): LearningModeId {
+  return isValidLearningMode(value) ? value : fallback;
+}

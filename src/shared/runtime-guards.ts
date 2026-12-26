@@ -36,6 +36,20 @@ export function parseString(value: unknown): string | null {
 }
 
 /**
+ * Returns a trimmed string when `value` is a string, or `""` otherwise.
+ */
+export function asTrimmedString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/**
+ * Returns the original string when `value` is a non-whitespace string, or `undefined` otherwise.
+ */
+export function asNonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+
+/**
  * Parses a finite number value or returns `null`.
  */
 export function parseFiniteNumber(value: unknown): number | null {

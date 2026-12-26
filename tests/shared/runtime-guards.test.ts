@@ -4,6 +4,8 @@ import systemDesignStarter from "../../public/starters/system-design-tradeoffs.j
 import authEdgeStarter from "../../public/starters/auth-edge-security.json";
 import { errorEnvelope, okEnvelope } from "../../src/shared/api-envelope.js";
 import {
+  asNonEmptyString,
+  asTrimmedString,
   isApiScalar,
   isNullableNumber,
   isNullableString,
@@ -43,6 +45,16 @@ describe("primitive and structural runtime guards", () => {
 
     expect(parseString("hello")).toBe("hello");
     expect(parseString(42)).toBeNull();
+
+    expect(asTrimmedString("  hello  ")).toBe("hello");
+    expect(asTrimmedString("   ")).toBe("");
+    expect(asTrimmedString(42)).toBe("");
+    expect(asTrimmedString(null)).toBe("");
+
+    expect(asNonEmptyString("  hello  ")).toBe("  hello  ");
+    expect(asNonEmptyString("   ")).toBeUndefined();
+    expect(asNonEmptyString("")).toBeUndefined();
+    expect(asNonEmptyString(42)).toBeUndefined();
 
     expect(parseFiniteNumber(12.5)).toBe(12.5);
     expect(parseFiniteNumber(Number.NaN)).toBeNull();
