@@ -47,6 +47,8 @@ export function buildCspHeader(extraConnectOrigins: readonly string[] = []): str
   return `${CSP_BASE_PREFIX}; connect-src ${connectSources}; ${CSP_BASE_SUFFIX}`;
 }
 
+export const STRICT_TRANSPORT_SECURITY_HEADER = "max-age=31536000; includeSubDomains";
+
 /**
  * Applies baseline security headers and request correlation ID to a response.
  */
@@ -56,6 +58,7 @@ export function applySecurityHeaders(headers: Headers, requestId: string): void 
   headers.set("X-Frame-Options", "DENY");
   headers.set("Referrer-Policy", "no-referrer");
   headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  headers.set("Strict-Transport-Security", STRICT_TRANSPORT_SECURITY_HEADER);
   headers.set("Cache-Control", "no-store");
   headers.set("Content-Security-Policy", DEFAULT_CSP_HEADER);
 }

@@ -147,7 +147,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
         {statusMsg !== null && <span className="starter-meta">{statusMsg}</span>}
       </div>
 
-      <div className="tile-grid" style={{ gridTemplateColumns: "repeat(2, minmax(0, 1fr))" }}>
+      <div className="tile-grid settings-grid">
         <div className="panel">
           <div className="panel-head">
             <strong>Hosted Credits</strong>
@@ -164,12 +164,12 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
                 Expires: {formatLocalDateTime(credits.expiresAt)}
               </div>
             )}
-            <div className="meter-track" aria-label="Hosted credits used">
-              <div
-                className="meter-fill"
-                style={{ width: `${Math.min(100, credits?.percentUsed ?? 0)}%` }}
-              />
-            </div>
+            <progress
+              className="credit-progress"
+              value={Math.min(100, Math.max(0, credits?.percentUsed ?? 0))}
+              max={100}
+              aria-label="Hosted credits used"
+            />
             {credits?.byokSaved && (
               <button
                 type="button"
@@ -291,7 +291,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
       </div>
 
       {userAuditLogEnabled && (
-        <div className="panel" style={{ marginTop: "16px" }}>
+        <div className="panel settings-audit-panel">
           <div className="panel-head">
             <strong>Your Activity Log</strong>
             <span className="starter-meta">system local time</span>

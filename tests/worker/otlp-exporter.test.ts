@@ -27,6 +27,38 @@ describe("OtlpMultiExporter", () => {
     expect(authAttr?.value.stringValue).toBe("[REDACTED]");
   });
 
+  it("redacts dot-namespaced credential, compound token, and stacktrace attributes", () => {
+    const payload = buildOtlpTracePayload({
+      traceId: "0123456789abcdef0123456789abcdef",
+      spanId: "0123456789abcdef",
+      name: "prismoar.turn",
+      requestId: "req_otlp_1",
+      startTimeUnixNano: "1700000000000000000",
+      endTimeUnixNano: "1700000000500000000",
+      attributes: {
+        "prismoar.model": "sarvam-105b",
+        "http.request.header.authorization": "Bearer INERT_CANARY_OTLP_AUTH_7",
+        "auth.access_token": "INERT_CANARY_OTLP_ACCESS_8",
+        access_token: "INERT_CANARY_OTLP_COMPOUND_9",
+        "exception.stacktrace": "Error: INERT_CANARY_OTLP_STACK_10\n    at run (index.ts:10:2)",
+        input_tokens: 42,
+      },
+    });
+    const serialized = JSON.stringify(payload);
+    expect(serialized).not.toContain("INERT_CANARY_OTLP_AUTH_7");
+    expect(serialized).not.toContain("INERT_CANARY_OTLP_ACCESS_8");
+    expect(serialized).not.toContain("INERT_CANARY_OTLP_COMPOUND_9");
+    expect(serialized).not.toContain("INERT_CANARY_OTLP_STACK_10");
+
+    const attrs = payload.resourceSpans[0]?.scopeSpans[0]?.spans[0]?.attributes ?? [];
+    expect(attrs.find((a) => a.key === "prismoar.model")?.value.stringValue).toBe("sarvam-105b");
+    expect(attrs.find((a) => a.key === "input_tokens")?.value.intValue).toBe("42");
+    expect(attrs.find((a) => a.key === "http.request.header.authorization")?.value.stringValue).toBe(
+      "[REDACTED]",
+    );
+    expect(attrs.find((a) => a.key === "exception.stacktrace")?.value.stringValue).toBe("[REDACTED]");
+  });
+
   it("fans out with Promise.allSettled, honors cap, and isolates failing sinks", async () => {
     const destinations: OtlpDestinationConfig[] = [
       {

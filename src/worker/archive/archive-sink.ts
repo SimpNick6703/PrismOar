@@ -53,14 +53,19 @@ export class PostgresHttpSink implements ArchiveSink {
     if (rows.length === 0) {
       return { ok: true, syncedUpToSeq: undefined };
     }
+    const authToken = this.config.authToken?.trim() ?? "";
+    if (authToken.length === 0) {
+      return {
+        ok: false,
+        error: "Archive sink auth token is required.",
+      };
+    }
     try {
       const headers = new Headers({
         "Content-Type": "application/json",
         Accept: "application/json",
+        Authorization: `Bearer ${authToken}`,
       });
-      if (this.config.authToken !== undefined && this.config.authToken.length > 0) {
-        headers.set("Authorization", `Bearer ${this.config.authToken}`);
-      }
       return await safeFetch(
         this.config.endpointUrl,
         {

@@ -12,7 +12,7 @@ import {
   type AppVariables,
 } from "../http-utils.js";
 import { buildOtlpTracePayload, exportToDestinations } from "../observability/otlp-exporter.js";
-import { assertSafeHttpsUrl, redactObject } from "../security.js";
+import { assertSafeHttpsUrl, isSensitiveKey, redactObject } from "../security.js";
 import { isProtectedSecretKey, maskSecretHint, setAppSetting } from "../settings-store.js";
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -236,8 +236,45 @@ export function registerAdminRoutes(
         }),
       );
     }
+    const rawValue = body["value"];
+    let persistedValue: unknown = rawValue;
+    if (key === "postgres_sync.http_endpoint") {
+      if (rawValue !== null && typeof rawValue !== "string") {
+        return jsonResponse<null>(
+          requestId,
+          errorEnvelope({
+            requestId,
+            statusCode: 400,
+            responseCode: "INVALID_SETTING",
+            message: "postgres_sync.http_endpoint must be a string or null.",
+            retryable: false,
+          }),
+        );
+      }
+      if (typeof rawValue === "string") {
+        const trimmed = rawValue.trim();
+        if (trimmed.length > 0) {
+          try {
+            assertSafeHttpsUrl(trimmed);
+          } catch {
+            return jsonResponse<null>(
+              requestId,
+              errorEnvelope({
+                requestId,
+                statusCode: 400,
+                responseCode: "UNSAFE_ENDPOINT_URL",
+                message: "Endpoint must be a safe HTTPS URL on port 443.",
+                retryable: false,
+              }),
+            );
+          }
+        }
+        persistedValue = trimmed;
+      }
+    }
     const now = Date.now();
-    await setAppSetting(auth.db, key, body["value"], auth.session.userId, now);
+    await setAppSetting(auth.db, key, persistedValue, auth.session.userId, now);
+    const auditValue = isSensitiveKey(key) ? "[REDACTED]" : persistedValue;
     await writeAuditLog(auth.db, {
       scope: "admin",
       actorUserId: auth.session.userId,
@@ -247,7 +284,7 @@ export function registerAdminRoutes(
       resourceType: "app_setting",
       resourceId: key,
       summary: `Updated setting ${key}.`,
-      diff: { key, value: body["value"] },
+      diff: { key, value: auditValue },
       requestId,
       nowMs: now,
     });
@@ -712,11 +749,20 @@ export function registerAdminRoutes(
         }),
       );
     }
+    const sanitizedRow: Record<string, unknown> = { ...row };
+    const rawDebugJson = sanitizedRow["debug_json"];
+    if (typeof rawDebugJson === "string" && rawDebugJson.trim().length > 0) {
+      try {
+        sanitizedRow["debug_json"] = JSON.parse(rawDebugJson) as unknown;
+      } catch {
+        sanitizedRow["debug_json"] = "[REDACTED]";
+      }
+    }
     return jsonResponse(
       requestId,
       okEnvelope({
         requestId,
-        data: redactObject(row),
+        data: redactObject(sanitizedRow),
         message: "Request log loaded.",
       }),
     );
@@ -816,10 +862,33 @@ export function registerAdminRoutes(
     }
     const provider = c.req.param("provider") ?? "";
     const providerUserId = c.req.param("providerUserId") ?? "";
-    const countRow = await auth.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM admin_allowlist`)
-      .first<{ cnt: number }>();
-    if ((countRow?.cnt ?? 0) <= 1) {
+    const deleteResult = await auth.db
+      .prepare(
+        `DELETE FROM admin_allowlist
+         WHERE provider = ?1 AND provider_user_id = ?2
+           AND (SELECT COUNT(*) FROM admin_allowlist) > 1`,
+      )
+      .bind(provider, providerUserId)
+      .run();
+    if ((deleteResult.meta?.changes ?? 0) === 0) {
+      const targetRow = await auth.db
+        .prepare(
+          `SELECT 1 AS found FROM admin_allowlist WHERE provider = ?1 AND provider_user_id = ?2 LIMIT 1`,
+        )
+        .bind(provider, providerUserId)
+        .first<{ found: number }>();
+      if (targetRow === null) {
+        return jsonResponse<null>(
+          requestId,
+          errorEnvelope({
+            requestId,
+            statusCode: 404,
+            responseCode: "ADMIN_NOT_FOUND",
+            message: "Admin entry was not found in the allowlist.",
+            retryable: false,
+          }),
+        );
+      }
       return jsonResponse<null>(
         requestId,
         errorEnvelope({
@@ -831,10 +900,6 @@ export function registerAdminRoutes(
         }),
       );
     }
-    await auth.db
-      .prepare(`DELETE FROM admin_allowlist WHERE provider = ?1 AND provider_user_id = ?2`)
-      .bind(provider, providerUserId)
-      .run();
     await writeAuditLog(auth.db, {
       scope: "admin",
       actorUserId: auth.session.userId,

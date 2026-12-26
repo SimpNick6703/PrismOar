@@ -33,4 +33,5 @@ export interface AppEnv {
   readonly MODERATION_BASE_URL?: string;
   readonly MODERATION_MODEL_NAME?: string;
   readonly MODERATION_FAIL_MODE?: string;
+  readonly POSTGRES_SYNC_AUTH_TOKEN?: string;
 }

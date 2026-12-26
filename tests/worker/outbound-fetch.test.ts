@@ -158,7 +158,7 @@ describe("safeFetch and outbound response body hygiene", () => {
     };
 
     const okSink = new PostgresHttpSink(
-      { endpointUrl: "https://archive.example.com/wal" },
+      { endpointUrl: "https://archive.example.com/wal", authToken: "wal-secret-token" },
       vi.fn<typeof fetch>().mockResolvedValue(okTracked.response),
     );
     const okRes = await okSink.pushBatch([row]);
@@ -166,7 +166,7 @@ describe("safeFetch and outbound response body hygiene", () => {
     expect(okTracked.isCanceled()).toBe(true);
 
     const errSink = new PostgresHttpSink(
-      { endpointUrl: "https://archive.example.com/wal" },
+      { endpointUrl: "https://archive.example.com/wal", authToken: "wal-secret-token" },
       vi.fn<typeof fetch>().mockResolvedValue(errTracked.response),
     );
     const errRes = await errSink.pushBatch([row]);
