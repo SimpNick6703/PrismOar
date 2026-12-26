@@ -335,6 +335,7 @@ export function WorkspaceView({
       setActiveThreadId(threadId);
       setActiveTopicTitle(res.envelope.data.thread.title);
       setLastRequestId(res.envelope.requestId);
+      setExportStatus(null);
       resetView();
       setMessages(
         res.envelope.data.messages.map((m) => ({
@@ -344,6 +345,13 @@ export function WorkspaceView({
           createdAtMs: m.createdAt,
         })),
       );
+    } else {
+      setLastRequestId(res.envelope?.requestId ?? null);
+      setExportStatus(res.envelope?.message ?? "Could not open thread.");
+      if (res.status === 404) {
+        setThreads((prev) => prev.filter((t) => t.id !== threadId));
+        setActiveThreadId((prev) => (prev === threadId ? null : prev));
+      }
     }
   }
 
