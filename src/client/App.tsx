@@ -484,7 +484,9 @@ export function App(): ReactElement {
                   </button>
                 </section>
               )}
-              {route === "admin" && me?.effectiveRole === "admin" && <AdminConsole />}
+              {route === "admin" && me?.effectiveRole === "admin" && (
+                <AdminConsole providers={providers} />
+              )}
               {route === "admin" && me?.effectiveRole !== "admin" && (
                 <section className="legal-card">
                   <h1>Admin access required</h1>

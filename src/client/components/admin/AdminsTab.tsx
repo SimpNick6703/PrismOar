@@ -1,16 +1,43 @@
 import type { FormEvent, ReactElement } from "react";
+import type { AuthProviderInfo } from "../AuthPopover.js";
 import { FormField } from "../FormField.js";
 import type { AdminAllowRow } from "./types.js";
 
-interface AdminsTabProps {
+const FALLBACK_OAUTH_PROVIDERS: readonly AuthProviderInfo[] = [
+  { id: "discord", displayName: "Discord", iconKey: "discord" },
+  { id: "github", displayName: "GitHub", iconKey: "github" },
+];
+
+export interface AdminsTabProps {
   readonly admins: readonly AdminAllowRow[];
   readonly provider: string;
   readonly providerUserId: string;
   readonly removingKey: string | null;
+  readonly configuredProviders?: readonly AuthProviderInfo[];
   readonly onProviderChange: (value: string) => void;
   readonly onProviderUserIdChange: (value: string) => void;
   readonly onAddAdmin: (e: FormEvent) => void;
   readonly onRemoveAdmin: (provider: string, providerUserId: string) => void;
+}
+
+function buildProviderOptions(
+  configuredProviders: readonly AuthProviderInfo[],
+  selectedProvider: string,
+): readonly { readonly id: string; readonly label: string }[] {
+  const base = configuredProviders.length > 0 ? configuredProviders : FALLBACK_OAUTH_PROVIDERS;
+  const seen = new Set<string>();
+  const options: Array<{ readonly id: string; readonly label: string }> = [];
+  for (const item of base) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      options.push({ id: item.id, label: `${item.displayName} (${item.id})` });
+    }
+  }
+  const trimmed = selectedProvider.trim();
+  if (trimmed.length > 0 && !seen.has(trimmed)) {
+    options.push({ id: trimmed, label: trimmed });
+  }
+  return options;
 }
 
 export function AdminsTab({
@@ -18,12 +45,14 @@ export function AdminsTab({
   provider,
   providerUserId,
   removingKey,
+  configuredProviders = [],
   onProviderChange,
   onProviderUserIdChange,
   onAddAdmin,
   onRemoveAdmin,
 }: AdminsTabProps): ReactElement {
   const isLastAdmin = admins.length <= 1;
+  const providerOptions = buildProviderOptions(configuredProviders, provider);
 
   return (
     <div className="panel">
@@ -31,14 +60,18 @@ export function AdminsTab({
         <div className="compose-row">
           <FormField label="OAuth provider">
             {({ id }) => (
-              <input
+              <select
                 id={id}
-                type="text"
                 className="text-input"
                 value={provider}
                 onChange={(e) => onProviderChange(e.target.value)}
-                placeholder="provider"
-              />
+              >
+                {providerOptions.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
             )}
           </FormField>
           <FormField label="Provider user ID">
