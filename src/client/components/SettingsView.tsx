@@ -1,17 +1,5 @@
-import { useEffect, useState, type FormEvent, type ReactElement } from "react";
+import { useState, type ReactElement } from "react";
 import { formatLocalDateTime } from "../../shared/format-time.js";
-import { TTS_LANGUAGES } from "../../shared/doc-intel.js";
-import {
-  isNullableNumber,
-  isNullableString,
-  parseArray,
-  parseBoolean,
-  parseFiniteNumber,
-  parseLiteral,
-  parseRecord,
-  parseString,
-} from "../../shared/runtime-guards.js";
-import { apiFetch, getSessionByokKey, setSessionByokKey } from "../api.js";
 import {
   getSessionAzureDocConfig,
   setSessionAzureDocConfig,
@@ -19,21 +7,15 @@ import {
 import {
   getTtsPreferences,
   setTtsPreferences,
-  voicePresetsForModel,
-  type TtsModelId,
   type TtsPreferences,
-  type TtsReadingMode,
 } from "../tts-prefs.js";
 import { FormField } from "./FormField.js";
 import { PanelHeader } from "./PanelHeader.js";
+import type { CreditsData } from "./settings/parsers.js";
+import { SpeechPreferencesPanel } from "./settings/SpeechPreferencesPanel.js";
+import { useSettingsData } from "./settings/useSettingsData.js";
 
-export interface CreditsData {
-  readonly percentUsed: number;
-  readonly dailyLimitInr: number;
-  readonly expiresAt: string;
-  readonly byokSaved: boolean;
-  readonly byokExpiresAt: number | null;
-}
+export type { CreditsData } from "./settings/parsers.js";
 
 export interface CreditMeterAriaProps {
   readonly valueNow: number;
@@ -85,121 +67,8 @@ export function CreditMeter({
   );
 }
 
-interface PreferencesData {
-  readonly moderationOptOut: boolean;
-  readonly docIntelProvider: "sarvam" | "azure";
-}
-
-interface IdentityItem {
-  readonly provider: string;
-  readonly providerUserId: string;
-  readonly createdAt: number;
-}
-
-interface AuditEntry {
-  readonly id: string;
-  readonly action: string;
-  readonly summary: string;
-  readonly requestId: string | null;
-  readonly createdAt: number;
-}
-
 interface SettingsViewProps {
   readonly userAuditLogEnabled: boolean;
-}
-
-const parseDocIntelProvider = parseLiteral<"sarvam" | "azure">("sarvam", "azure");
-
-function parseCreditsData(value: unknown): CreditsData | null {
-  const rec = parseRecord(value);
-  if (rec === null) return null;
-  const percentUsed = parseFiniteNumber(rec["percentUsed"]);
-  const dailyLimitInr = parseFiniteNumber(rec["dailyLimitInr"]);
-  const expiresAt = parseString(rec["expiresAt"]);
-  const byokSaved = parseBoolean(rec["byokSaved"]);
-  const byokExpiresAt = rec["byokExpiresAt"];
-  if (
-    percentUsed === null ||
-    dailyLimitInr === null ||
-    expiresAt === null ||
-    byokSaved === null ||
-    !isNullableNumber(byokExpiresAt)
-  ) {
-    return null;
-  }
-  return { percentUsed, dailyLimitInr, expiresAt, byokSaved, byokExpiresAt };
-}
-
-function parsePreferencesData(value: unknown): PreferencesData | null {
-  const rec = parseRecord(value);
-  if (rec === null) return null;
-  const moderationOptOut = parseBoolean(rec["moderationOptOut"]);
-  const docIntelProvider = parseDocIntelProvider(rec["docIntelProvider"]);
-  if (moderationOptOut === null || docIntelProvider === null) {
-    return null;
-  }
-  return { moderationOptOut, docIntelProvider };
-}
-
-function parseIdentityItem(value: unknown): IdentityItem | null {
-  const rec = parseRecord(value);
-  if (rec === null) return null;
-  const provider = parseString(rec["provider"]);
-  const providerUserId = parseString(rec["providerUserId"]);
-  const createdAt = parseFiniteNumber(rec["createdAt"]);
-  if (provider === null || providerUserId === null || createdAt === null) {
-    return null;
-  }
-  return { provider, providerUserId, createdAt };
-}
-
-const parseIdentityItems = parseArray(parseIdentityItem);
-
-function parseAuditEntry(value: unknown): AuditEntry | null {
-  const rec = parseRecord(value);
-  if (rec === null) return null;
-  const id = parseString(rec["id"]);
-  const action = parseString(rec["action"]);
-  const summary = parseString(rec["summary"]);
-  const requestId = rec["requestId"];
-  const createdAt = parseFiniteNumber(rec["createdAt"]);
-  if (
-    id === null ||
-    action === null ||
-    summary === null ||
-    !isNullableString(requestId) ||
-    createdAt === null
-  ) {
-    return null;
-  }
-  return { id, action, summary, requestId, createdAt };
-}
-
-const parseAuditEntries = parseArray(parseAuditEntry);
-
-function parseSavedByok(value: unknown): { readonly saved: boolean; readonly last4: string } | null {
-  const rec = parseRecord(value);
-  if (rec === null) return null;
-  const saved = parseBoolean(rec["saved"]);
-  const last4 = parseString(rec["last4"]);
-  if (saved === null || last4 === null) return null;
-  return { saved, last4 };
-}
-
-function parseDeletedFlag(value: unknown): { readonly deleted: boolean } | null {
-  const rec = parseRecord(value);
-  if (rec === null) return null;
-  const deleted = parseBoolean(rec["deleted"]);
-  if (deleted === null) return null;
-  return { deleted };
-}
-
-function parseUnlinkedFlag(value: unknown): { readonly unlinked: boolean } | null {
-  const rec = parseRecord(value);
-  if (rec === null) return null;
-  const unlinked = parseBoolean(rec["unlinked"]);
-  if (unlinked === null) return null;
-  return { unlinked };
 }
 
 /**
@@ -208,18 +77,24 @@ function parseUnlinkedFlag(value: unknown): { readonly unlinked: boolean } | nul
  * scoped personal activity log.
  */
 export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactElement {
-  const [credits, setCredits] = useState<CreditsData | null>(null);
-  const [prefs, setPrefs] = useState<PreferencesData>({
-    moderationOptOut: false,
-    docIntelProvider: "sarvam",
-  });
-  const [identities, setIdentities] = useState<readonly IdentityItem[]>([]);
-  const [auditLogs, setAuditLogs] = useState<readonly AuditEntry[]>([]);
-  const [byokInput, setByokInput] = useState<string>(() => getSessionByokKey());
-  const [sessionByokActive, setSessionByokActive] = useState<boolean>(
-    () => getSessionByokKey().length > 0,
-  );
-  const [saveToD1, setSaveToD1] = useState(false);
+  const {
+    credits,
+    prefs,
+    identities,
+    auditLogs,
+    byokInput,
+    setByokInput,
+    sessionByokActive,
+    saveToD1,
+    setSaveToD1,
+    statusMsg,
+    setStatusMsg,
+    handleSavePrefs,
+    handleSaveByok,
+    handleDeleteSavedByok,
+    handleUnlink,
+  } = useSettingsData(userAuditLogEnabled);
+
   const [azureEndpoint, setAzureEndpoint] = useState<string>(
     () => getSessionAzureDocConfig().endpoint,
   );
@@ -234,97 +109,11 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
       return false;
     }
   });
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
-
-  async function refreshAll(): Promise<void> {
-    const [credRes, prefRes, idRes] = await Promise.all([
-      apiFetch("/api/me/credits", parseCreditsData),
-      apiFetch("/api/me/preferences", parsePreferencesData),
-      apiFetch("/api/me/identities", parseIdentityItems),
-    ]);
-    if (credRes.ok && credRes.envelope?.data) setCredits(credRes.envelope.data);
-    if (prefRes.ok && prefRes.envelope?.data) setPrefs(prefRes.envelope.data);
-    if (idRes.ok && idRes.envelope?.data) setIdentities(idRes.envelope.data);
-    if (userAuditLogEnabled) {
-      const logRes = await apiFetch("/api/me/audit-logs", parseAuditEntries);
-      if (logRes.ok && logRes.envelope?.data) setAuditLogs(logRes.envelope.data);
-    }
-  }
-
-  useEffect(() => {
-    void refreshAll();
-  }, [userAuditLogEnabled]);
 
   function updateTtsPrefs(next: TtsPreferences): void {
     setTtsPrefsState(next);
     setTtsPreferences(next);
     setStatusMsg("Speech (Bulbul TTS) preferences saved.");
-  }
-
-  async function handleSavePrefs(next: PreferencesData): Promise<void> {
-    const res = await apiFetch("/api/me/preferences", parsePreferencesData, {
-      method: "PATCH",
-      body: JSON.stringify(next),
-    });
-    if (res.ok && res.envelope?.data) {
-      setPrefs(res.envelope.data);
-      setStatusMsg(`Preferences saved (${res.envelope.requestId.slice(0, 8)}).`);
-      if (userAuditLogEnabled) void refreshAll();
-    } else {
-      setStatusMsg(res.envelope?.message ?? "Could not save preferences.");
-    }
-  }
-
-  async function handleSaveByok(e: FormEvent): Promise<void> {
-    e.preventDefault();
-    const trimmed = byokInput.trim();
-    if (!saveToD1) {
-      setSessionByokKey(trimmed);
-      setSessionByokActive(trimmed.length > 0);
-      setStatusMsg(
-        trimmed.length > 0
-          ? "Key stored in this tab's session only (clears when tab closes)."
-          : "Session key cleared.",
-      );
-      return;
-    }
-    if (trimmed.length < 8) {
-      setStatusMsg("Enter a valid API key before saving to D1.");
-      return;
-    }
-    const res = await apiFetch("/api/settings/sarvam", parseSavedByok, {
-      method: "POST",
-      body: JSON.stringify({ apiKey: trimmed, planTier: "payg", maxOutputTokens: 4096 }),
-    });
-    if (res.ok && res.envelope?.data) {
-      setSessionByokKey("");
-      setSessionByokActive(false);
-      setByokInput("");
-      setStatusMsg(`Encrypted key saved (ending ${res.envelope.data.last4}, 15d TTL).`);
-      void refreshAll();
-    } else {
-      setStatusMsg(res.envelope?.message ?? "Failed to save encrypted key.");
-    }
-  }
-
-  async function handleDeleteSavedByok(): Promise<void> {
-    const res = await apiFetch("/api/settings/sarvam", parseDeletedFlag, { method: "DELETE" });
-    if (res.ok) {
-      setStatusMsg("Saved BYOK key removed from D1.");
-      void refreshAll();
-    }
-  }
-
-  async function handleUnlink(provider: string): Promise<void> {
-    const res = await apiFetch(`/api/me/identities/${provider}`, parseUnlinkedFlag, {
-      method: "DELETE",
-    });
-    if (res.ok) {
-      setStatusMsg(`Unlinked ${provider}.`);
-      void refreshAll();
-    } else {
-      setStatusMsg(res.envelope?.message ?? "Cannot unlink last identity.");
-    }
   }
 
   return (
@@ -418,7 +207,10 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
                   const checked = e.target.checked;
                   setShowProvisioned(checked);
                   try {
-                    window.localStorage.setItem("prismoar.showProvisionedModels", checked ? "true" : "false");
+                    window.localStorage.setItem(
+                      "prismoar.showProvisionedModels",
+                      checked ? "true" : "false",
+                    );
                   } catch {
                     // Ignore storage errors.
                   }
@@ -498,118 +290,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
           </div>
         </div>
 
-        <div className="panel">
-          <PanelHeader title="Speech (Bulbul TTS)">
-            <span className="tile-tag">{ttsPrefs.model}</span>
-          </PanelHeader>
-          <div className="panel-body">
-            <label className="starter-meta" htmlFor="tts-model-select">
-              TTS model
-            </label>
-            <select
-              id="tts-model-select"
-              className="text-input"
-              value={ttsPrefs.model}
-              onChange={(e) => {
-                const model: TtsModelId =
-                  e.target.value === "bulbul:v3" ? "bulbul:v3" : "bulbul:v4-flash";
-                updateTtsPrefs({ ...ttsPrefs, model, voice: "" });
-              }}
-            >
-              <option value="bulbul:v4-flash">Bulbul v4 Flash (latest)</option>
-              <option value="bulbul:v3">Bulbul v3 (classic speakers)</option>
-            </select>
-
-            <label className="starter-meta" htmlFor="tts-voice-select">
-              Voice / speaker preset
-            </label>
-            <select
-              id="tts-voice-select"
-              className="text-input"
-              value={
-                voicePresetsForModel(ttsPrefs.model).some((v) => v.id === ttsPrefs.voice)
-                  ? ttsPrefs.voice
-                  : ""
-              }
-              onChange={(e) => updateTtsPrefs({ ...ttsPrefs, voice: e.target.value })}
-            >
-              {voicePresetsForModel(ttsPrefs.model).map((preset) => (
-                <option key={preset.id || "default"} value={preset.id}>
-                  {preset.label}
-                </option>
-              ))}
-            </select>
-
-            {ttsPrefs.model === "bulbul:v4-flash" && (
-              <FormField id="tts-custom-voice" label="Custom v4-flash persona ID (optional)">
-                {({ id }) => (
-                  <input
-                    id={id}
-                    type="text"
-                    className="text-input"
-                    value={ttsPrefs.voice}
-                    onChange={(e) => updateTtsPrefs({ ...ttsPrefs, voice: e.target.value.trim() })}
-                    placeholder="e.g. simran_en_customer"
-                    maxLength={64}
-                    autoComplete="off"
-                  />
-                )}
-              </FormField>
-            )}
-
-            <label className="starter-meta" htmlFor="tts-language-select">
-              Default speech language
-            </label>
-            <select
-              id="tts-language-select"
-              className="text-input"
-              value={ttsPrefs.language}
-              onChange={(e) => updateTtsPrefs({ ...ttsPrefs, language: e.target.value })}
-            >
-              <option value="">Auto (en-IN)</option>
-              {TTS_LANGUAGES.map((lang) => (
-                <option key={lang.code} value={lang.code}>
-                  {lang.nativeLabel} — {lang.label} ({lang.code})
-                </option>
-              ))}
-            </select>
-
-            <label className="starter-meta" htmlFor="tts-mode-select">
-              Reading mode for long replies
-            </label>
-            <select
-              id="tts-mode-select"
-              className="text-input"
-              value={ttsPrefs.mode}
-              onChange={(e) => {
-                const mode: TtsReadingMode =
-                  e.target.value === "headings" || e.target.value === "full"
-                    ? e.target.value
-                    : "summary";
-                updateTtsPrefs({ ...ttsPrefs, mode });
-              }}
-            >
-              <option value="summary">Smart summary + headings (recommended)</option>
-              <option value="headings">Headings &amp; sections only</option>
-              <option value="full">Full cleaned text (up to 2,000 chars)</option>
-            </select>
-
-            <label className="starter-meta" htmlFor="tts-pace-range">
-              Speech pace: {ttsPrefs.pace.toFixed(2)}x
-            </label>
-            <input
-              id="tts-pace-range"
-              type="range"
-              min={0.5}
-              max={2}
-              step={0.05}
-              value={ttsPrefs.pace}
-              onChange={(e) =>
-                updateTtsPrefs({ ...ttsPrefs, pace: Number(e.target.value) || 1.0 })
-              }
-            />
-          </div>
-        </div>
+        <SpeechPreferencesPanel ttsPrefs={ttsPrefs} onUpdateTtsPrefs={updateTtsPrefs} />
 
         <div className="panel settings-card-wide">
           <PanelHeader title="Connected Accounts" />
