@@ -85,6 +85,50 @@ describe("learning map wrapping and edge-label collision prevention", () => {
     expect(svgHtml).toContain("Exhaustion");
     expect(svgHtml).not.toContain("style=");
   });
+
+  it("routes TD detour edges horizontally between right/left ports and separates stacked detour pills", () => {
+    const map = {
+      nodes: [
+        { id: "cp", label: "Why it matters", kind: "checkpoint" as const, status: "covered" as const, depth: 2, lane: 0 },
+        { id: "d1", label: "Offtopic question one", kind: "detour" as const, status: "active" as const, depth: 2, lane: 2.5 },
+        { id: "d2", label: "Offtopic question two", kind: "detour" as const, status: "active" as const, depth: 3, lane: 2.5 },
+      ],
+      edges: [
+        { id: "e1", src: "cp", dst: "d1", style: "dotted" as const, label: "detour" },
+        { id: "e2", src: "cp", dst: "d2", style: "dotted" as const, label: "detour" },
+      ],
+    };
+    const td = computeMapLayout(map, "TD");
+    const cpPos = td.nodeCoords.get("cp")!;
+    const d1Pos = td.nodeCoords.get("d1")!;
+    const d2Pos = td.nodeCoords.get("d2")!;
+
+    const html = renderToStaticMarkup(
+      createElement(
+        "svg",
+        null,
+        createElement(LearningMapSvgContent, {
+          learningMap: map,
+          nodeCoords: td.nodeCoords,
+          orientation: "TD",
+          selectedNodeId: "cp",
+          onSelectNode: () => {},
+        }),
+      ),
+    );
+
+    // Exits right side of cp (x + 84) and enters left side of d1 (x - 84) at matching y.
+    expect(html).toContain(`M ${cpPos.x + 84} ${cpPos.y} C`);
+    expect(html).toContain(`${d1Pos.x - 84} ${d1Pos.y}`);
+    expect(html).toContain(`${d2Pos.x - 84} ${d2Pos.y}`);
+
+    const pillYs = [...html.matchAll(/class="ws-edge-label-pill" x="[^"]+" y="([^"]+)"/g)].map((m) =>
+      Number(m[1]),
+    );
+    expect(pillYs).toHaveLength(2);
+    expect(Math.abs((pillYs[1] ?? 0) - (pillYs[0] ?? 0))).toBeGreaterThanOrEqual(60);
+    expect(html).not.toContain("style=");
+  });
 });
 
 describe("header, footer, settings, overview, and toolbar polish", () => {

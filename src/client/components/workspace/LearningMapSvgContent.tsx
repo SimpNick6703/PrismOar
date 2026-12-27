@@ -29,6 +29,7 @@ export const LearningMapSvgContent = memo(function LearningMapSvgContent({
   onSelectNode,
 }: LearningMapSvgContentProps): ReactElement {
   const mapId = useId();
+  const nodeById = new Map(learningMap.nodes.map((node) => [node.id, node]));
   return (
     <>
       {learningMap.edges.map((edge) => {
@@ -37,20 +38,42 @@ export const LearningMapSvgContent = memo(function LearningMapSvgContent({
         if (from === undefined || to === undefined) {
           return null;
         }
+        const srcNode = nodeById.get(edge.src);
+        const dstNode = nodeById.get(edge.dst);
         const isDotted = edge.style === "dotted";
-        const x1 = orientation === "LR" ? from.x + MAP_NODE_HALF_W : from.x;
-        const y1 = orientation === "LR" ? from.y : from.y + MAP_NODE_HALF_H;
-        const x2 = orientation === "LR" ? to.x - MAP_NODE_HALF_W : to.x;
-        const y2 = orientation === "LR" ? to.y : to.y - MAP_NODE_HALF_H;
-        const d =
-          orientation === "LR"
-            ? `M ${x1} ${y1} C ${(x1 + x2) / 2} ${y1}, ${(x1 + x2) / 2} ${y2}, ${x2} ${y2}`
-            : `M ${x1} ${y1} C ${x1} ${(y1 + y2) / 2}, ${x2} ${(y1 + y2) / 2}, ${x2} ${y2}`;
+        const isSideEdge =
+          dstNode?.kind === "detour" ||
+          (srcNode !== undefined && dstNode !== undefined && srcNode.depth === dstNode.depth);
+        const useHorizontalPorts = orientation === "LR" ? !isSideEdge : isSideEdge;
+
+        let x1: number;
+        let y1: number;
+        let x2: number;
+        let y2: number;
+        let d: string;
+
+        if (useHorizontalPorts) {
+          const goingRight = to.x >= from.x;
+          x1 = goingRight ? from.x + MAP_NODE_HALF_W : from.x - MAP_NODE_HALF_W;
+          y1 = from.y;
+          x2 = goingRight ? to.x - MAP_NODE_HALF_W : to.x + MAP_NODE_HALF_W;
+          y2 = to.y;
+          const cx = (x1 + x2) / 2;
+          d = `M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}`;
+        } else {
+          const goingDown = to.y >= from.y;
+          x1 = from.x;
+          y1 = goingDown ? from.y + MAP_NODE_HALF_H : from.y - MAP_NODE_HALF_H;
+          x2 = to.x;
+          y2 = goingDown ? to.y - MAP_NODE_HALF_H : to.y + MAP_NODE_HALF_H;
+          const cy = (y1 + y2) / 2;
+          d = `M ${x1} ${y1} C ${x1} ${cy}, ${x2} ${cy}, ${x2} ${y2}`;
+        }
 
         const midX = (x1 + x2) / 2;
         const midY = (y1 + y2) / 2;
         const labelOffsetY =
-          orientation === "LR" ? (y2 < y1 ? -14 : y2 > y1 ? 14 : -15) : 0;
+          useHorizontalPorts && !isSideEdge ? (y2 < y1 ? -14 : y2 > y1 ? 14 : -15) : 0;
         const pillX = midX;
         const pillY = midY + labelOffsetY;
         const labelText = edge.label ?? "";

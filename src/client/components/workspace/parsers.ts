@@ -414,7 +414,7 @@ export function computeMapLayout(
   }
 
   const hasEdgeLabels = learningMap.edges.some((e) => e.label !== undefined && e.label.length > 0);
-  const depthStep = orientation === "LR" ? (hasEdgeLabels ? 344 : 230) : hasEdgeLabels ? 156 : 118;
+  const depthStep = orientation === "LR" ? (hasEdgeLabels ? 376 : 230) : hasEdgeLabels ? 156 : 118;
   const laneStep = orientation === "LR" ? (hasEdgeLabels ? 132 : 100) : hasEdgeLabels ? 270 : 210;
   const laneSpan = Math.max(1, maxLane - minLane);
 

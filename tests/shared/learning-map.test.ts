@@ -115,6 +115,26 @@ describe("dynamic learning-map builder", () => {
     const checkpoints = map.nodes.filter((n) => n.kind === "checkpoint");
     expect(checkpoints.map((n) => n.label)).toEqual(["Real Checkpoint"]);
   });
+
+  it("stacks multiple off-topic detours on distinct depths cleanly outside the widest branch lane", () => {
+    const map = buildLearningMap("Tokens Explained", [
+      {
+        role: "assistant",
+        text: "## Key properties\n1. **Deterministic**: same input\n2. **Model-specific**: vocab varies\n3. **Not word-aligned**: subwords\n4. **Special tokens**: EOS/BOS\n## Why it matters\nBilling and context limits.",
+      },
+      { role: "user", text: "Wait, does writing system architecture docs help with promotions?" },
+      { role: "user", text: "Also why does serverless cold start happen in Python?" },
+    ]);
+
+    const branches = map.nodes.filter((n) => n.kind === "branch");
+    const detours = map.nodes.filter((n) => n.kind === "detour");
+    expect(branches).toHaveLength(4);
+    expect(detours).toHaveLength(2);
+    const maxBranchLane = Math.max(...branches.map((b) => b.lane));
+    expect(detours[0]?.lane).toBeGreaterThanOrEqual(maxBranchLane + 1);
+    expect(detours[1]?.lane).toBe(detours[0]?.lane);
+    expect(detours[1]?.depth).toBeGreaterThan(detours[0]?.depth ?? 0);
+  });
 });
 
 describe("starter cartridge learning-map converter", () => {
