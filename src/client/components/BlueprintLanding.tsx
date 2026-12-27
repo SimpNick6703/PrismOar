@@ -1,6 +1,7 @@
 import { useState, type FormEvent, type ReactElement } from "react";
 import type { CartridgeBundle } from "../../shared/cartridge-schema.js";
 import { formatLocalDateTime } from "../../shared/format-time.js";
+import { STARTER_MANIFEST } from "../starters.js";
 
 export interface RecentPathSummary {
   readonly id: string;
@@ -15,7 +16,7 @@ interface BlueprintLandingProps {
   readonly recentPaths: readonly RecentPathSummary[];
   readonly onStartCustomPath: (topic: string, mode: CartridgeBundle["mode"]) => void;
   readonly onOpenRecentPath: (threadId: string) => void;
-  readonly onOpenStarter: (bundle: CartridgeBundle) => void;
+  readonly onOpenStarter: (starterId: string) => void;
   readonly onSignInClick: () => void;
 }
 
@@ -25,7 +26,7 @@ interface LeanSuggestion {
   readonly prompt: string;
   readonly mode: CartridgeBundle["mode"];
   readonly badge: string;
-  readonly starterBundle?: CartridgeBundle;
+  readonly starterId?: string;
 }
 
 function modeBadge(mode: CartridgeBundle["mode"]): string {
@@ -34,34 +35,10 @@ function modeBadge(mode: CartridgeBundle["mode"]): string {
   return "Guided";
 }
 
-const DEFAULT_STARTER_SUGGESTIONS: readonly LeanSuggestion[] = [
-  {
-    key: "starter-diagnose",
-    label: "Debug an elevated 502 spike after rollout",
-    prompt: "Walk me through diagnosing an elevated 502 spike after a deployment.",
-    mode: "diagnose",
-    badge: "Diagnose",
-  },
-  {
-    key: "starter-tradeoffs",
-    label: "Compare tradeoffs for a write-heavy system",
-    prompt: "Help me compare architectural tradeoffs for a write-heavy service.",
-    mode: "guided_chat",
-    badge: "Guided",
-  },
-  {
-    key: "starter-quest",
-    label: "Harden OAuth and edge session security",
-    prompt: "Guide me through hardening OAuth, CSRF, and session cookies at the edge.",
-    mode: "quest",
-    badge: "Quest",
-  },
-];
-
 /**
  * Generates up to 3 zero-cost follow-up suggestions deterministically from the
- * user's recent thread titles or loaded starter bundles so no extra LLM calls
- * are spent on home loads.
+ * user's recent thread titles, loaded starter bundles, or static starter manifest
+ * so no extra LLM calls or starter fetches are spent on home loads.
  */
 function buildSuggestions(
   recentPaths: readonly RecentPathSummary[],
@@ -76,10 +53,17 @@ function buildSuggestions(
         prompt: bundle.title,
         mode: bundle.mode,
         badge: modeBadge(bundle.mode),
-        starterBundle: bundle,
+        starterId: bundle.id,
       }));
     }
-    return DEFAULT_STARTER_SUGGESTIONS;
+    return STARTER_MANIFEST.slice(0, 3).map((entry) => ({
+      key: `starter-manifest-${entry.id}`,
+      label: entry.title,
+      prompt: entry.title,
+      mode: entry.mode,
+      badge: modeBadge(entry.mode),
+      starterId: entry.id,
+    }));
   }
   const second = recentPaths[1];
   const latestMode: CartridgeBundle["mode"] =
@@ -216,8 +200,8 @@ export function BlueprintLanding({
             type="button"
             className="suggestion-row"
             onClick={() => {
-              if (item.starterBundle !== undefined) {
-                onOpenStarter(item.starterBundle);
+              if (item.starterId !== undefined) {
+                onOpenStarter(item.starterId);
               } else {
                 onStartCustomPath(item.prompt, item.mode);
               }
@@ -231,9 +215,7 @@ export function BlueprintLanding({
 
       {signedIn && recentPaths.length > 0 && (
         <div className="recent-compact">
-          <div className="starter-meta recent-heading">
-            Recent paths
-          </div>
+          <h2 className="starter-meta recent-heading">Recent paths</h2>
           <div className="suggestion-list">
             {recentPaths.slice(0, 4).map((path) => (
               <button

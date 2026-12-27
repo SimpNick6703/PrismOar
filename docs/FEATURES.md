@@ -10,10 +10,10 @@
 
 | ID | Feature | Acceptance Criteria |
 | :--- | :--- | :--- |
-| **F-00** | **Artifacts, Durable Object 5s Alarm & OTLP Spike** | Verify `env.ARTIFACTS` create/token/delete/CORS, SQLite-backed DO alarm firing at `~5s` on Workers Free, and generic OTLP/HTTP JSON trace ingestion (tested against an OTLP collector such as Langfuse). |
+| **F-00** | **Artifacts, Cron WAL Sync & OTLP Spike** | Verify `env.ARTIFACTS` create/token/CORS, 5-minute Cron (`*/5 * * * *`) WAL sync on Workers Free, and generic OTLP/HTTP JSON trace ingestion (tested against an OTLP collector such as Langfuse). |
 | **F-01** | **Upstream API & Hosted Moderation Smoke Check** | Confirm live wire shapes for `<BASE>/models`, `/chat/completions`, `<PRISM>/systemone`, `<TTS>/text-to-speech`, and hosted `<MODERATION>/moderations` (`omni-moderation-latest`), plus exact TTS pricing. |
 | **F-02** | **TS + Python/Docker Mirror (SQLite + Optional Postgres)** | Mirror validator, credits, moderation, decision router, title sanitizer, compaction, API envelope, prompt templating, and WAL sync logic in Python (`tools/prism_tools/`, zero `Any`) against shared `migrations/0001_init.sql`. |
-| **F-03** | **PR CI + Manual-Only CD + `.env.example`** | `.env.example` created (checked in, zero real secrets). `ci.yml` triggers on PRs to `main`; `deploy.yml` triggers **strictly via `workflow_dispatch`**. |
+| **F-03** | **PR CI + Manual-Only CD + `.env.example`** | `.env.example` created (checked in, zero real secrets). `ci.yml` triggers on PRs to `main` and `staging`; `deploy.yml` triggers **strictly via `workflow_dispatch`**. |
 
 ---
 
@@ -40,7 +40,7 @@
 * **F-17** **D1-Backed Prompts CRUD & Split Diff Viewer:** Markdown + XML-like role tags, immutable versioning (`draft` / `published` / `archived`), instant publish/rollback, **GitHub-style split diff viewer** with **hide-unchanged-lines** toggle (client-side, 0 ms Worker CPU), safe preview.
 * **F-18** **Standardized API Response Envelope & `requestId` Debug Store:** Every JSON response returns `{ success, statusCode, responseCode, message, requestId, timestamp, data, error }`; redacted debug context stored in D1 `request_logs` searchable by `requestId` in Admin Console.
 * **F-19** **Hot-Pluggable Multi-Destination OTLP Tracing:** Lightweight `waitUntil` exporter (`OtlpMultiExporter`) configured from Admin Console (`otlp_destinations`, max `3` active by default) accepting any OTLP/HTTP JSON endpoint (e.g., Langfuse, Grafana Cloud, Honeycomb, Axiom) + optional non-secret headers/resource metadata + **strictly write-only** encrypted `Authorization` header (replaceable/clearable only, never viewable after save). Graceful no-op when none enabled.
-* **F-20** **WAL Sync to Hosted Postgres (~5s Debounce + Outage Catch-Up + Conditional Flush):** `postgres_sync.mode` (`disabled | http | hyperdrive`) toggled in Admin Console (`app_settings`); D1 `wal_outbox` + SQLite Durable Object alarm (`5s` debounce, exponential retry backoff on outage) + Cron safety net + manual Admin `"Sync Now"` + safe age flush (`d1_flush_after_days`, configurable 15–30d+) purging **only synced rows**.
+* **F-20** **WAL Sync to Hosted Postgres (5-Minute Cron + Outage Catch-Up + Conditional Flush):** `postgres_sync.mode` (`disabled | http | hyperdrive`) toggled in Admin Console (`app_settings`); D1 `wal_outbox` + 5-minute Cron (`*/5 * * * *`) with outage catch-up + manual Admin `"Sync Now"` + hourly safe age flush (`d1_flush_after_days`, configurable 15–30d+) purging **only synced rows** when WAL sync is enabled.
 * **F-21** **Dual-Scope Audit Logs:** Append-only, redacted `audit_logs` capturing every state/config CUD mutation. Admins view **all admins' actions**; users view **only their own behavior/account/data changes** in Settings -> Activity/Audit Log, gated by the modular `audit.user_log_enabled` Admin toggle.
 
 ---

@@ -48,11 +48,28 @@ describe("public metadata, crawler rules, and legal disclosures", () => {
     expect(robots).toContain("Disallow: /admin");
   });
 
-  it("LegalPages.tsx discloses WAL sync-gated deletion, effective date, and repository link", () => {
+  it("LegalPages.tsx discloses retention modes, Document AI, Bulbul TTS, Artifacts, and scoped binary rules", () => {
     const legal = readFileSync(resolve(ROOT, "src/client/components/LegalPages.tsx"), "utf8");
     expect(legal).toMatch(/Effective\s+\d{4}-\d{2}-\d{2}/);
     expect(legal).toContain("https://github.com/SimpNick6703/PrismOar");
     expect(legal).toMatch(/WAL archive sync/i);
     expect(legal).toMatch(/hidden from active views/i);
+    expect(legal).toMatch(/disabled by default[\s\S]*bounded hourly/i);
+    expect(legal).toMatch(/WAL archive sync is enabled[\s\S]*waits until WAL archive[\s\S]*sync completes/i);
+    expect(legal).toMatch(/Sarvam[\s\S]*Document AI/i);
+    expect(legal).toMatch(/Azure[\s\S]*Document Intelligence/i);
+    expect(legal).toMatch(/PDF,\s*PNG,\s*and\s*JPEG/i);
+    expect(legal).toMatch(/20 MB/i);
+    expect(legal).toMatch(/10 MB/i);
+    expect(legal).toMatch(/Azure BYOK[\s\S]*sessionStorage/i);
+    expect(legal).toMatch(/Bulbul TTS/i);
+    expect(legal).toContain("POST /api/tts");
+    expect(legal).toMatch(/2,000 characters/i);
+    expect(legal).toContain("prismoar.ttsPrefs");
+    expect(legal).toMatch(/Cloudflare Artifacts/i);
+    expect(legal).toMatch(/24-hour[\s\S]*read-only clone tokens/i);
+    expect(legal).toMatch(/exported_repos/i);
+    expect(legal).toMatch(/Unsupported binary uploads/i);
+    expect(legal).toMatch(/disallowed in exported Git bundles/i);
   });
 });

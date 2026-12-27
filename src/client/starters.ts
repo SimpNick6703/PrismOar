@@ -1,11 +1,35 @@
 import type { CartridgeBundle } from "../shared/cartridge-schema.js";
 import { parseCartridgeBundle } from "../shared/runtime-guards.js";
 
-export const STARTER_PATHS: readonly string[] = [
-  "/starters/outage-root-cause-lab.json",
-  "/starters/system-design-tradeoffs.json",
-  "/starters/auth-edge-security.json",
+export interface StarterManifestEntry {
+  readonly id: string;
+  readonly title: string;
+  readonly mode: CartridgeBundle["mode"];
+  readonly path: string;
+}
+
+export const STARTER_MANIFEST: readonly StarterManifestEntry[] = [
+  {
+    id: "starter-outage-root-cause-lab",
+    title: "Outage Root-Cause Lab",
+    mode: "diagnose",
+    path: "/starters/outage-root-cause-lab.json",
+  },
+  {
+    id: "starter-system-design-tradeoffs",
+    title: "System Design Tradeoff Graph",
+    mode: "guided_chat",
+    path: "/starters/system-design-tradeoffs.json",
+  },
+  {
+    id: "starter-auth-edge-security",
+    title: "Auth & Edge Security Walkthrough",
+    mode: "quest",
+    path: "/starters/auth-edge-security.json",
+  },
 ];
+
+export const STARTER_PATHS: readonly string[] = STARTER_MANIFEST.map((entry) => entry.path);
 
 /**
  * Fetches and validates all starter cartridge bundles from static JSON assets.

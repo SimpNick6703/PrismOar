@@ -104,21 +104,43 @@ describe("Route metadata, landmarks, and single h1 per view", () => {
     expect(html.match(/<h1[\s>]/g)).toHaveLength(1);
   });
 
-  it("renders aria-pressed on BlueprintLanding mode pills", () => {
+  it("renders aria-pressed on BlueprintLanding mode pills, manifest starter titles, and semantic h2 recent heading", () => {
     const html = renderToStaticMarkup(
       createElement(BlueprintLanding, {
         signedIn: false,
         recentPaths: [],
         onStartCustomPath: () => undefined,
         onOpenRecentPath: () => undefined,
-        onOpenStarter: () => undefined,
+        onOpenStarter: (_starterId: string) => undefined,
         onSignInClick: () => undefined,
       }),
     );
     expect(html).toContain('aria-pressed="true">Guided Chat</button>');
     expect(html).toContain('aria-pressed="false">Diagnose</button>');
     expect(html).toContain('aria-pressed="false">Quest</button>');
+    expect(html).toContain("Outage Root-Cause Lab");
+    expect(html).toContain("System Design Tradeoff Graph");
+    expect(html).toContain("Auth &amp; Edge Security Walkthrough");
     expect(html.match(/<h1[\s>]/g)).toHaveLength(1);
+
+    const signedInHtml = renderToStaticMarkup(
+      createElement(BlueprintLanding, {
+        signedIn: true,
+        recentPaths: [
+          {
+            id: "thr-1",
+            title: "Caching Strategy",
+            mode: "guided_chat",
+            lastActivityAt: Date.UTC(2026, 11, 26, 12, 0, 0),
+          },
+        ],
+        onStartCustomPath: () => undefined,
+        onOpenRecentPath: () => undefined,
+        onOpenStarter: (_starterId: string) => undefined,
+        onSignInClick: () => undefined,
+      }),
+    );
+    expect(signedInHtml).toContain('<h2 class="starter-meta recent-heading">Recent paths</h2>');
   });
 });
 
