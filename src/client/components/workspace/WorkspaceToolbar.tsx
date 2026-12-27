@@ -85,14 +85,16 @@ export function WorkspaceToolbar({
     <>
       <div className="ws-toolbar">
         <div className="ws-toolbar-right">
-          <button
-            type="button"
-            className="btn btn-sm"
-            aria-expanded={!leftCollapsed}
-            onClick={onToggleLeft}
-          >
-            {leftCollapsed ? "Show Threads" : "Hide Threads"}
-          </button>
+          {leftCollapsed && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              aria-expanded={false}
+              onClick={onToggleLeft}
+            >
+              Show Threads
+            </button>
+          )}
           <div className="ws-seg" role="group" aria-label="Graph direction">
             <button
               type="button"
@@ -111,14 +113,16 @@ export function WorkspaceToolbar({
               TD (Left Map)
             </button>
           </div>
-          <button
-            type="button"
-            className="btn btn-sm"
-            aria-expanded={!chatCollapsed}
-            onClick={onToggleChat}
-          >
-            {chatCollapsed ? "Show Chat" : "Hide Chat"}
-          </button>
+          {chatCollapsed && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              aria-expanded={false}
+              onClick={onToggleChat}
+            >
+              Show Chat
+            </button>
+          )}
         </div>
 
         <div className="ws-toolbar-right">

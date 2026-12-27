@@ -122,6 +122,31 @@ const MessageList = memo(function MessageList({
   );
 });
 
+export type ChatHeightPreset = "sm" | "md" | "lg";
+
+const CHAT_HEIGHT_ORDER: readonly ChatHeightPreset[] = ["sm", "md", "lg"];
+const CHAT_HEIGHT_LABELS: Readonly<Record<ChatHeightPreset, string>> = {
+  sm: "Compact",
+  md: "Medium",
+  lg: "Tall",
+};
+const CHAT_HEIGHT_STORAGE_KEY = "prismoar.chatHeight";
+
+function readInitialChatHeight(): ChatHeightPreset {
+  if (typeof window === "undefined") {
+    return "md";
+  }
+  try {
+    const saved = window.localStorage.getItem(CHAT_HEIGHT_STORAGE_KEY);
+    if (saved === "sm" || saved === "md" || saved === "lg") {
+      return saved;
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return "md";
+}
+
 export interface ChatPaneProps {
   readonly lastRequestId: string | null;
   readonly activeTopicTitle: string;
@@ -132,6 +157,7 @@ export interface ChatPaneProps {
   readonly sending: boolean;
   readonly prefillRequest: PrefillRequest | null;
   readonly onSubmitMessage: (trimmedText: string) => Promise<boolean>;
+  readonly onCollapse?: () => void;
 }
 
 export function ChatPane({
@@ -144,18 +170,32 @@ export function ChatPane({
   sending,
   prefillRequest,
   onSubmitMessage,
+  onCollapse,
 }: ChatPaneProps): ReactElement {
   const { activeMessageId, status, errorMessage, toggleSpeak, stop } = useTtsPlayer();
   const [speechLanguage, setSpeechLanguage] = useState<string>(
     () => getTtsPreferences().language,
   );
+  const [chatHeight, setChatHeight] = useState<ChatHeightPreset>(readInitialChatHeight);
 
   useEffect(() => {
     stop();
   }, [activeThreadId, signedIn, stop]);
 
+  function cycleChatHeight(): void {
+    setChatHeight((prev) => {
+      const next = CHAT_HEIGHT_ORDER[(CHAT_HEIGHT_ORDER.indexOf(prev) + 1) % CHAT_HEIGHT_ORDER.length] ?? "md";
+      try {
+        window.localStorage.setItem(CHAT_HEIGHT_STORAGE_KEY, next);
+      } catch {
+        // Ignore storage errors.
+      }
+      return next;
+    });
+  }
+
   return (
-    <div className="panel ws-chat-panel">
+    <div className={`panel ws-chat-panel ws-chat-height-${chatHeight}`}>
       <div className="panel-head">
         <strong>CONVERSATION</strong>
         <span className="ws-msg-actions">
@@ -177,6 +217,27 @@ export function ChatPane({
           <span className="starter-meta">
             {lastRequestId !== null ? `req: ${lastRequestId.slice(0, 8)}` : activeTopicTitle}
           </span>
+          <button
+            type="button"
+            className="btn btn-sm ws-pane-toggle-btn"
+            aria-label={`Cycle conversation height (current: ${CHAT_HEIGHT_LABELS[chatHeight]})`}
+            title={`Height: ${CHAT_HEIGHT_LABELS[chatHeight]} (click to cycle, or drag bottom-right corner)`}
+            onClick={cycleChatHeight}
+          >
+            {CHAT_HEIGHT_LABELS[chatHeight]}
+          </button>
+          {onCollapse !== undefined && (
+            <button
+              type="button"
+              className="btn btn-sm ws-pane-toggle-btn"
+              aria-expanded={true}
+              aria-label="Hide conversation pane"
+              title="Collapse conversation pane"
+              onClick={onCollapse}
+            >
+              Hide
+            </button>
+          )}
         </span>
       </div>
       <div className="panel-body ws-chat-body">

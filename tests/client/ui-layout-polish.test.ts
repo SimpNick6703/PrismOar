@@ -5,13 +5,16 @@ import { App } from "../../src/client/App.js";
 import { AppHeader } from "../../src/client/app/AppHeader.js";
 import { BlueprintLanding } from "../../src/client/components/BlueprintLanding.js";
 import { SettingsView } from "../../src/client/components/SettingsView.js";
+import { ChatPane } from "../../src/client/components/workspace/ChatPane.js";
 import { LearningMapSvgContent } from "../../src/client/components/workspace/LearningMapSvgContent.js";
 import {
   computeMapLayout,
   MAP_NODE_WIDTH,
   wrapNodeLabel,
 } from "../../src/client/components/workspace/parsers.js";
+import { ThreadSidebar } from "../../src/client/components/workspace/ThreadSidebar.js";
 import { WorkspaceToolbar } from "../../src/client/components/workspace/WorkspaceToolbar.js";
+import { WorkspaceView } from "../../src/client/components/WorkspaceView.js";
 import { buildStarterLearningMap } from "../../src/shared/learning-map.js";
 
 describe("learning map wrapping and edge-label collision prevention", () => {
@@ -85,6 +88,50 @@ describe("learning map wrapping and edge-label collision prevention", () => {
     expect(svgHtml).toContain("Exhaustion");
     expect(svgHtml).not.toContain("style=");
   });
+
+  it("routes TD detour edges horizontally between right/left ports and separates stacked detour pills", () => {
+    const map = {
+      nodes: [
+        { id: "cp", label: "Why it matters", kind: "checkpoint" as const, status: "covered" as const, depth: 2, lane: 0 },
+        { id: "d1", label: "Offtopic question one", kind: "detour" as const, status: "active" as const, depth: 2, lane: 2.5 },
+        { id: "d2", label: "Offtopic question two", kind: "detour" as const, status: "active" as const, depth: 3, lane: 2.5 },
+      ],
+      edges: [
+        { id: "e1", src: "cp", dst: "d1", style: "dotted" as const, label: "detour" },
+        { id: "e2", src: "cp", dst: "d2", style: "dotted" as const, label: "detour" },
+      ],
+    };
+    const td = computeMapLayout(map, "TD");
+    const cpPos = td.nodeCoords.get("cp")!;
+    const d1Pos = td.nodeCoords.get("d1")!;
+    const d2Pos = td.nodeCoords.get("d2")!;
+
+    const html = renderToStaticMarkup(
+      createElement(
+        "svg",
+        null,
+        createElement(LearningMapSvgContent, {
+          learningMap: map,
+          nodeCoords: td.nodeCoords,
+          orientation: "TD",
+          selectedNodeId: "cp",
+          onSelectNode: () => {},
+        }),
+      ),
+    );
+
+    // Exits right side of cp (x + 84) and enters left side of d1 (x - 84) at matching y.
+    expect(html).toContain(`M ${cpPos.x + 84} ${cpPos.y} C`);
+    expect(html).toContain(`${d1Pos.x - 84} ${d1Pos.y}`);
+    expect(html).toContain(`${d2Pos.x - 84} ${d2Pos.y}`);
+
+    const pillYs = [...html.matchAll(/class="ws-edge-label-pill" x="[^"]+" y="([^"]+)"/g)].map((m) =>
+      Number(m[1]),
+    );
+    expect(pillYs).toHaveLength(2);
+    expect(Math.abs((pillYs[1] ?? 0) - (pillYs[0] ?? 0))).toBeGreaterThanOrEqual(60);
+    expect(html).not.toContain("style=");
+  });
 });
 
 describe("header, footer, settings, overview, and toolbar polish", () => {
@@ -137,9 +184,77 @@ describe("header, footer, settings, overview, and toolbar polish", () => {
     expect(footerHtml).toContain(">Privacy<");
     expect(footerHtml).toContain(">Terms<");
     expect(footerHtml).toContain("health-pill");
-    expect(footerHtml).toContain(">Board Duel<");
-    expect(footerHtml).not.toContain("minigame-dock");
+    expect(footerHtml).not.toContain(">Board Duel<");
+    expect(appHtml).toContain('class="overview-duel-rail"');
+    expect(appHtml).toContain(">Board Duel<");
+    expect(appHtml).not.toContain("minigame-dock");
     expect(appHtml).not.toContain("style=");
+  });
+
+  it("moves pane collapse buttons into ThreadSidebar/ChatPane headers, adds height cycling, and hides Starter Notes when signed in", () => {
+    const sidebarHtml = renderToStaticMarkup(
+      createElement(ThreadSidebar, {
+        signedIn: true,
+        threads: [],
+        activeThreadId: null,
+        starters: [],
+        activeTopicTitle: "Tokens",
+        searchNote: null,
+        exportStatus: null,
+        renaming: false,
+        renameError: null,
+        onNewThread: async () => {},
+        onOpenThread: async () => {},
+        onRenameThread: async () => true,
+        onSwitchStarter: () => {},
+        onSearchTranscript: async () => {},
+        onCollapse: () => {},
+      }),
+    );
+    expect(sidebarHtml).toContain('aria-label="Hide threads sidebar"');
+
+    const chatHtml = renderToStaticMarkup(
+      createElement(ChatPane, {
+        lastRequestId: null,
+        activeTopicTitle: "Tokens",
+        signedIn: true,
+        messages: [],
+        sending: false,
+        prefillRequest: null,
+        onSubmitMessage: async () => true,
+        onCollapse: () => {},
+      }),
+    );
+    expect(chatHtml).toContain("ws-chat-height-md");
+    expect(chatHtml).toContain("Cycle conversation height");
+    expect(chatHtml).toContain('aria-label="Hide conversation pane"');
+
+    const signedInWorkspace = renderToStaticMarkup(
+      createElement(WorkspaceView, {
+        starters: [
+          {
+            id: "s1",
+            title: "Outage Lab",
+            mode: "diagnose",
+            graph: { nodes: [{ id: "n1", label: "Start", kind: "start" }], edges: [] },
+            files: [{ path: "nodes/n1.md", content: "# Note" }],
+          },
+        ],
+        activeBundle: {
+          id: "s1",
+          title: "Outage Lab",
+          mode: "diagnose",
+          graph: { nodes: [{ id: "n1", label: "Start", kind: "start" }], edges: [] },
+          files: [{ path: "nodes/n1.md", content: "# Note" }],
+        },
+        onSelectBundle: () => {},
+        signedIn: true,
+      }),
+    );
+    expect(signedInWorkspace).not.toContain("Starter Notes &amp; Files");
+    expect(signedInWorkspace).not.toContain("Hide Threads");
+    expect(signedInWorkspace).not.toContain("Hide Chat");
+    expect(signedInWorkspace).not.toContain("style=");
   });
 
   it("groups Export JSON, Import JSON, and Git Snapshot inside Export / Sync menu with disabled hint", () => {

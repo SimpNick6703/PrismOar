@@ -53,6 +53,7 @@ export interface ThreadSidebarProps {
   readonly onDeleteThread?: () => Promise<boolean>;
   readonly onSwitchStarter: (bundle: CartridgeBundle) => void;
   readonly onSearchTranscript: (query: string) => Promise<void>;
+  readonly onCollapse?: () => void;
 }
 
 export function ThreadSidebar({
@@ -73,6 +74,7 @@ export function ThreadSidebar({
   onDeleteThread,
   onSwitchStarter,
   onSearchTranscript,
+  onCollapse,
 }: ThreadSidebarProps): ReactElement {
   const [renameOpen, setRenameOpen] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
@@ -116,7 +118,21 @@ export function ThreadSidebar({
     <aside className="ws-col ws-sidebar">
       <div className="panel">
         <div className="panel-body">
-          <div className="starter-meta">THREADS</div>
+          <div className="ws-pane-head-row">
+            <div className="starter-meta">THREADS</div>
+            {onCollapse !== undefined && (
+              <button
+                type="button"
+                className="btn btn-sm ws-pane-toggle-btn"
+                aria-expanded={true}
+                aria-label="Hide threads sidebar"
+                title="Collapse threads sidebar"
+                onClick={onCollapse}
+              >
+                Hide
+              </button>
+            )}
+          </div>
           <div className="ws-sidebar-actions">
             <button
               type="button"

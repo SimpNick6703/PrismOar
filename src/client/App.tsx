@@ -406,15 +406,20 @@ export function App(): ReactElement {
         className={`main-container${route === "workspace" ? " workspace-wide" : ""}`}
       >
         {route === "overview" && (
-          <BlueprintLanding
-            starters={starters}
-            signedIn={me !== null}
-            recentPaths={recentPaths}
-            onStartCustomPath={handleStartCustomPath}
-            onOpenRecentPath={handleOpenRecentPath}
-            onOpenStarter={handleOpenStarter}
-            onSignInClick={() => setAuthMenuOpen(true)}
-          />
+          <div className="overview-stage">
+            <BlueprintLanding
+              starters={starters}
+              signedIn={me !== null}
+              recentPaths={recentPaths}
+              onStartCustomPath={handleStartCustomPath}
+              onOpenRecentPath={handleOpenRecentPath}
+              onOpenStarter={handleOpenStarter}
+              onSignInClick={() => setAuthMenuOpen(true)}
+            />
+            <aside className="overview-duel-rail" aria-label="Optional mini-game">
+              <CircuitMiniGame />
+            </aside>
+          </div>
         )}
         {route !== "overview" && (
           <RouteErrorBoundary resetKey={route}>
@@ -552,7 +557,6 @@ export function App(): ReactElement {
               </span>
             </button>
           </nav>
-          <CircuitMiniGame />
         </div>
       </footer>
     </div>

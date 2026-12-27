@@ -146,6 +146,7 @@ export function buildLearningMap(
   let currentDepth = 0;
   let nodeCounter = 0;
   let detourCounter = 0;
+  const usedDetourDepths = new Set<number>();
   const seenLabels = new Set<string>();
 
   for (const msg of messages) {
@@ -239,13 +240,18 @@ export function buildLearningMap(
         detourCounter += 1;
         const detourId = `node-detour-${detourCounter}`;
         const parentId = openFrontier[0] ?? "node-start";
+        let detourDepth = Math.max(1, currentDepth);
+        while (usedDetourDepths.has(detourDepth)) {
+          detourDepth += 1;
+        }
+        usedDetourDepths.add(detourDepth);
         nodes.push({
           id: detourId,
           label: shorten(msg.text, 22),
           kind: "detour",
           status: "active",
-          depth: Math.max(1, currentDepth),
-          lane: 2 + (detourCounter - 1) * 0.6,
+          depth: detourDepth,
+          lane: 2,
         });
         edges.push({
           id: `edge-${parentId}-${detourId}`,
@@ -258,12 +264,23 @@ export function buildLearningMap(
     }
   }
 
+  let maxMainLane = 0;
+  for (const n of nodes) {
+    if (n.kind !== "detour" && n.lane > maxMainLane) {
+      maxMainLane = n.lane;
+    }
+  }
+  const detourLane = Math.max(1.5, maxMainLane + 1);
+
   const lastId = openFrontier[0];
-  const updatedNodes = nodes.map((n) =>
-    n.id === lastId && (n.kind === "checkpoint" || n.kind === "branch")
+  const updatedNodes = nodes.map((n) => {
+    if (n.kind === "detour") {
+      return { ...n, lane: detourLane };
+    }
+    return n.id === lastId && (n.kind === "checkpoint" || n.kind === "branch")
       ? { ...n, status: "active" as const }
-      : n,
-  );
+      : n;
+  });
 
   const goalDepth = currentDepth + 1;
   const goalId = "node-goal";
