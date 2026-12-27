@@ -48,18 +48,28 @@ function significantTokens(text: string): Set<string> {
   return new Set<string>(tokens);
 }
 
-function hasOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+function addAnchorToken(
+  token: string,
+  anchorTokens: Set<string>,
+  anchorPrefixes: Set<string>,
+): void {
+  anchorTokens.add(token);
+  if (token.length >= 4) {
+    anchorPrefixes.add(token.slice(0, 4));
+  }
+}
+
+function hasOverlap(
+  a: ReadonlySet<string>,
+  anchorTokens: ReadonlySet<string>,
+  anchorPrefixes: ReadonlySet<string>,
+): boolean {
   for (const token of a) {
-    if (b.has(token)) {
+    if (anchorTokens.has(token)) {
       return true;
     }
-    for (const target of b) {
-      if (
-        (token.length >= 4 && target.startsWith(token.slice(0, 4))) ||
-        (target.length >= 4 && token.startsWith(target.slice(0, 4)))
-      ) {
-        return true;
-      }
+    if (token.length >= 4 && anchorPrefixes.has(token.slice(0, 4))) {
+      return true;
     }
   }
   return false;
@@ -136,7 +146,11 @@ export function buildLearningMap(
     ? (rawTopic.split(":").pop() ?? "").trim()
     : "";
   const conciseTopic = afterColon.length > 0 ? afterColon : cleanTopic;
-  const anchorTokens = significantTokens(cleanTopic);
+  const anchorTokens = new Set<string>();
+  const anchorPrefixes = new Set<string>();
+  for (const tok of significantTokens(cleanTopic)) {
+    addAnchorToken(tok, anchorTokens, anchorPrefixes);
+  }
 
   const nodes: LearningNode[] = [
     { id: "node-start", label: "Start", kind: "start", status: "covered", depth: 0, lane: 0 },
@@ -151,11 +165,20 @@ export function buildLearningMap(
   const seenLabels = new Set<string>();
 
   for (const msg of messages) {
+    if (nodeCounter >= 18 && detourCounter >= 4) {
+      break;
+    }
     if (msg.role === "assistant") {
+      if (nodeCounter >= 18) {
+        continue;
+      }
       const sections = extractSections(msg.text);
       for (const sec of sections) {
+        if (nodeCounter >= 18) {
+          break;
+        }
         const key = sec.title.toLowerCase();
-        if (seenLabels.has(key) || nodeCounter >= 18) {
+        if (seenLabels.has(key)) {
           continue;
         }
         seenLabels.add(key);
@@ -163,7 +186,7 @@ export function buildLearningMap(
         currentDepth += 1;
         const cpId = `node-cp-${nodeCounter}`;
         for (const tok of significantTokens(sec.title)) {
-          anchorTokens.add(tok);
+          addAnchorToken(tok, anchorTokens, anchorPrefixes);
         }
 
         nodes.push({
@@ -205,7 +228,7 @@ export function buildLearningMap(
             nodeCounter += 1;
             const brId = `node-br-${nodeCounter}`;
             for (const tok of significantTokens(branchLabel)) {
-              anchorTokens.add(tok);
+              addAnchorToken(tok, anchorTokens, anchorPrefixes);
             }
             nodes.push({
               id: brId,
@@ -230,14 +253,20 @@ export function buildLearningMap(
         }
       }
     } else if (msg.role === "user") {
-      const msgTokens = significantTokens(msg.text);
-      const isOffTopic =
-        msg.offTopic !== undefined
-          ? msg.offTopic
-          : anchorTokens.size > 0 &&
-            msgTokens.size >= 2 &&
-            !hasOverlap(msgTokens, anchorTokens);
-      if (nodeCounter > 0 && isOffTopic && detourCounter < 4) {
+      if (nodeCounter === 0 || detourCounter >= 4) {
+        continue;
+      }
+      let isOffTopic: boolean;
+      if (msg.offTopic !== undefined) {
+        isOffTopic = msg.offTopic;
+      } else if (anchorTokens.size === 0) {
+        continue;
+      } else {
+        const msgTokens = significantTokens(msg.text);
+        isOffTopic =
+          msgTokens.size >= 2 && !hasOverlap(msgTokens, anchorTokens, anchorPrefixes);
+      }
+      if (isOffTopic) {
         detourCounter += 1;
         const detourId = `node-detour-${detourCounter}`;
         const parentId = openFrontier[0] ?? "node-start";
@@ -359,25 +388,27 @@ export function buildStarterLearningMap(graph: GraphDefinition): LearningMap {
     });
   }
 
-  // BFS topological depth from all zero in-degree roots (or first node fallback).
+  // Kahn topological longest-path depth in O(V + E) from all zero in-degree roots.
+  const remainingInDegree = new Map<string, number>(inDegree);
   const depthById = new Map<string, number>();
   const queue: string[] = [];
+  const visited = new Set<string>();
+
   for (const node of graph.nodes) {
-    if ((inDegree.get(node.id) ?? 0) === 0) {
+    if ((remainingInDegree.get(node.id) ?? 0) === 0) {
       depthById.set(node.id, 0);
       queue.push(node.id);
     }
   }
-  if (queue.length === 0) {
-    const first = graph.nodes[0]!;
-    depthById.set(first.id, 0);
-    queue.push(first.id);
-  }
 
   let head = 0;
   while (head < queue.length) {
-    const currentId = queue[head]!;
+    const currentId = queue[head];
     head += 1;
+    if (currentId === undefined) {
+      continue;
+    }
+    visited.add(currentId);
     const currentDepth = depthById.get(currentId) ?? 0;
     const neighbors = outgoing.get(currentId) ?? [];
     for (const edge of neighbors) {
@@ -385,15 +416,63 @@ export function buildStarterLearningMap(graph: GraphDefinition): LearningMap {
       const existing = depthById.get(edge.dst);
       if (existing === undefined || nextDepth > existing) {
         depthById.set(edge.dst, nextDepth);
+      }
+      const nextInDegree = (remainingInDegree.get(edge.dst) ?? 0) - 1;
+      remainingInDegree.set(edge.dst, nextInDegree);
+      if (nextInDegree === 0) {
         queue.push(edge.dst);
       }
     }
   }
 
-  // Assign deterministic depth for any disconnected nodes.
-  for (const node of graph.nodes) {
-    if (!depthById.has(node.id)) {
-      depthById.set(node.id, 0);
+  // Bounded single-visit fallback for cyclic components and nodes downstream of cycles.
+  if (visited.size < graph.nodes.length) {
+    const fallbackQueue: string[] = [];
+    const queued = new Set<string>(visited);
+    let fallbackHead = 0;
+
+    const drainFallback = (): void => {
+      while (fallbackHead < fallbackQueue.length) {
+        const currentId = fallbackQueue[fallbackHead];
+        fallbackHead += 1;
+        if (currentId === undefined) {
+          continue;
+        }
+        visited.add(currentId);
+        const currentDepth = depthById.get(currentId) ?? 0;
+        const neighbors = outgoing.get(currentId) ?? [];
+        for (const edge of neighbors) {
+          if (queued.has(edge.dst)) {
+            continue;
+          }
+          const nextDepth = currentDepth + 1;
+          const existing = depthById.get(edge.dst);
+          if (existing === undefined || nextDepth > existing) {
+            depthById.set(edge.dst, nextDepth);
+          }
+          queued.add(edge.dst);
+          fallbackQueue.push(edge.dst);
+        }
+      }
+    };
+
+    // First process cycle entry nodes already reached from acyclic predecessors.
+    for (const node of graph.nodes) {
+      if (!queued.has(node.id) && depthById.has(node.id)) {
+        queued.add(node.id);
+        fallbackQueue.push(node.id);
+      }
+    }
+    drainFallback();
+
+    // Then seed any remaining pure-cycle components in declaration order.
+    for (const node of graph.nodes) {
+      if (!queued.has(node.id)) {
+        depthById.set(node.id, 0);
+        queued.add(node.id);
+        fallbackQueue.push(node.id);
+        drainFallback();
+      }
     }
   }
 

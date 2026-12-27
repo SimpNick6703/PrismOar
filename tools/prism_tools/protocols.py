@@ -168,6 +168,7 @@ CreditPolicyResponseCode = Literal[
     "HOSTED_CREDITS_EXPIRED",
 ]
 ReserveErrorCode = Literal[
+    "INVALID_CREDIT_AMOUNT",
     "HOSTED_CREDITS_DISABLED",
     "HOSTED_CREDITS_EXPIRED",
     "DAILY_CREDIT_LIMIT_REACHED",
@@ -204,7 +205,7 @@ class ReserveResult(TypedDict):
     ok: bool
     exempt: NotRequired[bool]
     reservation_id: NotRequired[str]
-    status_code: NotRequired[Literal[402, 429]]
+    status_code: NotRequired[Literal[400, 402, 429]]
     response_code: NotRequired[ReserveErrorCode]
 
 

@@ -1,4 +1,4 @@
-import type { FormEvent, ReactElement } from "react";
+import { useDeferredValue, useMemo, type FormEvent, type ReactElement } from "react";
 import { computeSplitDiff } from "../../../shared/line-diff.js";
 import { FormField } from "../FormField.js";
 import { PanelHeader } from "../PanelHeader.js";
@@ -31,10 +31,27 @@ export function PromptsTab({
   onOpenDiffViewer,
 }: PromptsTabProps): ReactElement {
   const latestContent = versions[0]?.content_md ?? "";
-  const diffResult = computeSplitDiff(latestContent, draftMd, {
-    hideUnchanged: true,
-    contextLines: 1,
-  });
+  const deferredDraftMd = useDeferredValue(draftMd);
+  const diffPreview = useMemo<string | null>(() => {
+    if (deferredDraftMd === latestContent) {
+      return null;
+    }
+    const diffResult = computeSplitDiff(latestContent, deferredDraftMd, {
+      hideUnchanged: true,
+      contextLines: 1,
+    });
+    return diffResult.rows
+      .filter((r) => r.kind !== "equal" && r.kind !== "collapsed")
+      .slice(0, 20)
+      .map((r) =>
+        r.kind === "add"
+          ? `+ ${r.rightText}`
+          : r.kind === "remove"
+            ? `- ${r.leftText}`
+            : `~ ${r.leftText} -> ${r.rightText}`,
+      )
+      .join("\n");
+  }, [latestContent, deferredDraftMd]);
 
   return (
     <div className="workspace-grid">
@@ -106,23 +123,13 @@ export function PromptsTab({
           <button type="submit" className="btn btn-sm btn-primary">
             Publish New Version
           </button>
-          {draftMd !== latestContent && (
+          {draftMd !== latestContent && diffPreview !== null && (
             <ScrollableRegion
               as="pre"
               className="file-preview"
               label="Draft prompt diff preview"
             >
-              {diffResult.rows
-                .filter((r) => r.kind !== "equal" && r.kind !== "collapsed")
-                .slice(0, 20)
-                .map((r) =>
-                  r.kind === "add"
-                    ? `+ ${r.rightText}`
-                    : r.kind === "remove"
-                      ? `- ${r.leftText}`
-                      : `~ ${r.leftText} -> ${r.rightText}`,
-                )
-                .join("\n")}
+              {diffPreview}
             </ScrollableRegion>
           )}
         </div>

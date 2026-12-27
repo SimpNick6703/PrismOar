@@ -63,7 +63,9 @@ def percent_used(total_used_inr: float, daily_limit_inr: float) -> float:
     """
     if not _is_valid_number(daily_limit_inr) or daily_limit_inr <= 0.0:
         return 100.0
-    if not _is_valid_number(total_used_inr) or total_used_inr <= 0.0:
+    if not _is_valid_number(total_used_inr):
+        return 100.0
+    if total_used_inr <= 0.0:
         return 0.0
     return min(100.0, (float(total_used_inr) / float(daily_limit_inr)) * 100.0)
 
@@ -116,20 +118,29 @@ class InMemoryCreditLedger:
                 "response_code": policy_check.get("response_code", "HOSTED_CREDITS_DISABLED"),
             }
         raw_est = request["estimated_inr"]
-        estimated = max(0.0, float(raw_est)) if _is_valid_number(raw_est) else 0.0
+        if not _is_valid_number(raw_est) or raw_est < 0.0:
+            return {
+                "ok": False,
+                "status_code": 400,
+                "response_code": "INVALID_CREDIT_AMOUNT",
+            }
+        estimated = float(raw_est)
         usage_date = _utc_date_key(policy["now"])
         b_key = self._balance_key(request["user_id"], usage_date)
-        bal = self._balances.get(b_key)
-        if bal is None:
-            bal = _BalanceRecord()
-            self._balances[b_key] = bal
-        if bal.spent_inr + bal.reserved_inr + estimated > policy["daily_limit_inr"]:
+        existing_bal = self._balances.get(b_key)
+        bal = existing_bal if existing_bal is not None else _BalanceRecord()
+        if (
+            not _is_valid_number(bal.spent_inr)
+            or not _is_valid_number(bal.reserved_inr)
+            or bal.spent_inr + bal.reserved_inr + estimated > policy["daily_limit_inr"]
+        ):
             return {
                 "ok": False,
                 "status_code": 429,
                 "response_code": "DAILY_CREDIT_LIMIT_REACHED",
             }
         bal.reserved_inr += estimated
+        self._balances[b_key] = bal
         reservation_id = str(uuid4())
         self._reservations[reservation_id] = _ReservationRecord(
             user_id=request["user_id"],
@@ -140,6 +151,8 @@ class InMemoryCreditLedger:
         return {"ok": True, "exempt": False, "reservation_id": reservation_id}
 
     def settle(self, reservation_id: str, actual_inr: float) -> bool:
+        if not _is_valid_number(actual_inr) or actual_inr < 0.0:
+            return False
         res = self._reservations.get(reservation_id)
         if res is None or res.status != "reserved":
             return False
@@ -147,8 +160,7 @@ class InMemoryCreditLedger:
         bal = self._balances.get(self._balance_key(res.user_id, res.usage_date))
         if bal is not None:
             bal.reserved_inr = max(0.0, bal.reserved_inr - res.estimated_inr)
-            if _is_valid_number(actual_inr):
-                bal.spent_inr += max(0.0, float(actual_inr))
+            bal.spent_inr += float(actual_inr)
         return True
 
     def release(self, reservation_id: str) -> bool:
