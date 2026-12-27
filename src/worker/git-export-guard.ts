@@ -1,8 +1,11 @@
+import {
+  CONTROL_CHAR_PATTERN,
+  countLines,
+  SAFE_SEGMENT_PATTERN,
+} from "../shared/cartridge-schema.js";
 import { sha256Hex } from "./crypto.js";
 
 const ALLOWED_EXTENSIONS = new Set<string>([".md", ".json", ".txt", ".log", ".diff"]);
-const SAFE_SEGMENT_PATTERN = /^[A-Za-z0-9._-]+$/;
-const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
 const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:/;
 const MAX_FILES_PER_EXPORT = 20;
 const MAX_LINES_PER_FILE = 500;
@@ -161,7 +164,7 @@ export function validateExportFiles(files: readonly ExportFileEntry[]): ExportVa
       };
     }
 
-    const lineCount = file.content.split(/\r?\n/).length;
+    const lineCount = countLines(file.content);
     const byteLength = TEXT_ENCODER.encode(file.content).byteLength;
     totalBytes += byteLength;
 
@@ -183,7 +186,7 @@ export function validateExportFiles(files: readonly ExportFileEntry[]): ExportVa
 export async function computeCanonicalExportHash(files: readonly ExportFileEntry[]): Promise<string> {
   const sorted = files
     .map((f) => ({ path: f.path.trim(), content: f.content }))
-    .sort((a, b) => a.path.localeCompare(b.path));
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const canonical = sorted.map((f) => `${f.path}\n${f.content.length}\n${f.content}`).join("\n---\n");
   return sha256Hex(canonical);
 }

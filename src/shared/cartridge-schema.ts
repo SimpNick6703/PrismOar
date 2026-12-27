@@ -60,9 +60,9 @@ export const LIMITS = {
   maxExportLines: 2_000,
 } as const;
 
-const SAFE_SEGMENT_PATTERN = /^[A-Za-z0-9._-]+$/;
+export const SAFE_SEGMENT_PATTERN = /^[A-Za-z0-9._-]+$/;
 const BLANK_ONLY_PATTERN = /^[\s\ufeff]*$/;
-const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+export const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 const UTF8_ENCODER = new TextEncoder();
 
 function isBlankText(value: string): boolean {

@@ -285,6 +285,145 @@ describe("workspace Git export hardening", () => {
       testDb.close();
     }
   });
+
+  it("rejects non-array or mixed malformed body.files with 400 INVALID_PAYLOAD and inserts 0 rows", async () => {
+    const testDb = createSqliteD1Harness();
+    try {
+      const auth = await seedAuthenticatedUser(testDb);
+      const now = Date.now();
+      testDb.sqlite
+        .prepare(
+          `INSERT INTO threads (id, user_id, title, title_source, mode, last_activity_at, expires_at, created_at)
+           VALUES ('thr_malformed', ?, 'Malformed Files Thread', 'manual', 'guided_chat', ?, ?, ?)`,
+        )
+        .run(auth.userId, now, now + 86_400_000, now);
+
+      const malformedPayloads: readonly unknown[] = [
+        { files: "not-an-array" },
+        {},
+        {
+          files: [
+            { path: "notes/valid.md", content: "# Valid\n" },
+            { path: "notes/missing-content.md" },
+          ],
+        },
+        {
+          files: [
+            { path: "notes/valid.md", content: "# Valid\n" },
+            { path: 123, content: "numeric path" },
+          ],
+        },
+        {
+          files: [
+            { path: "notes/valid.md", content: "# Valid\n" },
+            null,
+          ],
+        },
+      ];
+
+      for (const payload of malformedPayloads) {
+        const res = await worker.fetch(
+          authedRequest(auth, "POST", "/api/threads/thr_malformed/export-git/prepare", payload),
+          auth.env,
+        );
+        expect(res.status, `expected 400 for ${JSON.stringify(payload)}`).toBe(400);
+        const json = (await res.json()) as { success: boolean; responseCode: string };
+        expect(json.success).toBe(false);
+        expect(json.responseCode).toBe("INVALID_PAYLOAD");
+      }
+
+      const countRow = testDb.sqlite
+        .prepare(`SELECT COUNT(*) AS cnt FROM exported_repos`)
+        .get() as { cnt: number };
+      expect(countRow.cnt).toBe(0);
+    } finally {
+      testDb.close();
+    }
+  });
+
+  it("rejects expired exported_repos rows and rolls back atomically when PATCH /export-git/head fails mid-batch", async () => {
+    const testDb = createSqliteD1Harness();
+    try {
+      const auth = await seedAuthenticatedUser(testDb);
+      const now = Date.now();
+      testDb.sqlite
+        .prepare(
+          `INSERT INTO threads (id, user_id, title, title_source, mode, last_export_hash, last_activity_at, expires_at, created_at)
+           VALUES ('thr_atomic', ?, 'Atomic Thread', 'manual', 'guided_chat', 'original_hash', ?, ?, ?)`,
+        )
+        .run(auth.userId, now, now + 86_400_000, now);
+
+      // 1. Expired pending_push row must return 404 EXPORT_NOT_FOUND without mutating state.
+      testDb.sqlite
+        .prepare(
+          `INSERT INTO exported_repos (repo_name, user_id, thread_id, branch, content_sha256, status, created_at, expires_at)
+           VALUES ('expired-repo', ?, 'thr_atomic', 'main', 'expired_content_hash', 'pending_push', ?, ?)`,
+        )
+        .run(auth.userId, now - 120_000, now - 60_000);
+
+      const expiredRes = await worker.fetch(
+        authedRequest(auth, "PATCH", "/api/threads/thr_atomic/export-git/head", {
+          repoName: "expired-repo",
+          headSha: "1111111111111111111111111111111111111111",
+          contentSha256: "expired_content_hash",
+        }),
+        auth.env,
+      );
+      expect(expiredRes.status).toBe(404);
+      const expiredJson = (await expiredRes.json()) as { responseCode: string };
+      expect(expiredJson.responseCode).toBe("EXPORT_NOT_FOUND");
+
+      const expiredRow = testDb.sqlite
+        .prepare(`SELECT status, head_sha FROM exported_repos WHERE repo_name = 'expired-repo'`)
+        .get() as { status: string; head_sha: string | null };
+      expect(expiredRow.status).toBe("pending_push");
+      expect(expiredRow.head_sha).toBeNull();
+
+      const threadAfterExpired = testDb.sqlite
+        .prepare(`SELECT last_export_hash FROM threads WHERE id = 'thr_atomic'`)
+        .get() as { last_export_hash: string };
+      expect(threadAfterExpired.last_export_hash).toBe("original_hash");
+
+      // 2. Unexpired pending_push row rolls back atomically if threads update fails mid-batch.
+      testDb.sqlite
+        .prepare(
+          `INSERT INTO exported_repos (repo_name, user_id, thread_id, branch, content_sha256, status, created_at, expires_at)
+           VALUES ('atomic-repo', ?, 'thr_atomic', 'main', 'atomic_content_hash', 'pending_push', ?, ?)`,
+        )
+        .run(auth.userId, now, now + 86_400_000);
+
+      testDb.sqlite.exec(`
+        CREATE TRIGGER fail_threads_update_once
+        BEFORE UPDATE ON threads
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated threads update failure');
+        END;
+      `);
+
+      const batchFailRes = await worker.fetch(
+        authedRequest(auth, "PATCH", "/api/threads/thr_atomic/export-git/head", {
+          repoName: "atomic-repo",
+          headSha: "2222222222222222222222222222222222222222",
+          contentSha256: "atomic_content_hash",
+        }),
+        auth.env,
+      );
+      expect(batchFailRes.status).toBe(500);
+
+      const repoAfterFail = testDb.sqlite
+        .prepare(`SELECT status, head_sha FROM exported_repos WHERE repo_name = 'atomic-repo'`)
+        .get() as { status: string; head_sha: string | null };
+      expect(repoAfterFail.status).toBe("pending_push");
+      expect(repoAfterFail.head_sha).toBeNull();
+
+      const threadAfterFail = testDb.sqlite
+        .prepare(`SELECT last_export_hash FROM threads WHERE id = 'thr_atomic'`)
+        .get() as { last_export_hash: string };
+      expect(threadAfterFail.last_export_hash).toBe("original_hash");
+    } finally {
+      testDb.close();
+    }
+  });
 });
 
 describe("workspace thread expiry enforcement", () => {

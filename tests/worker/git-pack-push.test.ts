@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   buildInitialCommitReceivePack,
+  encodeZlibStored,
+  parsePktLineLines,
   pushInitialCommitToArtifacts,
 } from "../../src/worker/git-pack-push.js";
 
@@ -132,7 +134,7 @@ describe("Git Smart HTTP packfile builder and pusher", () => {
     expect(res.commitSha).toMatch(/^[0-9a-f]{40}$/);
 
     const failFetch = vi.fn<typeof fetch>(async () =>
-      new Response("000eunpack ok\n0022ng refs/heads/main rejected\n0000", { status: 200 }),
+      new Response("000eunpack ok\n0020ng refs/heads/main rejected\n0000", { status: 200 }),
     );
     await expect(
       pushInitialCommitToArtifacts(
@@ -147,5 +149,226 @@ describe("Git Smart HTTP packfile builder and pusher", () => {
         failFetch,
       ),
     ).rejects.toThrow(/rejected/i);
+  });
+
+  it("deduplicates identical blobs, empty files, and identical subtrees for git index-pack --strict", async () => {
+    const packed = await buildInitialCommitReceivePack({
+      files: [
+        { path: "dup-a.md", content: "identical content\n" },
+        { path: "dup-b.md", content: "identical content\n" },
+        { path: "empty-a.txt", content: "" },
+        { path: "empty-b.txt", content: "" },
+        { path: "dir-a/nested/same.md", content: "subtree content\n" },
+        { path: "dir-b/nested/same.md", content: "subtree content\n" },
+        { path: "deep/x/nested/same.md", content: "subtree content\n" },
+      ],
+      branch: "main",
+      message: "Deduplicated objects",
+      timestampSec: 1_700_000_000,
+    });
+
+    // Packfile header object count is at bytes 8..11 (big-endian uint32).
+    // Unique objects:
+    // - 3 unique blobs ("identical content\n", "", "subtree content\n")
+    // - 1 shared "nested" tree, 1 shared "dir-a"/"dir-b"/"x" tree, 1 "deep" tree, 1 root tree = 4 trees
+    // - 1 commit
+    // Total = 8 unique objects (instead of 7 blobs + 6 trees + 1 commit = 14).
+    const objectCount = new DataView(
+      packed.packfile.buffer,
+      packed.packfile.byteOffset + 8,
+      4,
+    ).getUint32(0, false);
+    expect(objectCount).toBe(8);
+
+    const dir = mkdtempSync(join(tmpdir(), "prismoar-pack-dedup-"));
+    try {
+      execFileSync("git", ["init", "--bare", dir]);
+      execFileSync("git", ["-C", dir, "index-pack", "--strict", "--stdin"], {
+        input: Buffer.from(packed.packfile),
+      });
+      const treeOut = execFileSync("git", ["-C", dir, "ls-tree", "-r", "--name-only", packed.commitSha], {
+        encoding: "utf8",
+      });
+      expect(treeOut.trim().split("\n").sort()).toEqual([
+        "deep/x/nested/same.md",
+        "dir-a/nested/same.md",
+        "dir-b/nested/same.md",
+        "dup-a.md",
+        "dup-b.md",
+        "empty-a.txt",
+        "empty-b.txt",
+      ]);
+      const emptyContent = execFileSync("git", ["-C", dir, "show", `${packed.commitSha}:empty-a.txt`], {
+        encoding: "utf8",
+      });
+      expect(emptyContent).toBe("");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("encodes 0-byte, 65535-byte, 65536-byte, and 20-file exports with valid RFC 1950 stored blocks", async () => {
+    const content65535 = "a".repeat(65_535);
+    const content65536 = `${"b".repeat(65_535)}Z`;
+
+    const packedBoundary = await buildInitialCommitReceivePack({
+      files: [
+        { path: "empty.txt", content: "" },
+        { path: "exact-block.txt", content: content65535 },
+        { path: "two-blocks.txt", content: content65536 },
+      ],
+      branch: "main",
+      message: "Stored block boundaries",
+      timestampSec: 1_700_000_000,
+    });
+
+    const boundaryDir = mkdtempSync(join(tmpdir(), "prismoar-pack-stored-"));
+    try {
+      execFileSync("git", ["init", "--bare", boundaryDir]);
+      execFileSync("git", ["-C", boundaryDir, "index-pack", "--strict", "--stdin"], {
+        input: Buffer.from(packedBoundary.packfile),
+      });
+      expect(
+        execFileSync("git", ["-C", boundaryDir, "show", `${packedBoundary.commitSha}:empty.txt`], {
+          encoding: "utf8",
+        }),
+      ).toBe("");
+      expect(
+        execFileSync("git", ["-C", boundaryDir, "show", `${packedBoundary.commitSha}:exact-block.txt`], {
+          encoding: "utf8",
+        }),
+      ).toBe(content65535);
+      expect(
+        execFileSync("git", ["-C", boundaryDir, "show", `${packedBoundary.commitSha}:two-blocks.txt`], {
+          encoding: "utf8",
+        }),
+      ).toBe(content65536);
+    } finally {
+      rmSync(boundaryDir, { recursive: true, force: true });
+    }
+
+    // Verify 20-file export (near 240 KiB total) produces a valid strict packfile.
+    const twentyFiles = Array.from({ length: 20 }, (_, idx) => ({
+      path: `notes/file-${String(idx).padStart(2, "0")}.md`,
+      content: `# File ${idx}\n${"line content ".repeat(900)}\n`,
+    }));
+    const packedTwenty = await buildInitialCommitReceivePack({
+      files: twentyFiles,
+      branch: "main",
+      message: "Twenty files export",
+      timestampSec: 1_700_000_000,
+    });
+
+    const twentyDir = mkdtempSync(join(tmpdir(), "prismoar-pack-twenty-"));
+    try {
+      execFileSync("git", ["init", "--bare", twentyDir]);
+      execFileSync("git", ["-C", twentyDir, "index-pack", "--strict", "--stdin"], {
+        input: Buffer.from(packedTwenty.packfile),
+      });
+      const filesOut = execFileSync("git", ["-C", twentyDir, "ls-tree", "-r", "--name-only", packedTwenty.commitSha], {
+        encoding: "utf8",
+      });
+      expect(filesOut.trim().split("\n").length).toBe(20);
+    } finally {
+      rmSync(twentyDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces strict pkt-line parsing and bounds receive-pack response reads", async () => {
+    const baseParams = {
+      remoteUrl: "https://git.artifacts.cloudflare.net/default/repo-1.git",
+      writeToken: "write_tok_123",
+      branch: "main",
+      files: [{ path: "README.md", content: "# Hello" }],
+      message: "Initial snapshot",
+      timestampSec: 1_700_000_000,
+    };
+
+    // Prefix-mismatched branch ref must NOT be accepted as ok refs/heads/main.
+    const mismatchedBranchFetch = vi.fn<typeof fetch>(async () =>
+      new Response("000eunpack ok\n001dok refs/heads/main-other\n0000", { status: 200 }),
+    );
+    await expect(pushInitialCommitToArtifacts(baseParams, mismatchedBranchFetch)).rejects.toThrow(
+      /did not confirm branch update/i,
+    );
+
+    // Malformed pkt-line length header must be rejected.
+    const malformedPktFetch = vi.fn<typeof fetch>(async () =>
+      new Response("zzzzunpack ok\nok refs/heads/main\n", { status: 200 }),
+    );
+    await expect(pushInitialCommitToArtifacts(baseParams, malformedPktFetch)).rejects.toThrow(
+      /pkt-line/i,
+    );
+
+    // Truncated pkt-line payload must be rejected.
+    const truncatedPktFetch = vi.fn<typeof fetch>(async () =>
+      new Response("000eunpack ok\n00ffok refs/heads/main\n", { status: 200 }),
+    );
+    await expect(pushInitialCommitToArtifacts(baseParams, truncatedPktFetch)).rejects.toThrow(
+      /pkt-line/i,
+    );
+
+    // CRLF line endings in valid pkt-line frames are accepted.
+    const crlfFetch = vi.fn<typeof fetch>(async () =>
+      new Response("000funpack ok\r\n0018ok refs/heads/main\r\n0000", { status: 200 }),
+    );
+    const crlfRes = await pushInitialCommitToArtifacts(baseParams, crlfFetch);
+    expect(crlfRes.commitSha).toMatch(/^[0-9a-f]{40}$/);
+
+    // Oversized upstream response (> 64 KiB) is aborted and cancels the stream.
+    let cancelled = false;
+    const oversizedFetch = vi.fn<typeof fetch>(async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.enqueue(new Uint8Array(32 * 1024).fill(0x30));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(stream, { status: 200 });
+    });
+    await expect(pushInitialCommitToArtifacts(baseParams, oversizedFetch)).rejects.toThrow(
+      /exceeded/i,
+    );
+    expect(cancelled).toBe(true);
+
+    // Synthetic response with null body falls back to bounded arrayBuffer read.
+    const nullBodyResponse = {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      body: null,
+      arrayBuffer: async () =>
+        new TextEncoder().encode("000eunpack ok\n0017ok refs/heads/main\n0000").buffer,
+    } as unknown as Response;
+    const nullBodyFetch = vi.fn<typeof fetch>(async () => nullBodyResponse);
+    const nullBodyRes = await pushInitialCommitToArtifacts(baseParams, nullBodyFetch);
+    expect(nullBodyRes.commitSha).toMatch(/^[0-9a-f]{40}$/);
+
+    // Invalid reserved pkt-line length (< 4 and non-zero) is rejected.
+    expect(() => parsePktLineLines(new TextEncoder().encode("0003"))).toThrow(/pkt-line/i);
+  });
+
+  it("round-trips RFC 1950 stored blocks through DecompressionStream('deflate') across block boundaries", async () => {
+    const emptyEncoded = encodeZlibStored(new Uint8Array(0));
+    expect(Array.from(emptyEncoded)).toEqual([
+      0x78, 0x01, 0x01, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01,
+    ]);
+
+    const testSizes = [0, 1, 65_535, 65_536];
+    for (const size of testSizes) {
+      const input = new Uint8Array(size);
+      for (let i = 0; i < size; i += 1) {
+        input[i] = (i * 31 + 7) & 0xff;
+      }
+      const encoded = encodeZlibStored(input);
+      const decompressedStream = new Blob([encoded])
+        .stream()
+        .pipeThrough(new DecompressionStream("deflate"));
+      const roundTripped = new Uint8Array(await new Response(decompressedStream).arrayBuffer());
+      expect(roundTripped.byteLength).toBe(input.byteLength);
+      expect(roundTripped).toEqual(input);
+    }
   });
 });
