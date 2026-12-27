@@ -26,11 +26,11 @@ import {
   parseThreadSummary,
   parseThreadUpdatedResult,
   parseTranscriptSearchHits,
-  parseTurnResponse,
   type CreditsSummary,
   type ThreadCompactionSummary,
   type ThreadSummary,
 } from "./parsers.js";
+import { streamWorkspaceTurn } from "./turn-stream.js";
 import type { WorkspacePrefetch } from "./workspace-prefetch.js";
 
 /**
@@ -371,6 +371,7 @@ export function useThreadActions({
       setSending(true);
       setWorkspaceError(null);
       let optimisticId: string | null = null;
+      let liveAssistantId: string | null = null;
       let targetThreadId = activeThreadIdRef.current;
 
       try {
@@ -408,56 +409,116 @@ export function useThreadActions({
         ]);
         const chosenMeta = models.find((m) => m.id === selectedModel);
         const activeNode = learningMap.nodes.find((n) => n.id === selectedNodeId);
-        const turnRes = await apiFetch(`/api/threads/${boundThreadId}/turn`, parseTurnResponse, {
-          method: "POST",
-          body: JSON.stringify({
+        let assistantMsgId = `a-stream-${now}`;
+        let insertedAssistantBubble = false;
+
+        const streamResult = await streamWorkspaceTurn(
+          boundThreadId,
+          {
             message: trimmed,
             model: selectedModel,
             contextLength: chosenMeta?.contextLength ?? 128000,
             activeNodeContext: `${activeNode?.kind ?? "start"}: ${activeNode?.label ?? activeTopicTitle}`,
-          }),
-        });
+          },
+          {
+            onStart: (start) => {
+              if (!mountedRef.current || activeThreadIdRef.current !== boundThreadId) {
+                return;
+              }
+              setLastRequestId(start.requestId);
+              assistantMsgId = start.assistantMessageId;
+              liveAssistantId = assistantMsgId;
+              insertedAssistantBubble = true;
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: assistantMsgId,
+                  role: "assistant",
+                  text: "",
+                  createdAtMs: Date.now(),
+                },
+              ]);
+            },
+            onDelta: (deltaText) => {
+              if (!mountedRef.current || activeThreadIdRef.current !== boundThreadId) {
+                return;
+              }
+              if (!insertedAssistantBubble) {
+                insertedAssistantBubble = true;
+                liveAssistantId = assistantMsgId;
+                setMessages((prev) => [
+                  ...prev,
+                  {
+                    id: assistantMsgId,
+                    role: "assistant",
+                    text: deltaText,
+                    createdAtMs: Date.now(),
+                  },
+                ]);
+                return;
+              }
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsgId ? { ...m, text: `${m.text}${deltaText}` } : m,
+                ),
+              );
+            },
+          },
+        );
 
         const stillSameThread = mountedRef.current && activeThreadIdRef.current === boundThreadId;
         if (stillSameThread) {
-          setLastRequestId(turnRes.envelope?.requestId ?? null);
+          setLastRequestId(streamResult.requestId);
         }
 
         let succeeded = false;
-        if (turnRes.ok && turnRes.envelope?.data) {
+        if (streamResult.kind === "completed") {
           // Clear optimisticId immediately once the turn commits so background steps never roll it back.
           optimisticId = null;
-          const nextTitle = turnRes.envelope.data.title;
+          liveAssistantId = null;
+          const nextTitle = streamResult.data.title;
           setThreads((prev) =>
             prev.map((t) => (t.id === boundThreadId ? { ...t, title: nextTitle } : t)),
           );
           if (stillSameThread) {
-            const assistant = turnRes.envelope.data.assistantMessage;
-            const decision = turnRes.envelope.data.decision ?? null;
+            const assistant = streamResult.data.assistantMessage;
+            const decision = streamResult.data.decision ?? null;
             const classifiedOffTopic =
               decision !== null
                 ? decision.route === "detour" || decision.offTopicProb >= 0.65
                 : undefined;
-            setMessages((prev) => [
-              ...prev.map((m) =>
+            const finalizedAssistant: WorkspaceMessage = {
+              id: assistant.id,
+              role: "assistant",
+              text: assistant.contentText,
+              createdAtMs: assistant.createdAt,
+              ...(decision !== null ? { prismDecision: decision } : {}),
+            };
+            setMessages((prev) => {
+              const updatedUser = prev.map((m) =>
                 m.id === currentOptimisticId && classifiedOffTopic !== undefined
                   ? { ...m, offTopic: classifiedOffTopic }
                   : m,
-              ),
-              {
-                id: assistant.id,
-                role: "assistant",
-                text: assistant.contentText,
-                createdAtMs: assistant.createdAt,
-                ...(decision !== null ? { prismDecision: decision } : {}),
-              },
-            ]);
+              );
+              const hasLive = updatedUser.some((m) => m.id === assistantMsgId);
+              if (hasLive) {
+                return updatedUser.map((m) =>
+                  m.id === assistantMsgId ? finalizedAssistant : m,
+                );
+              }
+              return [...updatedUser, finalizedAssistant];
+            });
             setActiveTopicTitle(nextTitle);
           }
           succeeded = true;
         } else if (stillSameThread) {
-          setMessages((prev) => rollbackFailedMessage(prev, currentOptimisticId));
-          setWorkspaceError(turnRes.envelope?.message ?? "Turn failed. Please try again.");
+          setMessages((prev) => {
+            const withoutUser = rollbackFailedMessage(prev, currentOptimisticId);
+            return insertedAssistantBubble
+              ? rollbackFailedMessage(withoutUser, assistantMsgId)
+              : withoutUser;
+          });
+          setWorkspaceError(streamResult.message);
         }
 
         void refreshCreditsRef.current?.();
@@ -468,8 +529,14 @@ export function useThreadActions({
           optimisticId !== null &&
           activeThreadIdRef.current === targetThreadId
         ) {
-          const failedId = optimisticId;
-          setMessages((prev) => rollbackFailedMessage(prev, failedId));
+          const failedUserId = optimisticId;
+          const failedAssistantId = liveAssistantId;
+          setMessages((prev) => {
+            const withoutUser = rollbackFailedMessage(prev, failedUserId);
+            return failedAssistantId !== null
+              ? rollbackFailedMessage(withoutUser, failedAssistantId)
+              : withoutUser;
+          });
         }
         if (mountedRef.current && activeThreadIdRef.current === targetThreadId) {
           setWorkspaceError(formatSubmitError(err, "Network error while sending message."));

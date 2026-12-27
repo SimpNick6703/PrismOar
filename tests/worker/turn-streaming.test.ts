@@ -1,0 +1,529 @@
+import { readFileSync } from "node:fs";
+import type { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { sha256Hex } from "../../src/worker/crypto.js";
+import type { AppEnv } from "../../src/worker/env.js";
+import worker from "../../src/worker/index.js";
+import { streamChatCompletion } from "../../src/worker/providers/ai/openai-compat.js";
+import { createSqliteD1Harness } from "./helpers/sqlite-d1.js";
+
+const BASE_URL = "https://prismoar.example.com";
+const SEED_SQL = readFileSync(new URL("../../migrations/0002_seed_config.sql", import.meta.url), "utf8");
+
+interface SseEvent {
+  readonly event: string;
+  readonly data: Record<string, unknown>;
+}
+
+function parseSseBody(raw: string): SseEvent[] {
+  const events: SseEvent[] = [];
+  for (const block of raw.replace(/\r\n/g, "\n").split("\n\n")) {
+    let eventName = "message";
+    const dataLines: string[] = [];
+    for (const line of block.split("\n")) {
+      if (line.length === 0 || line.startsWith(":")) {
+        continue;
+      }
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length > 0) {
+      events.push({
+        event: eventName,
+        data: JSON.parse(dataLines.join("\n")) as Record<string, unknown>,
+      });
+    }
+  }
+  return events;
+}
+
+function createByteStream(chunks: readonly Uint8Array[]): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(chunk);
+      }
+      controller.close();
+    },
+  });
+}
+
+function splitUtf8Chunks(text: string, splitPoints: readonly number[]): Uint8Array[] {
+  const bytes = new TextEncoder().encode(text);
+  const chunks: Uint8Array[] = [];
+  let cursor = 0;
+  for (const point of splitPoints) {
+    if (point > cursor && point < bytes.byteLength) {
+      chunks.push(bytes.slice(cursor, point));
+      cursor = point;
+    }
+  }
+  chunks.push(bytes.slice(cursor));
+  return chunks;
+}
+
+async function createStreamHarness(overrides: Partial<AppEnv> = {}): Promise<{
+  readonly sqlite: DatabaseSync;
+  readonly env: AppEnv;
+  readonly userId: string;
+  readonly threadId: string;
+  readonly cookieHeader: string;
+  readonly csrfToken: string;
+}> {
+  const { sqlite, db } = createSqliteD1Harness();
+  sqlite.exec(SEED_SQL);
+
+  const now = Date.now();
+  const userId = "usr_stream_1";
+  const threadId = "thr_stream_1";
+  const rawSession = "session_token_stream_test";
+  const rawCsrf = "csrf_token_stream_test";
+  const sessionHash = await sha256Hex(rawSession);
+  const csrfHash = await sha256Hex(rawCsrf);
+
+  sqlite
+    .prepare(`INSERT INTO users (id, display_name, created_at, updated_at) VALUES (?, ?, ?, ?)`)
+    .run(userId, "Stream Tester", now, now);
+  sqlite
+    .prepare(
+      `INSERT INTO sessions (token_hash, user_id, csrf_hash, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    )
+    .run(sessionHash, userId, csrfHash, now + 86_400_000, now);
+  sqlite
+    .prepare(
+      `INSERT INTO threads (id, user_id, title, title_source, mode, last_activity_at, expires_at, created_at)
+       VALUES (?, ?, 'SQLite WAL Basics', 'manual', 'guided_chat', ?, ?, ?)`,
+    )
+    .run(threadId, userId, now, now + 86_400_000, now);
+  sqlite
+    .prepare(
+      `INSERT INTO user_preferences (user_id, moderation_opt_out, updated_at)
+       VALUES (?, 1, ?)`,
+    )
+    .run(userId, now);
+  sqlite
+    .prepare(
+      `INSERT OR REPLACE INTO app_settings (key, value_json, updated_at)
+       VALUES ('credits.daily_limit_inr', '25', ?),
+              ('credits.expires_at', '"2099-01-01T00:00:00Z"', ?)`,
+    )
+    .run(now, now);
+
+  return {
+    sqlite,
+    env: {
+      DB: db,
+      APP_ORIGIN: BASE_URL,
+      HOSTED_AI_BASE_URL: "https://api.sarvam.ai/v2",
+      SARVAM_API_KEY: "hosted-stream-key",
+      ...overrides,
+    },
+    userId,
+    threadId,
+    cookieHeader: `__Host-session=${rawSession}; __Host-csrf=${rawCsrf}`,
+    csrfToken: rawCsrf,
+  };
+}
+
+function makeWaitUntilCtx(): { readonly ctx: ExecutionContext; readonly flush: () => Promise<void> } {
+  const pending: Promise<unknown>[] = [];
+  const ctx = {
+    waitUntil(promise: Promise<unknown>) {
+      pending.push(promise);
+    },
+    passThroughOnException() {
+      // No-op in unit test context.
+    },
+  } as unknown as ExecutionContext;
+  return {
+    ctx,
+    async flush() {
+      await Promise.allSettled(pending);
+    },
+  };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("streamChatCompletion", () => {
+  it("streams SSE deltas across CRLF, keepalives, split UTF-8, choices: [] usage, and [DONE]", async () => {
+    const sseText = [
+      ": keepalive",
+      'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"Hello "}}]}',
+      'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"नमस्ते"},"finish_reason":"stop"}]}',
+      'data: {"model":"sarvam-105b","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}}',
+      "data: [DONE]",
+      "",
+    ].join("\r\n\r\n");
+
+    const hindiIdx = new TextEncoder().encode(sseText).indexOf(0xe0);
+    expect(hindiIdx).toBeGreaterThan(0);
+
+    const chunks = splitUtf8Chunks(sseText, [18, hindiIdx + 1, hindiIdx + 4, hindiIdx + 25]);
+    const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
+      const reqBody = JSON.parse(String(init?.body ?? "{}")) as {
+        stream?: boolean;
+        stream_options?: { include_usage?: boolean };
+      };
+      expect(reqBody.stream).toBe(true);
+      expect(reqBody.stream_options?.include_usage).toBe(true);
+      return new Response(createByteStream(chunks), {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+      });
+    });
+
+    const deltas: string[] = [];
+    const result = await streamChatCompletion(
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "sk-test" },
+      { model: "sarvam-105b", messages: [{ role: "user", content: "Hi" }] },
+      (delta) => {
+        deltas.push(delta);
+      },
+      fetchMock,
+    );
+
+    expect(deltas).toEqual(["Hello ", "नमस्ते"]);
+    expect(result).toEqual({
+      model: "sarvam-105b",
+      content: "Hello नमस्ते",
+      finishReason: "stop",
+      usage: { promptTokens: 12, completionTokens: 8, totalTokens: 20 },
+    });
+  });
+
+  it("isolates UTF-8 decoder state across concurrent streams", async () => {
+    const payloadA = 'data: {"choices":[{"delta":{"content":"नम"}}]}\n\ndata: [DONE]\n\n';
+    const payloadB = 'data: {"choices":[{"delta":{"content":"कख"}}]}\n\ndata: [DONE]\n\n';
+    const bytesA = new TextEncoder().encode(payloadA);
+    const bytesB = new TextEncoder().encode(payloadB);
+    const startA = bytesA.indexOf(0xe0);
+    const startB = bytesB.indexOf(0xe0);
+
+    const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
+      const isA = String(init?.body ?? "").includes("stream-a");
+      const bytes = isA ? bytesA : bytesB;
+      const split = isA ? startA + 1 : startB + 2;
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(bytes.slice(0, split));
+          await new Promise((resolve) => setTimeout(resolve, isA ? 15 : 5));
+          controller.enqueue(bytes.slice(split));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    });
+
+    const [resA, resB] = await Promise.all([
+      streamChatCompletion(
+        { baseUrl: "https://api.sarvam.ai/v2", apiKey: "k" },
+        { model: "sarvam-105b", messages: [{ role: "user", content: "stream-a" }] },
+        () => {},
+        fetchMock,
+      ),
+      streamChatCompletion(
+        { baseUrl: "https://api.sarvam.ai/v2", apiKey: "k" },
+        { model: "sarvam-105b", messages: [{ role: "user", content: "stream-b" }] },
+        () => {},
+        fetchMock,
+      ),
+    ]);
+
+    expect(resA.content).toBe("नम");
+    expect(resB.content).toBe("कख");
+  });
+
+  it("falls back cleanly when upstream replies with application/json 200", async () => {
+    const fetchMock = vi.fn<typeof fetch>(
+      async () =>
+        new Response(
+          JSON.stringify({
+            model: "sarvam-105b",
+            choices: [{ message: { content: "Buffered answer" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    );
+    const deltas: string[] = [];
+    const result = await streamChatCompletion(
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "sk-test" },
+      { model: "sarvam-105b", messages: [{ role: "user", content: "Hi" }] },
+      (delta) => {
+        deltas.push(delta);
+      },
+      fetchMock,
+    );
+    expect(deltas).toEqual(["Buffered answer"]);
+    expect(result.content).toBe("Buffered answer");
+    expect(result.usage.totalTokens).toBe(8);
+  });
+
+  it("throws when upstream returns non-200 status", async () => {
+    const fetchMock = vi.fn<typeof fetch>(
+      async () => new Response("nope", { status: 503 }),
+    );
+    await expect(
+      streamChatCompletion(
+        { baseUrl: "https://api.sarvam.ai/v2", apiKey: "sk-test" },
+        { model: "sarvam-105b", messages: [{ role: "user", content: "Hi" }] },
+        () => {},
+        fetchMock,
+      ),
+    ).rejects.toThrow("status 503");
+  });
+});
+
+describe("POST /api/threads/:id/turn SSE streaming", () => {
+  it("streams start, delta, and done events, runs Prism in parallel, persists D1, and settles credits", async () => {
+    const harness = await createStreamHarness({
+      PRISM_BASE_URL: "https://prism.sarvam.ai",
+    });
+    const now = Date.now();
+    harness.sqlite
+      .prepare(
+        `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
+         VALUES ('msg_prev_1', ?, 'user', 'Prior question', 4, ?),
+                ('msg_prev_2', ?, 'assistant', 'Prior reply', 4, ?)`,
+      )
+      .run(harness.threadId, now - 2000, harness.threadId, now - 1000);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("prism.sarvam.ai")) {
+        expect(new Headers(init?.headers).get("api-subscription-key")).toBe("hosted-stream-key");
+        return new Response(
+          JSON.stringify({
+            model: "sarvam-prism",
+            answers: {
+              route: {
+                choice: "detour",
+                confidence: 0.91,
+                probabilities: { on_topic: 0.05, detour: 0.91, clarify: 0.04 },
+              },
+              off_topic: {
+                noul: 0.88,
+              },
+            },
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      const reqBody = JSON.parse(String(init?.body ?? "{}")) as { stream?: boolean };
+      expect(reqBody.stream).toBe(true);
+      const sse = [
+        'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"First "}}]}',
+        'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"chunk"},"finish_reason":"stop"}]}',
+        'data: {"model":"sarvam-105b","choices":[],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}}',
+        "data: [DONE]",
+        "",
+      ].join("\n\n");
+      return new Response(createByteStream([new TextEncoder().encode(sse)]), {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    });
+
+    const { ctx, flush } = makeWaitUntilCtx();
+    const res = await worker.fetch(
+      new Request(`${BASE_URL}/api/threads/${harness.threadId}/turn`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          Origin: BASE_URL,
+          Cookie: harness.cookieHeader,
+          "X-CSRF-Token": harness.csrfToken,
+        },
+        body: JSON.stringify({
+          message: "Wait how do laundry detergents work?",
+          model: "sarvam-105b",
+          contextLength: 128000,
+          activeNodeContext: "checkpoint: WAL framing",
+          stream: true,
+        }),
+      }),
+      harness.env,
+      ctx,
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toContain("text/event-stream");
+    expect(res.headers.get("X-Accel-Buffering")).toBe("no");
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+    expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(res.headers.get("X-Request-Id")).toBeTruthy();
+
+    const bodyText = await res.text();
+    await flush();
+
+    const events = parseSseBody(bodyText);
+    expect(events.map((e) => e.event)).toEqual(["start", "delta", "delta", "done"]);
+    expect(events[1]?.data["text"]).toBe("First ");
+    expect(events[2]?.data["text"]).toBe("chunk");
+    const done = events[3]?.data;
+    const assistantMsg = done?.["assistantMessage"] as Record<string, unknown>;
+    expect(assistantMsg["contentText"]).toBe("First chunk");
+    expect((done?.["decision"] as Record<string, unknown>)?.["route"]).toBe("detour");
+
+    const rows = harness.sqlite
+      .prepare(`SELECT role, content_text FROM messages WHERE thread_id = ? ORDER BY created_at ASC, id ASC`)
+      .all(harness.threadId) as Array<{ role: string; content_text: string }>;
+    expect(rows.some((r) => r.role === "assistant" && r.content_text === "First chunk")).toBe(true);
+
+    const reservation = harness.sqlite
+      .prepare(`SELECT status FROM credit_reservations WHERE user_id = ? LIMIT 1`)
+      .get(harness.userId) as { status: string } | undefined;
+    expect(reservation?.status).toBe("settled");
+  });
+
+  it("emits event: error and releases hosted credits when upstream streaming fails", async () => {
+    const harness = await createStreamHarness();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("upstream down", { status: 502 }));
+
+    const { ctx, flush } = makeWaitUntilCtx();
+    const res = await worker.fetch(
+      new Request(`${BASE_URL}/api/threads/${harness.threadId}/turn`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          Origin: BASE_URL,
+          Cookie: harness.cookieHeader,
+          "X-CSRF-Token": harness.csrfToken,
+        },
+        body: JSON.stringify({
+          message: "Explain WAL checkpoints",
+          model: "sarvam-105b",
+          stream: true,
+        }),
+      }),
+      harness.env,
+      ctx,
+    );
+
+    expect(res.status).toBe(200);
+    const events = parseSseBody(await res.text());
+    await flush();
+
+    expect(events[0]?.event).toBe("start");
+    expect(events[events.length - 1]?.event).toBe("error");
+    expect(events[events.length - 1]?.data["responseCode"]).toBe("TURN_UPSTREAM_FAILED");
+
+    const reservation = harness.sqlite
+      .prepare(`SELECT status FROM credit_reservations WHERE user_id = ? LIMIT 1`)
+      .get(harness.userId) as { status: string } | undefined;
+    expect(reservation?.status).toBe("released");
+  });
+
+  it("returns JSON ApiEnvelope for pre-stream 401 and 402 even when Accept: text/event-stream is set", async () => {
+    const harness = await createStreamHarness();
+    const { ctx, flush } = makeWaitUntilCtx();
+
+    const unauthRes = await worker.fetch(
+      new Request(`${BASE_URL}/api/threads/${harness.threadId}/turn`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          Origin: BASE_URL,
+        },
+        body: JSON.stringify({ message: "Hi", model: "sarvam-105b", stream: true }),
+      }),
+      harness.env,
+      ctx,
+    );
+    expect(unauthRes.status).toBe(401);
+    expect(unauthRes.headers.get("Content-Type")).toContain("application/json");
+    const unauthBody = (await unauthRes.json()) as { responseCode: string };
+    expect(unauthBody.responseCode).toBe("UNAUTHENTICATED");
+
+    harness.sqlite
+      .prepare(
+        `UPDATE app_settings SET value_json = '0.1' WHERE key = 'credits.daily_limit_inr'`,
+      )
+      .run();
+
+    const exhaustedRes = await worker.fetch(
+      new Request(`${BASE_URL}/api/threads/${harness.threadId}/turn`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          Origin: BASE_URL,
+          Cookie: harness.cookieHeader,
+          "X-CSRF-Token": harness.csrfToken,
+        },
+        body: JSON.stringify({ message: "Hi", model: "sarvam-105b", stream: true }),
+      }),
+      harness.env,
+      ctx,
+    );
+    await flush();
+
+    expect(exhaustedRes.status).toBe(429);
+    expect(exhaustedRes.headers.get("Content-Type")).toContain("application/json");
+    const logRow = harness.sqlite
+      .prepare(`SELECT response_code FROM request_logs WHERE request_id = ?`)
+      .get(exhaustedRes.headers.get("X-Request-Id") ?? "") as { response_code: string } | undefined;
+    expect(logRow?.response_code).toBe("DAILY_CREDIT_LIMIT_REACHED");
+  });
+
+  it("keeps standard JSON ApiEnvelope when caller omits stream/Accept or supplies Idempotency-Key", async () => {
+    const harness = await createStreamHarness();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          model: "sarvam-105b",
+          choices: [{ message: { content: "Non-stream reply" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const { ctx, flush } = makeWaitUntilCtx();
+    const res = await worker.fetch(
+      new Request(`${BASE_URL}/api/threads/${harness.threadId}/turn`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          "Idempotency-Key": "idem-stream-skip-1",
+          Origin: BASE_URL,
+          Cookie: harness.cookieHeader,
+          "X-CSRF-Token": harness.csrfToken,
+        },
+        body: JSON.stringify({
+          message: "Keep JSON",
+          model: "sarvam-105b",
+          stream: true,
+        }),
+      }),
+      harness.env,
+      ctx,
+    );
+    await flush();
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toContain("application/json");
+    const body = (await res.json()) as {
+      success: boolean;
+      data: { assistantMessage: { contentText: string } };
+    };
+    expect(body.success).toBe(true);
+    expect(body.data.assistantMessage.contentText).toBe("Non-stream reply");
+  });
+});
