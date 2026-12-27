@@ -115,11 +115,11 @@ export interface OAuthProviderConfig {
 ### 4.2 New AI / Moderation / TTS / Observability / Export / Archive Provider
 1. Implement the matching interface under `src/worker/providers/<category>/<name>.ts` (strict types, zero `any`, `AbortController` timeout, redacted errors, `configFields`, `healthCheck()`).
 2. Add a mirrored `Protocol` implementation under `tools/prism_tools/` if it contains testable business/validation logic (zero `Any`).
-3. Register in `src/worker/providers/registry.ts` and select/configure it live from Admin Console.
+3. Register the adapter in `src/worker/providers/auth/registry.ts` (for OAuth providers) or wire it into the corresponding worker module (`src/worker/archive/archive-sink.ts`, `src/worker/observability/otlp-exporter.ts`, or `src/worker/providers/<category>/`) and select/configure it live from Admin Console.
 
 ### 4.3 New Maintenance Job (`MaintenanceJob`)
-1. Implement `{ id, cronExpression, run(ctx): Promise<JobSummary> }` in `src/worker/jobs/<name>.ts`.
-2. Register in `src/worker/jobs/registry.ts`. Both scheduled Crons and Admin Console `"Run Now"` invoke the exact same registry entry.
+1. Implement the bounded maintenance routine in `src/worker/maintenance.ts`.
+2. Wire it into the `scheduled()` handler in `src/worker/index.ts` (`*/5 * * * *` WAL sync and `0 * * * *` hourly cleanup) and expose any manual Admin trigger route as needed.
 
 ---
 

@@ -110,6 +110,7 @@ export function App(): ReactElement {
   const providersLoadedRef = useRef(false);
   const startersRequestedRef = useRef(false);
   const recentThreadsRequestedRef = useRef(false);
+  const pendingStarterIdRef = useRef<string | null>(null);
   const pendingModeRef = useRef<CartridgeBundle["mode"] | null>(null);
 
   useEffect(() => {
@@ -257,9 +258,14 @@ export function App(): ReactElement {
         return;
       }
       setStarters(responses);
+      const desiredStarterId = pendingStarterIdRef.current;
+      pendingStarterIdRef.current = null;
       const desiredMode = pendingModeRef.current;
       pendingModeRef.current = null;
       setActiveBundle((prev) => {
+        if (desiredStarterId !== null) {
+          return responses.find((s) => s.id === desiredStarterId) ?? responses[0] ?? null;
+        }
         if (prev !== null) {
           return prev;
         }
@@ -330,6 +336,7 @@ export function App(): ReactElement {
   }
 
   function handleStartCustomPath(topic: string, mode: CartridgeBundle["mode"]): void {
+    pendingStarterIdRef.current = null;
     const match = starters.find((s) => s.mode === mode) ?? starters[0] ?? null;
     if (match !== null) {
       setActiveBundle(match);
@@ -355,13 +362,21 @@ export function App(): ReactElement {
   }, []);
 
   const handleOpenStarter = useCallback(
-    (bundle: CartridgeBundle): void => {
-      setActiveBundle(bundle);
+    (starterId: string): void => {
+      pendingModeRef.current = null;
+      const match = starters.find((s) => s.id === starterId) ?? null;
+      if (match !== null) {
+        pendingStarterIdRef.current = null;
+        setActiveBundle(match);
+      } else {
+        pendingStarterIdRef.current = starterId;
+        setActiveBundle(null);
+      }
       setLaunchThreadId(null);
       setPendingTopic(null);
       navigate("workspace");
     },
-    [navigate],
+    [navigate, starters],
   );
 
   const handleClearLaunchState = useCallback((): void => {

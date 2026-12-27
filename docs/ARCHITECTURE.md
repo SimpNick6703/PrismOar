@@ -8,7 +8,7 @@
 
 ## 1. System Architecture
 
-* **Edge Runtime:** Strict **TypeScript** on Cloudflare Workers Free (native D1, Artifacts, and SQLite-backed **Durable Objects** bindings).
+* **Edge Runtime:** Strict **TypeScript** on Cloudflare Workers Free (native D1 and Artifacts bindings).
 * **Review & Local Docker Parity:** Strict **Python 3.11+** package (`tools/prism_tools/`, zero `Any`) running in local Docker against SQLite using the exact same `migrations/0001_init.sql` (plus an optional Postgres container for testing WAL catch-up and conditional flush).
 
 ```mermaid
@@ -19,14 +19,13 @@ flowchart TD
         Mini["Corner Straight-Line Board Mini-Game"]
         Graph["Graph Engine (Layout, BFS, Cycle, Entropy)"]
         JsonIO["JSON Export / Pre-Validate + Markdown Sanitize"]
-        IsoGit["isomorphic-git (Text/Doc-Only 24h Export)"]
+        GitUI["Git Snapshot Panel (Text/Doc-Only 24h Export)"]
     end
 
     subgraph Edge["Cloudflare Edge (Workers Free)"]
         Assets["Static Assets (/, /privacy, /terms, /llms.md, /robots.txt, Starters)"]
         BFF["Hono Worker BFF (/api/*, /auth/* ONLY)"]
-        DO["Durable Object: WalSyncCoordinator (~5s Alarm + Backoff)"]
-        Cron["Cron (Safety Sync, Conditional Flush, 24h Git, 30d/15d TTL)"]
+        Cron["Cron (*/5 * * * * WAL Sync, 0 * * * * Hourly Flush & TTL)"]
         D1[("Cloudflare D1 (Primary DB + Prompts + Settings + wal_outbox + request_logs)")]
         Artifacts[("Cloudflare Artifacts (On-Demand 24h Git Exports)")]
     end
@@ -43,17 +42,14 @@ flowchart TD
     UI --> Mini
     UI --> Graph
     UI --> JsonIO
-    UI --> IsoGit
+    UI --> GitUI
     UI -->|"Static GET (0 ms Worker)"| Assets
     UI -->|"HTTPS + __Host-session / X-CSRF-Token (or Bearer API_AUTH_SECRET)"| BFF
-    IsoGit -->|"Git Smart HTTP (300s repo token)"| Artifacts
+    BFF -->|"Git Smart HTTP packfile push"| Artifacts
     BFF -->|"Atomic batch (data + wal_outbox)"| D1
-    BFF -->|"ping() schedules 5s alarm"| DO
     BFF -->|"waitUntil batched OTLP JSON fan-out"| OTLP
-    DO -->|"Batch seq > last_synced_seq"| PG
-    DO --> D1
+    Cron -->|"Batch seq > last_synced_seq"| PG
     Cron --> D1
-    Cron --> PG
     Cron --> Artifacts
     BFF --> OAuth
     BFF --> Mod
@@ -69,17 +65,17 @@ flowchart TD
 | `/`, `/privacy`, `/terms`, `/llms.md`, `/robots.txt`, 3 starters | **Static Assets** | **0 ms** |
 | Corner board mini-game, graph layout, BFS, cycle check, entropy math | **Browser** | **0 ms** |
 | **Prompt split diff computation + hide-unchanged-lines folding** | **Browser** | **0 ms** |
-| Markdown parsing & XSS sanitize (`react-markdown` + `rehype-sanitize`) | **Browser** | **0 ms** |
+| Markdown parsing & XSS-safe rendering (`SafeMarkdown`) | **Browser** | **0 ms** |
 | JSON export serialization & import pre-validation | **Browser** (+ cheap Worker check) | ~0.2 ms import |
-| `isomorphic-git` hashing, tree build, packfile, push | **Browser** | **0 ms** |
+| Git snapshot bundle preview & canonical hashing | **Browser** (+ Worker packfile push in `src/worker/git-pack-push.ts`) | ~0.5 ms export |
 | `<audio>` playback, `% credits used` formatting | **Browser** | **0 ms** |
 | Auth (`AuthProvider` registry, `__Host-` cookies / `API_AUTH_SECRET` constant-time check), RBAC + `effectiveRole`, CSRF, `Origin` | **Worker BFF** | ~0.5–1 ms |
 | AES-256-GCM BYOK & Admin secret override crypto | **Worker BFF** | < 0.5 ms |
 | Prompt D1 fetch + allow-listed `{{var}}` substitution | **Worker BFF** | < 0.5 ms |
 | Request envelope wrap + redacted `request_logs` write + `waitUntil` multi-destination OTLP push | **Worker BFF** | < 0.5 ms |
 | Hosted `/moderations`, AI proxy, Title, Compaction, Artifacts RPC | **Worker BFF** | I/O-bound `fetch` |
-| WAL batch sync (`~5s` debounce + exponential retry backoff) | **Durable Object Alarm** | Off request path |
-| Maintenance job registry (safety catch-up sync, conditional D1 flush, 24h Git purge, 30d/15d TTL) | **Cron Handler** | Scheduled off-path |
+| WAL batch sync (`*/5 * * * *` 5-minute Cron trigger) | **Cron Handler** | Scheduled off-path |
+| Hourly maintenance (conditional D1 flush, 24h Git expiry, 30d/15d TTL) | **Cron Handler** | Scheduled off-path |
 
 ---
 
@@ -134,7 +130,7 @@ CREATE TABLE IF NOT EXISTS admin_allowlist (
 CREATE TABLE IF NOT EXISTS user_preferences (
   user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   moderation_opt_out INTEGER NOT NULL DEFAULT 0 CHECK (moderation_opt_out IN (0, 1)),
-  doc_intel_provider TEXT NOT NULL DEFAULT 'sarvam', -- Per-user DocumentIngestAdapter ID ('sarvam' | 'azure_foundry')
+  doc_intel_provider TEXT NOT NULL DEFAULT 'sarvam', -- Per-user DocumentIngestAdapter ID ('sarvam' | 'azure')
   updated_at INTEGER NOT NULL
 );
 
@@ -406,7 +402,7 @@ CREATE TABLE IF NOT EXISTS wal_sync_state (
 INSERT OR IGNORE INTO wal_sync_state (id, last_synced_seq) VALUES (1, 0);
 ```
 
-*(Plus `graph_nodes` and `graph_edges` indexed on `(graph_id, src)` / `(graph_id, dst)` for bounded `WITH RECURSIVE` queries, and `migrations/0002_seed_prompts.sql` seeding initial Markdown + XML-tagged prompts and default `app_settings` rows including `credits.daily_limit_inr`, `credits.expires_at`, `postgres_sync.mode`, `observability.max_active_destinations`, and `audit.user_log_enabled`.)*
+*(Plus `graph_nodes` and `graph_edges` indexed on `(graph_id, src)` / `(graph_id, dst)` for bounded `WITH RECURSIVE` queries, and `migrations/0002_seed_config.sql` seeding initial Markdown + XML-tagged prompts and default `app_settings` rows including `credits.daily_limit_inr`, `credits.expires_at`, `postgres_sync.mode`, `observability.max_active_destinations`, and `audit.user_log_enabled`.)*
 
 ---
 
@@ -463,7 +459,7 @@ sequenceDiagram
 * **Public:** `GET /api/health`, `GET /auth/providers` *(lists enabled OAuth providers dynamically for login UI)*
 * **Auth (Parameterized, Plug-and-Play — Discord & GitHub Built-In):** `GET /auth/:provider/login`, `GET /auth/:provider/link` *(Auth + CSRF; attaches to existing `users.id`)*, `GET /auth/:provider/callback` *(handles both `login` and `link`; never auto-links by email)*, `POST /auth/logout`
 * **User (`effectiveRole` = `user` or `admin`):**
-  * `GET /api/me` *(includes `features.userAuditLogEnabled` and `preferences.docIntelProvider`)*, `GET /api/me/identities`, `DELETE /api/me/identities/:provider` *(blocks last-identity & last-admin unlink)*, `GET /api/me/audit-logs` *(gated by `audit.user_log_enabled`; strictly `scope = 'user' AND actor_user_id = session.user_id`)*, `POST/DELETE /api/settings/sarvam`, `PATCH /api/settings/preferences` *(moderation opt-out, `doc_intel_provider`)*, `GET /api/sarvam/models`
+  * `GET /api/me` *(includes `features.userAuditLogEnabled` and `preferences.docIntelProvider`)*, `GET /api/me/identities`, `DELETE /api/me/identities/:provider` *(blocks last-identity & last-admin unlink)*, `GET /api/me/audit-logs` *(gated by `audit.user_log_enabled`; strictly `scope = 'user' AND actor_user_id = session.user_id`)*, `POST/DELETE /api/settings/sarvam`, `GET/PATCH /api/me/preferences` *(moderation opt-out, `doc_intel_provider`)*, `GET /api/models`
   * `GET /api/suggestions`, `GET/POST /api/threads`, `GET/PATCH/DELETE /api/threads/:id`
   * `POST /api/threads/:id/turn`, `GET /api/threads/:id/transcript/search?q=...`, `POST /api/threads/:id/tts`
   * `POST /api/threads/import-json`, `POST /api/threads/:id/export-git/prepare`, `PATCH /api/threads/:id/export-git/head`, `GET /api/artifacts/*`
@@ -471,7 +467,7 @@ sequenceDiagram
   * `GET /api/admin/modules` *(registered modules + `ConfigFieldSchema[]` driving dynamic settings UI)*, `GET /api/admin/modules/health`
   * `GET/POST/PUT/DELETE /api/admin/oauth-providers` *(plug in / toggle any OAuth2/OIDC provider via callback URI + URLs; secrets stored in `encrypted_secrets`)*
   * `GET/POST /api/admin/prompts`, `GET/DELETE /api/admin/prompts/:slug`, `GET/POST /api/admin/prompts/:slug/versions`, `POST /api/admin/prompts/:slug/publish/:version`
-  * `GET/PATCH /api/admin/settings`, `PUT/DELETE /api/admin/secrets/:key` *(write-only; returns `last4` metadata only)*
+  * `GET /api/admin/settings`, `PATCH /api/admin/settings/:key`, `PUT/DELETE /api/admin/secrets/:key` *(write-only; returns `last4` metadata only)*
   * `GET/POST/DELETE /api/admin/admins` *(manages `(provider, provider_user_id)`; prevents removing last admin)*
   * `GET /api/admin/debug/:requestId`, `GET /api/admin/debug?responseCode=...&limit=...`
   * `GET /api/admin/audit-logs?scope=admin|user&actorUserId=&resourceType=&action=&requestId=&cursor=&limit=` *(returns all admins' CUD actions and optional user-scope filter)*
@@ -483,7 +479,7 @@ sequenceDiagram
 
 ---
 
-## 5. Multi-Destination OTLP Observability & Serverless Gateway Standards (`src/worker/providers/observability/otlp-exporter.ts`)
+## 5. Multi-Destination OTLP Observability & Serverless Gateway Standards (`src/worker/observability/otlp-exporter.ts`)
 
 * **Hot-Pluggable Destinations (`otlp_destinations`):** Modeled on vendor-neutral OTLP/HTTP JSON export (works with Langfuse, Grafana Cloud, Honeycomb, Axiom, Jaeger, or any OpenTelemetry Collector — zero vendor lock-in). Each destination stores `endpoint_url` (validated via `assertSafeHttpsUrl`), `auth_header_name` (default `Authorization`), optional non-secret custom headers (`headers_json`, deny-listing `authorization`, `proxy-authorization`, `cookie`, `host`, `content-length`, `transfer-encoding`, and `auth_header_name`), and optional non-secret OTel resource attributes/metadata (`resource_attrs_json`, merged with `service.name = "prismoar"`).
 * **Write-Only Encrypted Auth:** Each destination's secret header value (e.g., `Basic <base64(public:secret)>` for Langfuse or `Bearer <token>` for other collectors) is saved **exclusively** in D1 `encrypted_secrets` under `otlp.<id>.authorization` (AES-256-GCM, `AAD="secret:otlp.<id>.authorization"`). Read endpoints return strictly `hasAuth: true | false` — **zero characters** of the saved value can ever be viewed, only replaced or cleared.
@@ -508,31 +504,25 @@ sequenceDiagram
 
 ---
 
-## 6. WAL Sync Mechanics (`WalSyncCoordinator` Durable Object + `ArchiveSink`)
+## 6. WAL Sync Mechanics (5-Minute Cron `*/5 * * * *` + `ArchiveSink`)
 
-* **Why Durable Object instead of Cron for 5s:** Cloudflare Workers Cron Triggers have a **1-minute minimum** interval. SQLite-backed Durable Objects are included on **Workers Free** and support millisecond-precision `storage.setAlarm(Date.now() + debounceMs)`.
+* **Scheduled Execution:** Runs via the 5-minute Cron trigger (`*/5 * * * *`) wired in `wrangler.jsonc` and `src/worker/index.ts`, calling `src/worker/maintenance.ts` and `src/worker/archive/archive-sink.ts` (no Durable Objects binding required on Workers Free).
 * **Flow:**
   1. D1 mutation runs `db.batch([writeMainRow, insertWalOutbox])`.
-  2. Handler calls `ctx.waitUntil(stub.scheduleSync())` (sets alarm for `now + wal_sync_debounce_seconds * 1000`, default `5s`, without pushing back an already-pending alarm).
-  3. On `alarm()`, coordinator reads up to `wal_sync_batch_size` rows where `synced_at IS NULL ORDER BY seq ASC`.
-  4. Calls pluggable **`ArchiveSink.applyBatch(rows)`** (`http` mode: HTTPS JSON upsert to hosted Postgres sink / Neon / Supabase; `hyperdrive` mode: Hyperdrive TCP pool when configured; `disabled` mode: marks nothing synced and preserves rows).
-  5. On success: marks `synced_at = now` + advances `wal_sync_state.last_synced_seq`. If more unsynced rows remain, re-arms alarm for `1s` to drain the backlog.
-  6. On failure (Postgres offline/5xx/timeout): increments `sync_attempts`, records redacted `last_error`, leaves `last_synced_seq` **unchanged**, and schedules exponential backoff (`30s -> 2m -> 10m -> 30m` max).
-  7. **Cron safety net (`*/5 * * * *`)** wakes the coordinator if unsynced rows exist (guaranteeing recovery even after unexpected restarts).
-  8. **Conditional flush (`0 * * * *` hourly Cron):** Deletes aged rows from flushable tables (`messages`, `request_logs`, `telemetry_events`, `audit_logs`, `wal_outbox`, expired `threads`) **strictly where `synced_seq IS NOT NULL AND synced_seq <= last_synced_seq AND created_at < now - d1_flush_after_days`** (or, if `app_settings['postgres_sync.mode'] === "disabled"`, obeys standard 30d retention cleanly). Live tables (`users`, `admin_allowlist`, `prompts`, `prompt_versions`, `app_settings`, `encrypted_secrets`, active `sessions`, active `byok_credentials`, today's `credit_balances`) are **never age-flushed**.
-  9. **Explicit WAL Allow-List (Security Boundary):** Only `threads`, `messages`, `compactions`, `request_logs`, `telemetry_events`, `audit_logs`, `prompts`, `prompt_versions`, `app_settings`, `exported_repos`, and non-secret `users` display metadata are ever enqueued into `wal_outbox`. **`sessions`, `oauth_states`, `byok_credentials`, `otlp_destinations`, and `encrypted_secrets` are strictly excluded** so credentials/hashes/collector configs never replicate out of D1.
+  2. Every 5 minutes (`*/5 * * * *`), the scheduled handler invokes `syncWalOutbox` in `src/worker/maintenance.ts` to read up to `wal_sync_batch_size` rows where `synced_at IS NULL ORDER BY seq ASC`.
+  3. Calls pluggable **`ArchiveSink.applyBatch(rows)`** in `src/worker/archive/archive-sink.ts` (`http` mode: HTTPS JSON upsert to hosted Postgres sink / Neon / Supabase; `hyperdrive` mode: Hyperdrive TCP pool when configured; `disabled` mode: marks nothing synced and preserves rows).
+  4. On success: marks `synced_at = now` + advances `wal_sync_state.last_synced_seq`.
+  5. On failure (Postgres offline/5xx/timeout): increments `sync_attempts`, records redacted `last_error`, leaves `last_synced_seq` **unchanged**, and retries on subsequent 5-minute Cron runs or manual Admin **"Sync Now"**.
+  6. **Conditional flush (`0 * * * *` hourly Cron):** Deletes aged rows from flushable tables (`messages`, `request_logs`, `telemetry_events`, `audit_logs`, `wal_outbox`, expired `threads`) **strictly where `synced_seq IS NOT NULL AND synced_seq <= last_synced_seq AND created_at < now - d1_flush_after_days`** when WAL archive sync is enabled (or, when `app_settings['postgres_sync.mode'] === "disabled"` by default, deletes expired threads in bounded hourly batches). Live tables (`users`, `admin_allowlist`, `prompts`, `prompt_versions`, `app_settings`, `encrypted_secrets`, active `sessions`, active `byok_credentials`, today's `credit_balances`) are **never age-flushed**.
+  7. **Explicit WAL Allow-List (Security Boundary):** Only `threads`, `messages`, `compactions`, `request_logs`, `telemetry_events`, `audit_logs`, `prompts`, `prompt_versions`, `app_settings`, `exported_repos`, and non-secret `users` display metadata are ever enqueued into `wal_outbox`. **`sessions`, `oauth_states`, `byok_credentials`, `otlp_destinations`, and `encrypted_secrets` are strictly excluded** so credentials/hashes/collector configs never replicate out of D1.
 
 ```mermaid
 stateDiagram-v2
     [*] --> Idle: "wal_sync_state initialized"
-    Idle --> Debouncing: "D1 write enqueues wal_outbox + DO ping"
-    Debouncing --> Syncing: "alarm fires (~5s)"
-    Syncing --> Idle: "batch ACKed & no backlog"
-    Syncing --> Debouncing: "batch ACKed & backlog remains (+1s alarm)"
+    Idle --> Syncing: "5-minute Cron (*/5 * * * *) or Admin Sync Now"
+    Syncing --> Idle: "batch ACKed"
     Syncing --> Backoff: "Postgres error / timeout (seq unchanged)"
-    Backoff --> Syncing: "retry alarm (30s -> 2m -> 10m -> 30m)"
-    Idle --> Syncing: "Cron safety net or Admin Sync Now"
-    Backoff --> Syncing: "Admin Sync Now"
+    Backoff --> Syncing: "next 5-minute Cron or Admin Sync Now"
 ```
 
 ---
@@ -564,7 +554,7 @@ All swappable boundaries, `ConfigFieldSchema` specs, `StorageRepos`, `CreditLedg
 
 ## 8. Wrangler Configuration (`wrangler.jsonc` Blueprint)
 
-Includes `d1_databases`, `artifacts`, `durable_objects` (`WalSyncCoordinator` with `migrations` SQLite tag), `crons: ["*/5 * * * *", "0 * * * *"]`, `observability` (logs + traces `true`), `assets` (`run_worker_first: ["/api/*", "/auth/*"]`), and zero hardcoded secrets or personal provider IDs. Full env var list lives in [`.env.example`](../.env.example).
+Includes `d1_databases`, `artifacts`, `crons: ["*/5 * * * *", "0 * * * *"]`, `observability` (logs + traces `true`), `assets` (`run_worker_first: ["/api/*", "/auth/*"]`), and zero hardcoded secrets or personal provider IDs. Full env var list lives in [`.env.example`](../.env.example).
 
 *(No hardcoded `/v2` in `openai-compat.ts` or `openai-moderation.ts`; `HOSTED_AI_BASE_URL`, `PRISM_BASE_URL`, `TTS_BASE_URL`, and `MODERATION_BASE_URL` carry any version prefix.)*
 
@@ -576,9 +566,9 @@ Workers Free enforces a **50-subrequest limit per invocation** (and 128 MB isola
 
 | Operation | Subrequest Budget (Worst Case) | Guardrail |
 | :--- | :---: | :--- |
-| **`POST /api/threads/:id/turn`** | `<= 14` (typical `4–8`) | 1 moderation + 0–1 compaction + 1 Prism + 1 chat (+ max 1 bounded `search_compacted_transcript` hop) + up to `3` batched OTLP `waitUntil` POSTs (default cap) + 1 DO ping + max 1 transient retry. |
-| **`POST /api/threads` (+ title)** | `<= 5` | 1 moderation + 1 `sarvam-105b` title + 1 batched OTLP + 1 DO ping. |
-| **`WalSyncCoordinator.alarm()`** | `<= 5` | **One batched HTTP request** per alarm (never 1 call per row); re-arms alarm (`+1s`) if backlog remains. |
+| **`POST /api/threads/:id/turn`** | `<= 14` (typical `4–8`) | 1 moderation + 0–1 compaction + 1 Prism + 1 chat (+ max 1 bounded `search_compacted_transcript` hop) + up to `3` batched OTLP `waitUntil` POSTs (default cap) + max 1 transient retry. |
+| **`POST /api/threads` (+ title)** | `<= 5` | 1 moderation + 1 `sarvam-105b` title + 1 batched OTLP. |
+| **5-Minute Cron (`*/5 * * * *`) WAL Sync** | `<= 5` | **One batched HTTP request** per Cron run (never 1 call per row). |
 | **Hourly Cron (`24h Git` purge)** | `<= 25` | Caps `Artifacts.delete()` at **`<= 20` repos per run**; remaining expired repos drain next hour. |
 | **Slice 2 `Document AI` ingest** | `1` submit / `1` per poll | **Never** `while`-poll inside one Worker request; return `jobId` and let browser poll with backoff. |
 
@@ -604,7 +594,7 @@ All checks execute client-side for UX **and** server-side before parsing, forwar
 
 ## 11. Per-Model Compaction Calculation
 
-Compaction threshold is computed **dynamically on every turn** from the currently selected model's context window (looked up from `/models` metadata or externalized `src/shared/model-limits.ts`, Admin-editable):
+Compaction threshold is computed **dynamically on every turn** from the currently selected model's context window (looked up from `/models` metadata or `src/worker/compaction.ts`, Admin-editable):
 
 ```ts
 thresholdTokens = Math.min(

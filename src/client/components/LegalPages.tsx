@@ -41,14 +41,35 @@ export function LegalPages({ kind }: LegalPageProps): ReactElement {
             endpoint; users can opt out in settings.
           </li>
         </ul>
+        <h2>Document Intelligence, Speech &amp; Browser Storage</h2>
+        <ul>
+          <li>
+            Document Intelligence uploads (PDF, PNG, and JPEG) are forwarded transiently to Sarvam
+            Document AI (up to 20 MB) or a user-provided Azure Document Intelligence endpoint (up
+            to 10 MB) for text extraction. Per-tab Azure BYOK endpoint and API key values live only
+            in browser sessionStorage and clear on tab close.
+          </li>
+          <li>
+            Bulbul TTS speech synthesis (POST /api/tts) forwards up to 2,000 characters of
+            assistant text per request to Sarvam TTS. Voice, language, reading mode, and pace
+            preferences are saved locally in browser localStorage under prismoar.ttsPrefs.
+          </li>
+        </ul>
         <h2>Retention &amp; Audit Logs</h2>
         <ul>
           <li>
             Active learning threads remain visible on a 30-day sliding window from last activity.
-            Expired threads are hidden from active views after 30 days and physically deleted
-            from D1 only when WAL archive sync is enabled and completes.
+            Expired threads are hidden from active views after 30 days. When WAL archive sync is
+            disabled by default, expired threads are physically deleted from D1 in bounded hourly
+            batches. When WAL archive sync is enabled, physical deletion waits until WAL archive
+            sync completes.
           </li>
-          <li>On-demand Git exports expire 24 hours after creation.</li>
+          <li>
+            On-demand Git exports store temporary snapshots in Cloudflare Artifacts with read-only
+            clone tokens that expire 24 hours after creation. Hourly maintenance marks D1
+            exported_repos records as expired after 24 hours without deleting Cloudflare Artifacts
+            repositories.
+          </li>
           <li>
             Append-only audit logs record durable configuration and account mutations without
             plaintext secrets.
@@ -72,9 +93,19 @@ export function LegalPages({ kind }: LegalPageProps): ReactElement {
       </p>
       <h2>Acceptable Use</h2>
       <ul>
-        <li>Exported bundles are restricted to UTF-8 text and documentation files (.md, .json, .txt, .log, .diff).</li>
-        <li>Binary payloads, scripts, archives, and automated abuse traffic are blocked.</li>
-        <li>Exported Git repositories are temporary (24-hour fixed TTL) and not permanent hosting.</li>
+        <li>
+          Exported Git bundles are restricted to UTF-8 text and documentation files (.md, .json,
+          .txt, .log, .diff).
+        </li>
+        <li>
+          Unsupported binary uploads, scripts, archives, and automated abuse traffic are blocked,
+          and binary payloads are disallowed in exported Git bundles. Document Intelligence accepts
+          PDF, PNG, and JPEG uploads up to 20 MB for Sarvam and 10 MB for Azure.
+        </li>
+        <li>
+          Exported Git snapshots are temporary Cloudflare Artifacts repositories with 24-hour
+          read-only clone tokens and are not permanent hosting.
+        </li>
       </ul>
       <h2>Hosted Credits &amp; BYOK</h2>
       <p>

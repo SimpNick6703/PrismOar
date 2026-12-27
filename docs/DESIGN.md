@@ -13,7 +13,7 @@ PrismOar pairs **normal conversational skill-learning** with an **interactive de
 * **Learners (`user` role)** start from free-form input, 3–5 personalized suggestions, or 3 curated developer/system-designer starters. `Sarvam Prism` routes calibrated decisions (`noul`, `choice`, `score`); any model from `<BASE_URL>/models` handles conversation; `Bulbul` delivers click-to-play audio.
 * **Operators (`admin` role)** control nearly everything live from an Admin Console (no redeploy needed): D1-stored Markdown prompts with XML-like role tags & GitHub-style split diffs, encrypted provider API keys & OAuth settings, runtime limits/retention/flush windows, Postgres WAL sync status, hot-pluggable **multi-destination OTLP exporters** (write-only encrypted `Authorization`), and **`requestId`-indexed debug logs** linked directly to OTLP trace IDs.
 * **Admins can toggle `"View As User"`** (enforced server-side, not hidden UI alone) to verify the exact learner experience and catch permission or UX bugs.
-* **Cloudflare D1** is the hot primary DB, replicating changes in WAL-outbox style (~5s debounce, automatic outage catch-up) to a **hosted Postgres** archive before conditionally flushing old **already-synced** rows.
+* **Cloudflare D1** is the hot primary DB, replicating changes in WAL-outbox style via a 5-minute Cron trigger (`*/5 * * * *`, automatic outage catch-up) to a **hosted Postgres** archive before conditionally flushing old **already-synced** rows.
 * **Cloudflare Artifacts (Git)** exports portable text/document snapshots strictly on demand (24h fixed TTL from `created_at`).
 
 ---
@@ -108,7 +108,7 @@ flowchart LR
 * **Diff Viewer (client-side, 0 ms Worker CPU):**
   * **Split (side-by-side)** comparison between any two versions (default), plus optional unified view.
   * **"Hide unchanged lines" toggle** collapsing long unchanged stretches to 3 context lines (with expandable `"Show N unchanged lines"` bars), matching GitHub PR diffs.
-  * Safe Markdown preview (`react-markdown` + `rehype-sanitize`, rendering XML tags as escaped structured badges — zero raw HTML execution).
+  * Safe Markdown preview (`SafeMarkdown`, rendering escaped Markdown without raw HTML execution).
 
 ---
 
@@ -155,7 +155,7 @@ Error example:
 * **Problem:** D1 Free should stay lean, while historical threads, debug records, and telemetry benefit from durable long-term storage in a hosted Postgres database that may occasionally be offline.
 * **Design:**
   1. Every tracked D1 mutation atomically appends a change entry (`seq`, `table_name`, `row_pk`, `op`, `payload_json`) to `wal_outbox` inside the same D1 batch.
-  2. **~5-second debounce** via a SQLite-backed **Durable Object alarm** (`WalSyncCoordinator`, included on Workers Free) batches unsynced rows (`seq > last_synced_seq`) and performs idempotent upserts/deletes to Postgres.
+  2. **5-minute Cron trigger (`*/5 * * * *`)** in `src/worker/index.ts` and `src/worker/maintenance.ts` batches unsynced rows (`seq > last_synced_seq`) and performs idempotent upserts/deletes to Postgres via `src/worker/archive/archive-sink.ts`.
   3. **Outage catch-up:** If Postgres is unreachable, `last_synced_seq` **does not advance**, rows remain unsynced, and retries run with exponential backoff plus a periodic Cron safety net and manual Admin **"Sync Now"** button.
   4. **Safe conditional flush (`d1_flush_after_days`, configurable e.g. `15` or `30` days):** Hourly Cron deletes aged D1 rows (`messages`, `request_logs`, `telemetry_events`, `wal_outbox`, expired `threads`) **only if** they have already been synced to Postgres (`synced_at IS NOT NULL` / `seq <= last_synced_seq`). Live operational tables (`users`, `admin_allowlist`, `prompts`, `prompt_versions`, `app_settings`, `encrypted_secrets`, active `sessions`, active `byok_credentials`, today's `credit_balances`) are **replicated** to Postgres, never age-flushed from D1.
 
@@ -189,7 +189,7 @@ Error example:
 ## 7. Hot-Swappable Settings & Security Boundary
 
 * **Editable Live in Admin Console (Schema-Driven from `ConfigFieldSchema[]` — [MODULARITY.md §2](MODULARITY.md#2-how-plug-and-play-works)):**
-  * Non-secret config (`app_settings` / `user_preferences`): credit limit & expiry (`credits.daily_limit_inr`, `credits.expires_at`), Postgres sync mode (`postgres_sync.mode`: `disabled | http | hyperdrive`), user audit log toggle (`audit.user_log_enabled`), per-user Doc AI provider (`user_preferences.doc_intel_provider`: `sarvam | azure_foundry`), retention/flush days, compaction ratio/max tokens/effort, title model/effort, export line/rate caps, WAL debounce/batch size, moderation fail mode, active OTLP destination cap (`observability.max_active_destinations`, default `3`), OAuth provider configs (`authorizeUrl`, `tokenUrl`, `userInfoUrl`, `redirectUri`, `scopes`, `enabled`), starter toggles, feature flags.
+  * Non-secret config (`app_settings` / `user_preferences`): credit limit & expiry (`credits.daily_limit_inr`, `credits.expires_at`), Postgres sync mode (`postgres_sync.mode`: `disabled | http | hyperdrive`), user audit log toggle (`audit.user_log_enabled`), per-user Doc AI provider (`user_preferences.doc_intel_provider`: `sarvam | azure`), retention/flush days, compaction ratio/max tokens/effort, title model/effort, export line/rate caps, WAL debounce/batch size, moderation fail mode, active OTLP destination cap (`observability.max_active_destinations`, default `3`), OAuth provider configs (`authorizeUrl`, `tokenUrl`, `userInfoUrl`, `redirectUri`, `scopes`, `enabled`), starter toggles, feature flags.
   * Secret/credential overrides (AES-256-GCM encrypted in D1 `encrypted_secrets` with master `CREDENTIAL_ENCRYPTION_KEY`): per-provider OAuth client ID/secret, hosted AI base URL/key (`SARVAM_API_KEY`), Prism/TTS URLs, Moderation URL/key/model, Postgres sync URL/token, and per-destination **OTLP `Authorization` headers** (`otlp.<id>.authorization` — **strictly write-only: `hasAuth` boolean only, zero characters ever displayed; update/clear only**). (Other overrides use masked `last4` display and `"Reset to env default"` where an env fallback exists.)
 * **Never Editable from Admin UI (Bootstrap Safety):** `CREDENTIAL_ENCRYPTION_KEY` and fallback env `OAUTH_DISCORD_*` / `API_AUTH_SECRET` remain in Worker secrets so a bad UI edit cannot permanently lock out admin recovery.
 

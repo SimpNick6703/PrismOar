@@ -122,13 +122,16 @@ describe("BlueprintLanding suggestion list ARIA group", () => {
         recentPaths: [],
         onStartCustomPath: () => {},
         onOpenRecentPath: () => {},
-        onOpenStarter: () => {},
+        onOpenStarter: (_starterId: string) => {},
         onSignInClick: () => {},
       }),
     );
     expect(html).toContain(
       'class="suggestion-list" role="group" aria-label="Suggested starting prompts"',
     );
+    expect(html).toContain("Outage Root-Cause Lab");
+    expect(html).toContain("System Design Tradeoff Graph");
+    expect(html).toContain("Auth &amp; Edge Security Walkthrough");
   });
 });
 
