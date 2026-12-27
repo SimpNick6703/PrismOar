@@ -576,4 +576,155 @@ describe("workspace turn & model security hardening", () => {
       .get(harness.userId) as { status: string };
     expect(reservation.status).toBe("released");
   });
+
+  it("bills parallel title tokens on failed turn without mutating title and gates Prism on turn 1", async () => {
+    const harness = await createTestHarness({
+      PRISM_BASE_URL: "https://prism.example.com",
+    });
+    harness.sqlite
+      .prepare(`UPDATE threads SET title = 'New learning thread', title_source = 'pending' WHERE id = ?`)
+      .run(harness.threadId);
+
+    let prismCalls = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/systemone")) {
+        prismCalls += 1;
+        return new Response("unexpected prism call", { status: 500 });
+      }
+      if (url.endsWith("/chat/completions")) {
+        const payload = JSON.parse(String(init?.body ?? "{}")) as { max_tokens?: number };
+        if (payload.max_tokens === 256) {
+          return new Response(
+            JSON.stringify({
+              model: "sarvam-105b",
+              choices: [{ message: { content: "Failed Turn Title" }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 700, completion_tokens: 300, total_tokens: 1_000 },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("upstream error", { status: 500 });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const res = await worker.fetch(
+      makeTurnRequest(harness, { message: "first turn that fails" }),
+      harness.env,
+    );
+    expect(res.status).toBe(502);
+    expect(prismCalls).toBe(0);
+
+    // 1000 title tokens => (1000 / 1000) * 0.05 = 0.05 INR settled (not released).
+    const bal = harness.sqlite
+      .prepare(`SELECT spent_inr, reserved_inr FROM credit_balances WHERE user_id = ?`)
+      .get(harness.userId) as { spent_inr: number; reserved_inr: number };
+    expect(bal.spent_inr).toBeCloseTo(0.05, 4);
+    expect(bal.reserved_inr).toBe(0);
+
+    const threadRow = harness.sqlite
+      .prepare(`SELECT title, title_source FROM threads WHERE id = ?`)
+      .get(harness.threadId) as { title: string; title_source: string };
+    expect(threadRow.title).toBe("New learning thread");
+    expect(threadRow.title_source).toBe("pending");
+  });
+
+  it("bills Prism input_tokens and output_tokens on both failed and succeeded follow-up turns", async () => {
+    const harness = await createTestHarness({
+      PRISM_BASE_URL: "https://prism.example.com",
+    });
+    const now = Date.now();
+    // Seed a completed first turn (user + assistant) so precheckCount >= 2 on a titled thread.
+    harness.sqlite
+      .prepare(
+        `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
+         VALUES (?, ?, 'user', 'prior question', 10, ?),
+                (?, ?, 'assistant', 'prior answer', 10, ?)`,
+      )
+      .run("msg_prior_1", harness.threadId, now - 5_000, "msg_prior_2", harness.threadId, now - 4_000);
+
+    // 1. Failed turn settles Prism input_tokens (1500) + output_tokens (500) = 2000 tokens => 0.1 INR.
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/systemone")) {
+        return new Response(
+          JSON.stringify({
+            model: "sarvam-prism-v2",
+            answers: {
+              route: {
+                choice: "on_topic",
+                confidence: 0.9,
+                probabilities: { on_topic: 0.9, detour: 0.05, clarify: 0.05 },
+              },
+              off_topic: { noul: 0.05 },
+            },
+            usage: { input_tokens: 1_500, output_tokens: 500 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/chat/completions")) {
+        return new Response("upstream failure", { status: 500 });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const failRes = await worker.fetch(
+      makeTurnRequest(harness, { message: "follow-up that fails" }),
+      harness.env,
+    );
+    expect(failRes.status).toBe(502);
+
+    const balAfterFail = harness.sqlite
+      .prepare(`SELECT spent_inr, reserved_inr FROM credit_balances WHERE user_id = ?`)
+      .get(harness.userId) as { spent_inr: number; reserved_inr: number };
+    expect(balAfterFail.spent_inr).toBeCloseTo(0.1, 4);
+    expect(balAfterFail.reserved_inr).toBe(0);
+
+    // 2. Succeeded turn bills main (1000) + Prism input (600) + Prism output (400) = 2000 tokens => +0.1 INR (total 0.2 INR).
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/systemone")) {
+        return new Response(
+          JSON.stringify({
+            model: "sarvam-prism-v2",
+            answers: {
+              route: {
+                choice: "on_topic",
+                confidence: 0.85,
+                probabilities: { on_topic: 0.85, detour: 0.1, clarify: 0.05 },
+              },
+              off_topic: { noul: 0.1 },
+            },
+            usage: { input_tokens: 600, output_tokens: 400 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/chat/completions")) {
+        return new Response(
+          JSON.stringify({
+            model: "sarvam-105b",
+            choices: [{ message: { content: "Follow-up answer." }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 700, completion_tokens: 300, total_tokens: 1_000 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const okRes = await worker.fetch(
+      makeTurnRequest(harness, { message: "follow-up that succeeds" }),
+      harness.env,
+    );
+    expect(okRes.status).toBe(200);
+
+    const balAfterOk = harness.sqlite
+      .prepare(`SELECT spent_inr, reserved_inr FROM credit_balances WHERE user_id = ?`)
+      .get(harness.userId) as { spent_inr: number; reserved_inr: number };
+    expect(balAfterOk.spent_inr).toBeCloseTo(0.2, 4);
+    expect(balAfterOk.reserved_inr).toBe(0);
+  });
 });

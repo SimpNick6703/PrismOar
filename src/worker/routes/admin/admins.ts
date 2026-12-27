@@ -1,11 +1,11 @@
 import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope } from "../../../shared/api-envelope.js";
-import { asTrimmedString, parseRecord } from "../../../shared/runtime-guards.js";
+import { asTrimmedString } from "../../../shared/runtime-guards.js";
 import { writeAuditLog } from "../../audit.js";
 import type { AppEnv } from "../../env.js";
 import {
   jsonResponse,
-  readBoundedJson,
+  readBoundedJsonRecord,
   requireAdmin,
   requireCsrf,
   type AppContext,
@@ -55,11 +55,11 @@ export function registerAdminAllowlistRoutes(
     if (csrfErr !== null) {
       return csrfErr;
     }
-    const parsed = await readBoundedJson(c, 8 * 1024);
+    const parsed = await readBoundedJsonRecord(c, 8 * 1024);
     if (!parsed.ok) {
       return parsed.response;
     }
-    const body = parseRecord(parsed.data);
+    const body = parsed.data;
     const provider = asTrimmedString(body?.["provider"]);
     const providerUserId = asTrimmedString(body?.["providerUserId"]);
     const note = asTrimmedString(body?.["note"]) || null;

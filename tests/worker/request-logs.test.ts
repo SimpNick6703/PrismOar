@@ -1,13 +1,18 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../../src/worker/crypto.js";
 import type { AppEnv } from "../../src/worker/env.js";
-import worker, { writeRequestLog } from "../../src/worker/index.js";
+import { getResponseCode } from "../../src/worker/http-utils.js";
+import worker, { extractResponseCode, writeRequestLog } from "../../src/worker/index.js";
 import { createSqliteD1Harness } from "./helpers/sqlite-d1.js";
 
 const ORIGIN = "https://prismoar.example.com";
 
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
 describe("request_logs persistence and prefix debug lookup", () => {
-  it("persists redacted request logs via ctx.waitUntil and matches 8-char requestId prefix in admin debug", async () => {
+  it("persists redacted request logs via ctx.waitUntil without cloning jsonResponse and matches 8-char prefix via PK range seek", async () => {
     const harness = createSqliteD1Harness();
     try {
       const now = Date.now();
@@ -52,6 +57,7 @@ describe("request_logs persistence and prefix debug lookup", () => {
         createdAt: now,
       });
 
+      // Lowercase prefix match.
       const debugRes = await worker.fetch(
         new Request(`${ORIGIN}/api/admin/debug/0acf61d4`, {
           method: "GET",
@@ -67,6 +73,71 @@ describe("request_logs persistence and prefix debug lookup", () => {
       expect(body.data.debug_json.errorName).toBe("TimeoutError");
       expect(body.data.debug_json.apiKey).toBe("[REDACTED]");
 
+      // Uppercase prefix matches lowercase UUID in 1 lookup.
+      const upperRes = await worker.fetch(
+        new Request(`${ORIGIN}/api/admin/debug/0ACF61D4`, {
+          method: "GET",
+          headers: { Cookie: `__Host-session=${rawSession}` },
+        }),
+        env,
+      );
+      expect(upperRes.status).toBe(200);
+      const upperBody = (await upperRes.json()) as { data: { request_id: string } };
+      expect(upperBody.data.request_id).toBe("0acf61d4-1111-4222-8333-444455556666");
+
+      // Mixed-case custom X-Request-Id matches via exact-case fallback.
+      await writeRequestLog(harness.db, {
+        requestId: "AbCdEf12-9999-4000-8000-000000000002",
+        route: "/api/threads",
+        method: "POST",
+        userId: "usr_admin_dbg",
+        actualRole: "admin",
+        effectiveRole: "admin",
+        statusCode: 201,
+        responseCode: "OK",
+        latencyMs: 12,
+        debugInfo: undefined,
+        createdAt: now,
+      });
+      const mixedRes = await worker.fetch(
+        new Request(`${ORIGIN}/api/admin/debug/AbCdEf12`, {
+          method: "GET",
+          headers: { Cookie: `__Host-session=${rawSession}` },
+        }),
+        env,
+      );
+      expect(mixedRes.status).toBe(200);
+      const mixedBody = (await mixedRes.json()) as { data: { request_id: string } };
+      expect(mixedBody.data.request_id).toBe("AbCdEf12-9999-4000-8000-000000000002");
+
+      // Exclusive upper-bound exclusion: searching 0acf61d3 does not match 0acf61d4.
+      const boundMissRes = await worker.fetch(
+        new Request(`${ORIGIN}/api/admin/debug/0acf61d3`, {
+          method: "GET",
+          headers: { Cookie: `__Host-session=${rawSession}` },
+        }),
+        env,
+      );
+      expect(boundMissRes.status).toBe(404);
+
+      // EXPLAIN QUERY PLAN confirms primary-key range seek with zero table scan.
+      const planRows = harness.sqlite
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT request_id, trace_id, route, method, user_id, actual_role, effective_role,
+                  status_code, response_code, latency_ms, debug_json, created_at
+           FROM request_logs
+           WHERE request_id >= ?1 AND request_id < ?2
+           ORDER BY request_id ASC
+           LIMIT 1`,
+        )
+        .all("0acf61d4", "0acf61d5") as Array<{ detail: string }>;
+      const planText = planRows.map((r) => r.detail).join(" | ");
+      expect(planText).toContain("SEARCH request_logs USING INDEX sqlite_autoindex_request_logs_1");
+      expect(planText).not.toContain("SCAN request_logs");
+
+      // Logged jsonResponse persists response_code without calling Response.prototype.clone().
+      const cloneSpy = vi.spyOn(Response.prototype, "clone");
       const pending: Array<Promise<unknown>> = [];
       const mockCtx = {
         waitUntil(promise: Promise<unknown>): void {
@@ -86,6 +157,7 @@ describe("request_logs persistence and prefix debug lookup", () => {
       );
       expect(missingRes.status).toBe(404);
       await Promise.all(pending);
+      expect(cloneSpy).not.toHaveBeenCalled();
 
       const saved = harness.sqlite
         .prepare(`SELECT request_id, status_code, response_code FROM request_logs WHERE request_id = ?`)
@@ -97,6 +169,14 @@ describe("request_logs persistence and prefix debug lookup", () => {
         status_code: 404,
         response_code: "NOT_FOUND",
       });
+
+      // Fallback path: raw JSON Response built outside jsonResponse has no WeakMap entry and extracts via extractResponseCode.
+      const rawJsonRes = new Response(JSON.stringify({ responseCode: "RAW_CUSTOM_CODE" }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      });
+      expect(getResponseCode(rawJsonRes)).toBeUndefined();
+      await expect(extractResponseCode(rawJsonRes)).resolves.toBe("RAW_CUSTOM_CODE");
     } finally {
       harness.close();
     }

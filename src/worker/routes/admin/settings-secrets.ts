@@ -1,12 +1,12 @@
 import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope } from "../../../shared/api-envelope.js";
-import { asTrimmedString, parseRecord } from "../../../shared/runtime-guards.js";
+import { asTrimmedString } from "../../../shared/runtime-guards.js";
 import { writeAuditLog } from "../../audit.js";
 import { encryptWithAad } from "../../crypto.js";
 import type { AppEnv } from "../../env.js";
 import {
   jsonResponse,
-  readBoundedJson,
+  readBoundedJsonRecord,
   requireAdmin,
   requireCsrf,
   type AppContext,
@@ -59,11 +59,11 @@ export function registerAdminSettingsSecretRoutes(
       return csrfErr;
     }
     const key = c.req.param("key") ?? "";
-    const parsed = await readBoundedJson(c, 32 * 1024);
+    const parsed = await readBoundedJsonRecord(c, 32 * 1024);
     if (!parsed.ok) {
       return parsed.response;
     }
-    const body = parseRecord(parsed.data);
+    const body = parsed.data;
     if (key.length === 0 || body === null || !("value" in body)) {
       return jsonResponse<null>(
         requestId,
@@ -193,11 +193,11 @@ export function registerAdminSettingsSecretRoutes(
       );
     }
     const key = c.req.param("key") ?? "";
-    const parsed = await readBoundedJson(c, 16 * 1024);
+    const parsed = await readBoundedJsonRecord(c, 16 * 1024);
     if (!parsed.ok) {
       return parsed.response;
     }
-    const body = parseRecord(parsed.data);
+    const body = parsed.data;
     const value = asTrimmedString(body?.["value"]);
     if (key.length === 0 || value.length === 0) {
       return jsonResponse<null>(

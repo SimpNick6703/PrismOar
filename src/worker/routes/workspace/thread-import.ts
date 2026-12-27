@@ -152,6 +152,15 @@ export function registerWorkspaceThreadImportRoute(
             });
           }
         });
+        if (normalizedMessages.length === 0) {
+          return errorEnvelope({
+            requestId,
+            statusCode: 400,
+            responseCode: "INVALID_IMPORT_MESSAGES",
+            message: "Import must contain at least 1 message with non-empty text.",
+            retryable: false,
+          });
+        }
         stmts.push(...buildChunkedMessageInsertStatements(auth.db, normalizedMessages));
         await auth.db.batch(stmts);
         return okEnvelope({

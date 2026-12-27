@@ -2,11 +2,17 @@ import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope, type ApiEnvelope } from "../../../shared/api-envelope.js";
 import { utcDateKey } from "../../../shared/format-time.js";
 import {
+  parseFiniteNumber,
+  parseRecord,
+  parseString,
+} from "../../../shared/runtime-guards.js";
+import {
   COMPACTION_PRECHECK_SQL,
   estimateTokens,
   runCompactionIfNeeded,
   shouldCompactOnPromptSend,
 } from "../../compaction.js";
+import { readBatchRows } from "../../d1-rows.js";
 import type { AppEnv } from "../../env.js";
 import {
   readBoundedText,
@@ -37,6 +43,46 @@ import {
   settleOrReleaseOnTurnFailure,
 } from "./turn-credits.js";
 import { runTurnPreflight } from "./turn-preflight.js";
+
+function parseActivePromptRow(value: unknown): ActivePromptRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const slug = parseString(rec["slug"]);
+  const allowedVarsJson = parseString(rec["allowed_vars_json"]);
+  const versionId = parseString(rec["version_id"]);
+  const contentMd = parseString(rec["content_md"]);
+  if (slug === null || allowedVarsJson === null || versionId === null || contentMd === null) {
+    return null;
+  }
+  return {
+    slug,
+    allowed_vars_json: allowedVarsJson,
+    version_id: versionId,
+    content_md: contentMd,
+  };
+}
+
+function parsePrecheckRow(value: unknown): { readonly cnt: number; readonly total_tokens: number } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const cnt = parseFiniteNumber(rec["cnt"]);
+  const totalTokens = parseFiniteNumber(rec["total_tokens"]);
+  if (cnt === null || totalTokens === null) return null;
+  return { cnt, total_tokens: totalTokens };
+}
+
+function parseRecentMessageRow(value: unknown): { readonly role: string; readonly content_text: string } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const role = parseString(rec["role"]);
+  const contentText = parseString(rec["content_text"]);
+  if (role === null || contentText === null) return null;
+  return { role, content_text: contentText };
+}
+
+function clampNonNegativeTokens(value: number | undefined): number {
+  return value !== undefined && Number.isFinite(value) ? Math.max(0, value) : 0;
+}
 
 /**
  * Registers the workspace POST /api/threads/:id/turn route.
@@ -195,23 +241,18 @@ export function registerWorkspaceTurnRoutes(
         let auxiliaryTokensUsed = 0;
 
         try {
-          const promptRows = (
-            promptsBatchIndex >= 0 ? wave2Results[promptsBatchIndex]?.results ?? [] : []
-          ) as ReadonlyArray<ActivePromptRow>;
+          const promptRows =
+            promptsBatchIndex >= 0
+              ? readBatchRows(wave2Results[promptsBatchIndex], parseActivePromptRow)
+              : [];
           const promptMap = parsePromptRows(promptRows);
 
-          const precheckRows = (wave2Results[precheckBatchIndex]?.results ?? []) as ReadonlyArray<{
-            cnt: number;
-            total_tokens: number;
-          }>;
-          const precheckCount = Number(precheckRows[0]?.cnt ?? 0);
-          const precheckTokens = Number(precheckRows[0]?.total_tokens ?? 0);
+          const precheckRows = readBatchRows(wave2Results[precheckBatchIndex], parsePrecheckRow);
+          const precheckCount = precheckRows[0]?.cnt ?? 0;
+          const precheckTokens = precheckRows[0]?.total_tokens ?? 0;
 
           let activeCompactionSummary = thread.active_compaction_summary ?? "";
-          let recentMessages = (wave2Results[recentBatchIndex]?.results ?? []) as ReadonlyArray<{
-            role: string;
-            content_text: string;
-          }>;
+          let recentMessages = readBatchRows(wave2Results[recentBatchIndex], parseRecentMessageRow);
 
           const compactPrompt = promptMap.get("compaction.summarize") ?? null;
           if (
@@ -227,6 +268,8 @@ export function registerWorkspaceTurnRoutes(
               threadId,
               compactPrompt.contentMd,
               now,
+              fetch,
+              { messageCount: precheckCount, totalTokens: precheckTokens },
             );
             if (compactionResult.compacted) {
               activeCompactionSummary = compactionResult.summaryMarkdown ?? activeCompactionSummary;
@@ -289,7 +332,7 @@ export function registerWorkspaceTurnRoutes(
 
           const prismBaseUrl = c.env.PRISM_BASE_URL?.trim() ?? "";
           const prismPromise =
-            prismBaseUrl.length > 0 && precheckCount >= 1
+            prismBaseUrl.length > 0 && precheckCount >= 2 && thread.title_source !== "pending"
               ? classifyTurnWithPrism(
                   { baseUrl: prismBaseUrl, apiKey: creds.apiKey },
                   {
@@ -305,6 +348,15 @@ export function registerWorkspaceTurnRoutes(
             titlePromise ?? Promise.resolve(null),
             prismPromise ?? Promise.resolve(null),
           ]);
+
+          if (prismSettled.status === "fulfilled" && prismSettled.value !== null) {
+            auxiliaryTokensUsed += clampNonNegativeTokens(prismSettled.value.usage.inputTokens);
+            auxiliaryTokensUsed += clampNonNegativeTokens(prismSettled.value.usage.outputTokens);
+          }
+          if (titleSettled.status === "fulfilled" && titleSettled.value !== null) {
+            auxiliaryTokensUsed += clampNonNegativeTokens(titleSettled.value.usage?.totalTokens);
+          }
+
           if (completionSettled.status === "rejected") {
             throw completionSettled.reason;
           }
@@ -320,9 +372,6 @@ export function registerWorkspaceTurnRoutes(
               probabilities: p.probabilities,
               offTopicProb: p.offTopicProb,
             };
-            if (Number.isFinite(p.usage.inputTokens)) {
-              auxiliaryTokensUsed += Math.max(0, p.usage.inputTokens);
-            }
           } else if (prismSettled.status === "rejected") {
             const pErr = prismSettled.reason;
             setDebugInfo(c, {
@@ -341,12 +390,6 @@ export function registerWorkspaceTurnRoutes(
             attemptedAutoTitle = true;
             if (updatedTitleSource === "fallback") {
               setDebugInfo(c, { titleFallback: true, model: selectedModel });
-            }
-            if (
-              titleSettled.value.usage !== undefined &&
-              Number.isFinite(titleSettled.value.usage.totalTokens)
-            ) {
-              auxiliaryTokensUsed += Math.max(0, titleSettled.value.usage.totalTokens);
             }
           }
 

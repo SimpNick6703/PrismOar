@@ -166,6 +166,42 @@ describe("POST /api/threads/import-json chunked D1 inserts", () => {
     const emptyList: NormalizedImportMessage[] = [];
     expect(buildChunkedMessageInsertStatements(db, emptyList)).toEqual([]);
   });
+
+  it("rejects all-empty message arrays with HTTP 400 INVALID_IMPORT_MESSAGES and zero batch writes", async () => {
+    const csrfToken = "csrf-token-import-empty-msgs";
+    const csrfHash = await sha256Hex(csrfToken);
+    const { db, batchedStatements } = createImportMockDb(csrfHash);
+
+    const res = await worker.fetch(
+      new Request("https://prismoar.example.com/api/threads/import-json", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://prismoar.example.com",
+          Cookie: `__Host-session=session_token_import_0123456789abcdef; __Host-csrf=${csrfToken}`,
+          "X-CSRF-Token": csrfToken,
+        },
+        body: JSON.stringify({
+          title: "Empty Messages",
+          mode: "guided_chat",
+          messages: [
+            { role: "user", contentText: "" },
+            { role: "assistant", contentText: 123 },
+          ],
+        }),
+      }),
+      {
+        APP_ORIGIN: "https://prismoar.example.com",
+        ENVIRONMENT: "production",
+        DB: db,
+      },
+    );
+
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as ApiEnvelope<null>;
+    expect(body.responseCode).toBe("INVALID_IMPORT_MESSAGES");
+    expect(batchedStatements).toHaveLength(0);
+  });
 });
 
 describe("POST /api/threads/import-json streaming byte limit", () => {

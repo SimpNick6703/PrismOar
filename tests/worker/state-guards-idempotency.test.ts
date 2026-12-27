@@ -272,6 +272,94 @@ describe("net-new Worker state guards, prompt archiving, title stripping, and D1
         .prepare(`SELECT active_version_id FROM prompts WHERE slug = 'chat.system'`)
         .first<{ active_version_id: string }>();
       expect(active?.active_version_id).toBe(body.data.id);
+
+      // Unknown prompt slug returns 404 PROMPT_NOT_FOUND without triggering a FK 500 error.
+      const missingRes = await worker.fetch(
+        new Request("https://prismoar.test/api/admin/prompts/does.not.exist/versions", {
+          method: "POST",
+          headers: authHeaders(admin),
+          body: JSON.stringify({
+            contentMd: "<role>Should fail with 404</role>",
+            changeSummary: "Unknown slug",
+            publish: true,
+          }),
+        }),
+        env,
+      );
+      expect(missingRes.status).toBe(404);
+      const missingBody = (await missingRes.json()) as {
+        readonly success: boolean;
+        readonly responseCode: string;
+      };
+      expect(missingBody.success).toBe(false);
+      expect(missingBody.responseCode).toBe("PROMPT_NOT_FOUND");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("allows retrying POST /api/threads/:id/turn with the same Idempotency-Key after 502 TURN_UPSTREAM_FAILED", async () => {
+    const db = createSqliteD1();
+    try {
+      const user = await seedSession(db);
+      const env = makeEnv(db, {
+        SARVAM_API_KEY: "test-sarvam-key",
+        HOSTED_AI_BASE_URL: "https://api.sarvam.ai/v2",
+      });
+
+      const createRes = await worker.fetch(
+        new Request("https://prismoar.test/api/threads", {
+          method: "POST",
+          headers: authHeaders(user),
+          body: JSON.stringify({ mode: "guided_chat" }),
+        }),
+        env,
+      );
+      expect(createRes.status).toBe(201);
+      const created = (await createRes.json()) as { data: { id: string } };
+      const threadId = created.data.id;
+
+      const idemKey = "33333333-3333-4333-8333-333333333502";
+      const turnBody = JSON.stringify({ message: "Explain idempotent retry recovery" });
+
+      // First attempt: upstream completion fails with 500 -> worker returns 502 TURN_UPSTREAM_FAILED.
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("upstream error", { status: 500 }));
+      const firstTurn = await worker.fetch(
+        new Request(`https://prismoar.test/api/threads/${threadId}/turn`, {
+          method: "POST",
+          headers: authHeaders(user, { "Idempotency-Key": idemKey }),
+          body: turnBody,
+        }),
+        env,
+      );
+      expect(firstTurn.status).toBe(502);
+      const firstJson = (await firstTurn.json()) as { responseCode: string };
+      expect(firstJson.responseCode).toBe("TURN_UPSTREAM_FAILED");
+
+      // Second attempt with same Idempotency-Key and payload succeeds with 200.
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            model: "sarvam-105b",
+            choices: [{ message: { content: "Recovered turn answer." }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      const retryTurn = await worker.fetch(
+        new Request(`https://prismoar.test/api/threads/${threadId}/turn`, {
+          method: "POST",
+          headers: authHeaders(user, { "Idempotency-Key": idemKey }),
+          body: turnBody,
+        }),
+        env,
+      );
+      expect(retryTurn.status).toBe(200);
+      const retryJson = (await retryTurn.json()) as {
+        data: { assistantMessage: { contentText: string } };
+      };
+      expect(retryJson.data.assistantMessage.contentText).toBe("Recovered turn answer.");
     } finally {
       db.close();
     }

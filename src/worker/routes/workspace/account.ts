@@ -1,18 +1,56 @@
 import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope } from "../../../shared/api-envelope.js";
 import { utcDateKey } from "../../../shared/format-time.js";
-import { asTrimmedString, parseRecord } from "../../../shared/runtime-guards.js";
+import {
+  asTrimmedString,
+  parseFiniteNumber,
+  parseRecord,
+  parseString,
+} from "../../../shared/runtime-guards.js";
 import { queryAuditLogs, writeAuditLog } from "../../audit.js";
+import { readBatchRows } from "../../d1-rows.js";
 import type { AppEnv } from "../../env.js";
 import {
   jsonResponse,
-  readBoundedJson,
+  readBoundedJsonRecord,
   requireCsrf,
   requireSession,
   type AppContext,
   type AppVariables,
 } from "../../http-utils.js";
-import { getAppSetting, getCreditPolicy } from "../../settings-store.js";
+import {
+  getAppSetting,
+  parseCreditPolicyRows,
+  type AppSettingRow,
+} from "../../settings-store.js";
+
+function parsePolicyRow(value: unknown): AppSettingRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const key = parseString(rec["key"]);
+  const valueJson = parseString(rec["value_json"]);
+  if (key === null || valueJson === null) return null;
+  return { key, value_json: valueJson };
+}
+
+function parseCreditBalanceRow(
+  value: unknown,
+): { readonly spent_inr: number; readonly reserved_inr: number } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const spentInr = parseFiniteNumber(rec["spent_inr"]);
+  const reservedInr = parseFiniteNumber(rec["reserved_inr"]);
+  if (spentInr === null || reservedInr === null) return null;
+  return { spent_inr: spentInr, reserved_inr: reservedInr };
+}
+
+function parseByokExpiryRow(value: unknown): { readonly expires_at: number } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const expiresAt = parseFiniteNumber(rec["expires_at"]);
+  if (expiresAt === null) return null;
+  return { expires_at: expiresAt };
+}
 
 /**
  * Registers workspace user account routes (/api/me/credits, preferences, identities, audit-logs).
@@ -27,15 +65,35 @@ export function registerWorkspaceAccountRoutes(
       return auth.response;
     }
     const now = Date.now();
-    const policy = await getCreditPolicy(auth.db, now);
-    const bal = await auth.db
-      .prepare(`SELECT spent_inr, reserved_inr FROM credit_balances WHERE user_id = ?1 AND usage_date = ?2`)
-      .bind(auth.session.userId, utcDateKey(now))
-      .first<{ spent_inr: number; reserved_inr: number }>();
-    const hasSavedByok = await auth.db
-      .prepare(`SELECT expires_at FROM byok_credentials WHERE user_id = ?1 AND expires_at > ?2`)
-      .bind(auth.session.userId, now)
-      .first<{ expires_at: number }>();
+    const [policyResult, balanceResult, byokResult] = await auth.db.batch([
+      auth.db
+        .prepare(
+          `SELECT key, value_json
+           FROM app_settings
+           WHERE key IN (?1, ?2)
+           LIMIT 2`,
+        )
+        .bind("credits.daily_limit_inr", "credits.expires_at"),
+      auth.db
+        .prepare(
+          `SELECT spent_inr, reserved_inr
+           FROM credit_balances
+           WHERE user_id = ?1 AND usage_date = ?2
+           LIMIT 1`,
+        )
+        .bind(auth.session.userId, utcDateKey(now)),
+      auth.db
+        .prepare(
+          `SELECT expires_at
+           FROM byok_credentials
+           WHERE user_id = ?1 AND expires_at > ?2
+           LIMIT 1`,
+        )
+        .bind(auth.session.userId, now),
+    ]);
+    const policy = parseCreditPolicyRows(readBatchRows(policyResult, parsePolicyRow), now);
+    const bal = readBatchRows(balanceResult, parseCreditBalanceRow)[0] ?? null;
+    const hasSavedByok = readBatchRows(byokResult, parseByokExpiryRow)[0] ?? null;
 
     const used = (bal?.spent_inr ?? 0) + (bal?.reserved_inr ?? 0);
     const percentUsed =
@@ -91,11 +149,11 @@ export function registerWorkspaceAccountRoutes(
     if (csrfErr !== null) {
       return csrfErr;
     }
-    const parsed = await readBoundedJson(c, 8 * 1024);
+    const parsed = await readBoundedJsonRecord(c, 8 * 1024);
     if (!parsed.ok) {
       return parsed.response;
     }
-    const body = parseRecord(parsed.data);
+    const body = parsed.data;
     const modOptOut = body?.["moderationOptOut"] === true ? 1 : 0;
     const providerRaw = asTrimmedString(body?.["docIntelProvider"]);
     const docIntelProvider = providerRaw === "azure" ? "azure" : "sarvam";

@@ -1,13 +1,13 @@
 import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope } from "../../../shared/api-envelope.js";
-import { asTrimmedString, parseRecord } from "../../../shared/runtime-guards.js";
+import { asTrimmedString } from "../../../shared/runtime-guards.js";
 import { writeAuditLog } from "../../audit.js";
 import { decryptWithAad, encryptWithAad } from "../../crypto.js";
 import type { AppEnv } from "../../env.js";
 import {
   isReservedOutboundHeader,
   jsonResponse,
-  readBoundedJson,
+  readBoundedJsonRecord,
   requireAdmin,
   requireCsrf,
   type AppContext,
@@ -79,11 +79,11 @@ export function registerAdminObservabilityRoutes(
     if (csrfErr !== null) {
       return csrfErr;
     }
-    const parsed = await readBoundedJson(c, 16 * 1024);
+    const parsed = await readBoundedJsonRecord(c, 16 * 1024);
     if (!parsed.ok) {
       return parsed.response;
     }
-    const body = parseRecord(parsed.data);
+    const body = parsed.data;
     const name = asTrimmedString(body?.["name"]);
     const endpointUrl = asTrimmedString(body?.["endpointUrl"]);
     const authHeaderName = asTrimmedString(body?.["authHeaderName"]) || "Authorization";
@@ -127,6 +127,19 @@ export function registerAdminObservabilityRoutes(
         }),
       );
     }
+    const encryptionKey = c.env.CREDENTIAL_ENCRYPTION_KEY ?? "";
+    if (authorization.length > 0 && encryptionKey.length === 0) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 503,
+          responseCode: "ENCRYPTION_UNAVAILABLE",
+          message: "CREDENTIAL_ENCRYPTION_KEY is not configured.",
+          retryable: false,
+        }),
+      );
+    }
     const id = `otlp_${crypto.randomUUID()}`;
     const now = Date.now();
     await auth.db
@@ -137,9 +150,10 @@ export function registerAdminObservabilityRoutes(
       .bind(id, name, enabled, endpointUrl, authHeaderName, auth.session.userId, now, now)
       .run();
 
-    if (authorization.length > 0 && c.env.CREDENTIAL_ENCRYPTION_KEY !== undefined) {
+    let hasAuth = false;
+    if (authorization.length > 0 && encryptionKey.length > 0) {
       const secretKey = `otlp.${id}.authorization`;
-      const encrypted = await encryptWithAad(authorization, c.env.CREDENTIAL_ENCRYPTION_KEY, secretKey);
+      const encrypted = await encryptWithAad(authorization, encryptionKey, secretKey);
       await auth.db
         .prepare(
           `INSERT INTO encrypted_secrets (key, ciphertext, iv, key_version, last4, updated_by, updated_at)
@@ -147,6 +161,7 @@ export function registerAdminObservabilityRoutes(
         )
         .bind(secretKey, encrypted.ciphertext, encrypted.iv, c.env.CREDENTIAL_KEY_VERSION ?? "v1", maskSecretHint(authorization), auth.session.userId, now)
         .run();
+      hasAuth = true;
     }
     await writeAuditLog(auth.db, {
       scope: "admin",
@@ -165,7 +180,7 @@ export function registerAdminObservabilityRoutes(
       okEnvelope({
         requestId,
         statusCode: 201,
-        data: { id, name, enabled: enabled === 1, endpointUrl, authHeaderName, hasAuth: authorization.length > 0 },
+        data: { id, name, enabled: enabled === 1, endpointUrl, authHeaderName, hasAuth },
         message: "OTLP destination created.",
       }),
     );
