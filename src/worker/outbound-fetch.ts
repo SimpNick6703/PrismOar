@@ -89,3 +89,82 @@ export async function safeFetch<T>(
     await cancelResponseBody(response);
   }
 }
+
+const RESPONSE_TEXT_DECODER = new TextDecoder();
+
+/**
+ * Reads an upstream Response body as bytes while enforcing a strict byte ceiling.
+ * Checks Content-Length up front and cancels the ReadableStream immediately if
+ * received bytes exceed maxBytes.
+ */
+export async function readBoundedResponseBytes(
+  response: Response,
+  maxBytes: number,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const safeMaxBytes = Number.isFinite(maxBytes) && maxBytes >= 0 ? Math.floor(maxBytes) : 0;
+  const contentLengthHeader = response.headers.get("Content-Length");
+  if (contentLengthHeader !== null) {
+    const declaredBytes = Number(contentLengthHeader);
+    if (Number.isFinite(declaredBytes) && declaredBytes > safeMaxBytes) {
+      await cancelResponseBody(response);
+      throw new Error(`Upstream response body exceeds the ${safeMaxBytes}-byte limit.`);
+    }
+  }
+
+  const stream = response.body;
+  if (stream === null) {
+    return new Uint8Array(0);
+  }
+
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value === undefined || value.byteLength === 0) {
+        continue;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > safeMaxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore cancellation errors on synthetic or closed streams.
+        }
+        throw new Error(`Upstream response body exceeds the ${safeMaxBytes}-byte limit.`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (totalBytes === 0) {
+    return new Uint8Array(0);
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
+/**
+ * Reads and parses an upstream JSON Response body while enforcing a strict byte ceiling.
+ */
+export async function readBoundedResponseJson(
+  response: Response,
+  maxBytes: number,
+): Promise<unknown> {
+  const bytes = await readBoundedResponseBytes(response, maxBytes);
+  const text = RESPONSE_TEXT_DECODER.decode(bytes);
+  return JSON.parse(text) as unknown;
+}

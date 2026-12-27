@@ -3,11 +3,13 @@ import {
   parseRecord,
   parseString,
 } from "../../../shared/runtime-guards.js";
-import { safeFetch } from "../../outbound-fetch.js";
+import { readBoundedResponseJson, safeFetch } from "../../outbound-fetch.js";
 import { buildEndpointUrl } from "./openai-compat.js";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_PRISM_TURN_TIMEOUT_MS = 4_000;
+const MAX_PRISM_RESPONSE_BYTES = 64 * 1024;
+const MAX_PROB_MAP_ENTRIES = 16;
 export const DEFAULT_PRISM_MODEL = "sarvam-prism";
 
 export type PrismTurnRoute = "on_topic" | "detour" | "clarify";
@@ -71,10 +73,15 @@ function parseProbMap(value: unknown): Readonly<Record<string, number>> {
   const rec = parseRecord(value);
   if (rec === null) return {};
   const out: Record<string, number> = {};
+  let count = 0;
   for (const [k, v] of Object.entries(rec)) {
+    if (count >= MAX_PROB_MAP_ENTRIES) {
+      break;
+    }
     const num = parseFiniteNumber(v);
     if (num !== null) {
       out[k] = clampProb(num);
+      count += 1;
     }
   }
   return out;
@@ -149,7 +156,7 @@ export async function classifyTurnWithPrism(
       if (!response.ok) {
         throw new Error(`Prism systemone request failed with status ${response.status}.`);
       }
-      const raw: unknown = await response.json();
+      const raw = await readBoundedResponseJson(response, MAX_PRISM_RESPONSE_BYTES);
       const root = parseRecord(raw);
       const answers = parseRecord(root?.["answers"]);
       const routeAns = parseRecord(answers?.["route"]);
@@ -224,7 +231,7 @@ export async function routeDecision(
         throw new Error(`Prism decision request failed with status ${response.status}.`);
       }
 
-      const raw: unknown = await response.json();
+      const raw = await readBoundedResponseJson(response, MAX_PRISM_RESPONSE_BYTES);
       const root = parseRecord(raw);
       const routeValue = root?.["route"] ?? root?.["decision"] ?? root?.["label"];
       if (typeof routeValue !== "string" || routeValue.trim().length === 0) {

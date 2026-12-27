@@ -12,6 +12,7 @@ import {
   readBoundedBytes,
   requireCsrf,
   requireSession,
+  setDebugInfo,
   type AppContext,
   type AppVariables,
 } from "../../http-utils.js";
@@ -84,10 +85,27 @@ async function readUserPreferredDocProvider(
 function parseProviderParam(
   raw: string | undefined,
   fallback: DocIntelProviderId,
-): DocIntelProviderId {
+): DocIntelProviderId | null {
+  if (raw === undefined || raw.length === 0) return fallback;
   if (raw === "azure") return "azure";
   if (raw === "sarvam") return "sarvam";
-  return fallback;
+  return null;
+}
+
+function recordDocIntelUpstreamDebug(
+  c: AppContext,
+  stage: "doc_intel_submit" | "doc_intel_poll",
+  provider: DocIntelProviderId,
+  err: unknown,
+): void {
+  const errName = err instanceof Error ? err.name : "UnknownError";
+  const statusMatch = err instanceof Error ? /\bstatus\s+(\d{3})\b/i.exec(err.message) : null;
+  setDebugInfo(c, {
+    stage,
+    provider,
+    errorName: errName,
+    ...(statusMatch?.[1] !== undefined ? { upstreamStatus: Number(statusMatch[1]) } : {}),
+  });
 }
 
 function readAzureSessionHeaders(c: AppContext):
@@ -209,10 +227,34 @@ export function registerWorkspaceDocIntelRoutes(
 
     const preferredProvider = await readUserPreferredDocProvider(auth.db, auth.session.userId);
     const rawProvider = formData.get("provider");
+    if (rawProvider !== null && typeof rawProvider !== "string") {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 400,
+          responseCode: "INVALID_PROVIDER",
+          message: "Document extraction provider must be 'sarvam' or 'azure'.",
+          retryable: false,
+        }),
+      );
+    }
     const provider = parseProviderParam(
       typeof rawProvider === "string" ? rawProvider.trim().toLowerCase() : undefined,
       preferredProvider,
     );
+    if (provider === null) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 400,
+          responseCode: "INVALID_PROVIDER",
+          message: "Document extraction provider must be 'sarvam' or 'azure'.",
+          retryable: false,
+        }),
+      );
+    }
 
     const rawLanguage = formData.get("language");
     const language =
@@ -254,7 +296,6 @@ export function registerWorkspaceDocIntelRoutes(
     }
 
     const safeFilename = `doc-${crypto.randomUUID()}.${validation.extension}`;
-    const fileBytes = new Uint8Array(await file.arrayBuffer());
 
     let reservation: HostedCreditReservation | null = null;
     try {
@@ -265,7 +306,7 @@ export function registerWorkspaceDocIntelRoutes(
         }
         const result = await submitAzureDocJob(
           { endpoint: azureHeaders.endpoint, apiKey: azureHeaders.apiKey },
-          { fileBytes, safeFilename, mimeType: validation.mime, language },
+          { file, safeFilename, mimeType: validation.mime, language },
         );
         const recorded = await recordDocIntelJobOwnership(auth.db, {
           jobId: result.jobId,
@@ -345,7 +386,7 @@ export function registerWorkspaceDocIntelRoutes(
           baseUrl: c.env.DOC_AI_BASE_URL ?? DEFAULT_SARVAM_DOC_AI_BASE_URL,
           apiKey: creds.apiKey,
         },
-        { fileBytes, safeFilename, mimeType: validation.mime, language },
+        { file, safeFilename, mimeType: validation.mime, language },
       );
 
       const recorded = await recordDocIntelJobOwnership(auth.db, {
@@ -395,7 +436,7 @@ export function registerWorkspaceDocIntelRoutes(
           message: "Document submitted to Sarvam Document AI.",
         }),
       );
-    } catch {
+    } catch (err: unknown) {
       if (reservation !== null) {
         try {
           await releaseHostedCreditReservation(auth.db, reservation, Date.now());
@@ -403,6 +444,7 @@ export function registerWorkspaceDocIntelRoutes(
           // Best-effort release; cron also reclaims stale reservations after TTL.
         }
       }
+      recordDocIntelUpstreamDebug(c, "doc_intel_submit", provider, err);
       return jsonResponse<null>(
         requestId,
         errorEnvelope({
@@ -442,6 +484,18 @@ export function registerWorkspaceDocIntelRoutes(
       c.req.query("provider")?.trim().toLowerCase(),
       preferredProvider,
     );
+    if (provider === null) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 400,
+          responseCode: "INVALID_PROVIDER",
+          message: "Document extraction provider must be 'sarvam' or 'azure'.",
+          retryable: false,
+        }),
+      );
+    }
 
     const now = Date.now();
     const ownedJob = await auth.db
@@ -554,7 +608,8 @@ export function registerWorkspaceDocIntelRoutes(
           message: `Document job status: ${poll.status}.`,
         }),
       );
-    } catch {
+    } catch (err: unknown) {
+      recordDocIntelUpstreamDebug(c, "doc_intel_poll", provider, err);
       return jsonResponse<null>(
         requestId,
         errorEnvelope({

@@ -8,6 +8,8 @@ export {
   cancelResponseBody,
   clampOutboundTimeoutMs,
   isReservedOutboundHeader,
+  readBoundedResponseBytes,
+  readBoundedResponseJson,
   safeFetch,
   type SafeFetchOptions,
 } from "./outbound-fetch.js";

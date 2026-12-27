@@ -356,4 +356,40 @@ describe("POST /api/tts", () => {
       harness.close();
     }
   });
+
+  it("returns HTTP 400 on unsupported TTS language, invalid voice/model, or out-of-range pace", async () => {
+    const { harness, env, headers } = await seedAuthedEnv();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      const cases: Array<{ readonly body: Record<string, unknown>; readonly expectedCode: string }> = [
+        { body: { text: "Hello", language: "as-IN" }, expectedCode: "INVALID_TTS_LANGUAGE" },
+        { body: { text: "Hello", language: "xx-ZZ" }, expectedCode: "INVALID_TTS_LANGUAGE" },
+        { body: { text: "Hello", language: "" }, expectedCode: "INVALID_TTS_LANGUAGE" },
+        { body: { text: "Hello", voice: "bad voice!" }, expectedCode: "INVALID_TTS_VOICE" },
+        { body: { text: "Hello", voice: "" }, expectedCode: "INVALID_TTS_VOICE" },
+        { body: { text: "Hello", model: "bad model$" }, expectedCode: "INVALID_TTS_MODEL" },
+        { body: { text: "Hello", pace: 0.4 }, expectedCode: "INVALID_TTS_PACE" },
+        { body: { text: "Hello", pace: 2.5 }, expectedCode: "INVALID_TTS_PACE" },
+        { body: { text: "Hello", pace: "fast" }, expectedCode: "INVALID_TTS_PACE" },
+      ];
+
+      for (const testCase of cases) {
+        const res = await worker.fetch(
+          new Request(`${BASE_URL}/api/tts`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(testCase.body),
+          }),
+          env,
+        );
+        expect(res.status).toBe(400);
+        const json = (await res.json()) as { responseCode: string };
+        expect(json.responseCode).toBe(testCase.expectedCode);
+      }
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      harness.close();
+    }
+  });
 });

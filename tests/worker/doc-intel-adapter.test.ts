@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  encodeBytesToBase64Chunked,
   pollAzureDocJob,
   submitAzureDocJob,
 } from "../../src/worker/providers/doc-intel/azure.js";
@@ -11,9 +10,10 @@ import {
 } from "../../src/worker/providers/doc-intel/sarvam.js";
 
 const PDF_SAMPLE = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0x0a]);
+const PDF_BLOB = new Blob([PDF_SAMPLE], { type: "application/pdf" });
 
 describe("Sarvam Document AI adapter", () => {
-  it("submits multipart/form-data with api-subscription-key, BCP-47 language, and output_format=json", async () => {
+  it("submits multipart/form-data with api-subscription-key, BCP-47 language, output_format=json, and single-Blob forwarding", async () => {
     const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
       expect(String(url)).toBe("https://api.sarvam.ai/doc-ai/v1/job/parse");
       const headers = new Headers(init?.headers);
@@ -26,6 +26,7 @@ describe("Sarvam Document AI adapter", () => {
       const uploaded = fd.get("file");
       expect(uploaded).toBeInstanceOf(File);
       expect((uploaded as File).name).toBe("doc-safe-id.pdf");
+      expect(new Uint8Array(await (uploaded as File).arrayBuffer())).toEqual(PDF_SAMPLE);
       return new Response(JSON.stringify({ job_id: "job_12345678", status: "pending" }), {
         status: 202,
         headers: { "Content-Type": "application/json" },
@@ -35,7 +36,7 @@ describe("Sarvam Document AI adapter", () => {
     const result = await submitSarvamDocJob(
       { apiKey: "sk_sarvam_test_123456" },
       {
-        fileBytes: PDF_SAMPLE,
+        file: PDF_BLOB,
         safeFilename: "doc-safe-id.pdf",
         mimeType: "application/pdf",
         language: "hi-IN",
@@ -43,6 +44,82 @@ describe("Sarvam Document AI adapter", () => {
       fetchMock,
     );
     expect(result).toEqual({ provider: "sarvam", jobId: "job_12345678", status: "pending" });
+  });
+
+  it("resets pageCount when documents[*].pages has empty blocks and root.pages provides fallback content", () => {
+    const formatted = formatSarvamResultsMarkdown({
+      documents: [
+        {
+          pages: [
+            { page_number: 1, blocks: [] },
+            { page_number: 2, blocks: [{ reading_order: 1, text: "   " }] },
+          ],
+        },
+      ],
+      pages: [
+        { page_number: 1, blocks: [{ reading_order: 1, layout_tag: "paragraph", text: "Page one" }] },
+        { page_number: 2, blocks: [{ reading_order: 1, layout_tag: "paragraph", text: "Page two" }] },
+      ],
+    });
+    expect(formatted.pageCount).toBe(2);
+    expect(formatted.markdown).toBe("Page one\n\n---\n\nPage two");
+  });
+
+  it("rejects oversized Sarvam submit, status, and results JSON responses", async () => {
+    const oversizedHeaderFetch = vi.fn<typeof fetch>(async () =>
+      new Response("{}", {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": String(10 * 1024 * 1024),
+        },
+      }),
+    );
+
+    await expect(
+      submitSarvamDocJob(
+        { apiKey: "sk_sarvam_test_123456" },
+        {
+          file: PDF_BLOB,
+          safeFilename: "doc-safe-id.pdf",
+          mimeType: "application/pdf",
+          language: "en-IN",
+        },
+        oversizedHeaderFetch,
+      ),
+    ).rejects.toThrow(/exceeds/i);
+
+    await expect(
+      pollSarvamDocJob(
+        { apiKey: "sk_sarvam_test_123456" },
+        "job_12345678",
+        oversizedHeaderFetch,
+      ),
+    ).rejects.toThrow(/exceeds/i);
+
+    const oversizedResultsFetch = vi.fn<typeof fetch>(async (url) => {
+      if (String(url).endsWith("/status")) {
+        return new Response(
+          JSON.stringify({ job_id: "job_12345678", status: "completed", usage: { pages_total: 1 } }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": String(10 * 1024 * 1024),
+        },
+      });
+    });
+
+    await expect(
+      pollSarvamDocJob(
+        { apiKey: "sk_sarvam_test_123456" },
+        "job_12345678",
+        oversizedResultsFetch,
+      ),
+    ).rejects.toThrow(/exceeds/i);
   });
 
   it("sorts structured blocks by reading_order and polls completed results in <= 2 calls", async () => {
@@ -98,24 +175,16 @@ describe("Sarvam Document AI adapter", () => {
 });
 
 describe("Azure Document Intelligence adapter", () => {
-  it("encodes bytes into valid chunked RFC 4648 base64 across multiple 32 KiB chunks", () => {
-    const large = new Uint8Array(70_000);
-    for (let i = 0; i < large.length; i += 1) {
-      large[i] = i % 256;
-    }
-    const encoded = encodeBytesToBase64Chunked(large);
-    const decoded = Buffer.from(encoded, "base64");
-    expect(decoded.byteLength).toBe(large.byteLength);
-    expect(decoded[69_999]).toBe(large[69_999]);
-  });
-
-  it("submits base64Source markdown layout analysis and rejects mismatched Operation-Location origin", async () => {
+  it("submits raw binary Blob payload with validated Content-Type and rejects mismatched Operation-Location origin", async () => {
     const okFetch = vi.fn<typeof fetch>(async (url, init) => {
       expect(String(url)).toBe(
         "https://contoso.cognitiveservices.azure.com/documentintelligence/documentModels/prebuilt-layout:analyze?api-version=2024-11-30&outputContentFormat=markdown",
       );
       const headers = new Headers(init?.headers);
       expect(headers.get("Ocp-Apim-Subscription-Key")).toBe("azure_secret_key_123");
+      expect(headers.get("Content-Type")).toBe("application/pdf");
+      expect(headers.get("Accept")).toBe("application/json");
+      expect(init?.body).toBe(PDF_BLOB);
       return new Response(null, {
         status: 202,
         headers: {
@@ -131,7 +200,7 @@ describe("Azure Document Intelligence adapter", () => {
         apiKey: "azure_secret_key_123",
       },
       {
-        fileBytes: PDF_SAMPLE,
+        file: PDF_BLOB,
         safeFilename: "doc-test.pdf",
         mimeType: "application/pdf",
         language: "en-IN",
@@ -156,7 +225,7 @@ describe("Azure Document Intelligence adapter", () => {
           apiKey: "azure_secret_key_123",
         },
         {
-          fileBytes: PDF_SAMPLE,
+          file: PDF_BLOB,
           safeFilename: "doc-test.pdf",
           mimeType: "application/pdf",
           language: "en-IN",
@@ -164,6 +233,29 @@ describe("Azure Document Intelligence adapter", () => {
         hijackFetch,
       ),
     ).rejects.toThrow(/origin mismatch/i);
+  });
+
+  it("rejects oversized Azure poll JSON responses", async () => {
+    const oversizedFetch = vi.fn<typeof fetch>(async () =>
+      new Response("{}", {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": String(10 * 1024 * 1024),
+        },
+      }),
+    );
+
+    await expect(
+      pollAzureDocJob(
+        {
+          endpoint: "https://contoso.cognitiveservices.azure.com",
+          apiKey: "azure_secret_key_123",
+        },
+        "res_abc1234567",
+        oversizedFetch,
+      ),
+    ).rejects.toThrow(/exceeds/i);
   });
 
   it("polls succeeded Azure analyzeResult markdown content", async () => {

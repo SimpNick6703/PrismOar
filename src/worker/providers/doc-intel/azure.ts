@@ -1,5 +1,5 @@
 import { parseRecord, parseString } from "../../../shared/runtime-guards.js";
-import { safeFetch } from "../../outbound-fetch.js";
+import { readBoundedResponseJson, safeFetch } from "../../outbound-fetch.js";
 import { assertSafeHttpsUrl } from "../../security.js";
 import {
   boundExtractedMarkdown,
@@ -11,7 +11,7 @@ import {
 const AZURE_API_VERSION = "2024-11-30";
 const SUBMIT_TIMEOUT_MS = 30_000;
 const POLL_TIMEOUT_MS = 15_000;
-const BASE64_CHUNK_BYTES = 32_766; // Exact multiple of 3 to avoid mid-stream padding.
+const MAX_AZURE_POLL_RESPONSE_BYTES = 8 * 1024 * 1024;
 const RESULT_ID_RE = /\/analyzeResults\/([A-Za-z0-9_-]{8,128})(?:\?|$)/;
 
 export interface AzureDocIntelConfig {
@@ -20,30 +20,14 @@ export interface AzureDocIntelConfig {
   readonly timeoutMs?: number | undefined;
 }
 
-/**
- * Encodes bytes into RFC 4648 base64 in 32 KiB chunks to prevent call-stack overflow
- * and reduce temporary string allocations inside Workers isolates.
- */
-export function encodeBytesToBase64Chunked(bytes: Uint8Array): string {
-  const parts: string[] = [];
-  for (let offset = 0; offset < bytes.byteLength; offset += BASE64_CHUNK_BYTES) {
-    const slice = bytes.subarray(offset, Math.min(offset + BASE64_CHUNK_BYTES, bytes.byteLength));
-    let binary = "";
-    for (let i = 0; i < slice.byteLength; i += 1) {
-      binary += String.fromCharCode(slice[i] ?? 0);
-    }
-    parts.push(btoa(binary));
-  }
-  return parts.join("");
-}
-
 function buildAzureOrigin(endpoint: string): string {
   return assertSafeHttpsUrl(endpoint.trim()).origin;
 }
 
 /**
  * Submits a transient document layout analysis job to Azure Document Intelligence
- * (`prebuilt-layout`, API `2024-11-30`, `outputContentFormat=markdown`) via BYOK credentials.
+ * (`prebuilt-layout`, API `2024-11-30`, `outputContentFormat=markdown`) via BYOK credentials
+ * using raw binary upload with the magic-byte validated Content-Type.
  */
 export async function submitAzureDocJob(
   config: AzureDocIntelConfig,
@@ -52,7 +36,6 @@ export async function submitAzureDocJob(
 ): Promise<DocIntelSubmitResult> {
   const origin = buildAzureOrigin(config.endpoint);
   const analyzeUrl = `${origin}/documentintelligence/documentModels/prebuilt-layout:analyze?api-version=${AZURE_API_VERSION}&outputContentFormat=markdown`;
-  const base64Source = encodeBytesToBase64Chunked(input.fileBytes);
 
   return safeFetch(
     analyzeUrl,
@@ -60,10 +43,10 @@ export async function submitAzureDocJob(
       method: "POST",
       headers: {
         "Ocp-Apim-Subscription-Key": config.apiKey,
-        "Content-Type": "application/json",
+        "Content-Type": input.mimeType,
         Accept: "application/json",
       },
-      body: JSON.stringify({ base64Source }),
+      body: input.file,
       timeoutMs: config.timeoutMs ?? SUBMIT_TIMEOUT_MS,
       fetchImpl,
     },
@@ -119,7 +102,7 @@ export async function pollAzureDocJob(
       if (!response.ok) {
         throw new Error(`Azure Doc AI poll failed with status ${response.status}.`);
       }
-      const raw: unknown = await response.json();
+      const raw = await readBoundedResponseJson(response, MAX_AZURE_POLL_RESPONSE_BYTES);
       const root = parseRecord(raw);
       const statusRaw = (parseString(root?.["status"]) ?? "running").toLowerCase();
       if (statusRaw === "failed") {
