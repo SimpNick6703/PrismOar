@@ -191,7 +191,7 @@ const MessageList = memo(function MessageList({
                 )}
               </span>
               <span className="ws-msg-actions">
-                {signedIn && msg.role === "assistant" && (
+                {signedIn && msg.role === "assistant" && msg.text.trim().length > 0 && (
                   <button
                     type="button"
                     className="btn btn-sm ws-listen-btn"
@@ -211,7 +211,17 @@ const MessageList = memo(function MessageList({
                 <span>{formatLocalDateTime(msg.createdAtMs)}</span>
               </span>
             </div>
-            {msg.role === "assistant" ? <SafeMarkdown text={msg.text} /> : <div>{msg.text}</div>}
+            {msg.role === "assistant" ? (
+              msg.text.length === 0 ? (
+                <div className="starter-meta" role="status">
+                  Streaming response...
+                </div>
+              ) : (
+                <SafeMarkdown text={msg.text} />
+              )
+            ) : (
+              <div>{msg.text}</div>
+            )}
             {showError && (
               <div className="ws-tts-error" role="alert">
                 {ttsErrorMessage}
