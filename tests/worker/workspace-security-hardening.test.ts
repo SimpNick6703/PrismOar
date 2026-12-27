@@ -161,7 +161,9 @@ describe("workspace Git export hardening", () => {
       expect(dbCount.cnt).toBe(5);
 
       // Verify a no-op export matching last_export_hash still returns 200 NO_CHANGES_TO_EXPORT.
-      const firstBody = (await responses[0]?.json()) as {
+      const okIndex = responses.findIndex((r) => r.status === 200);
+      expect(okIndex).toBeGreaterThanOrEqual(0);
+      const firstBody = (await responses[okIndex]?.json()) as {
         data?: { contentSha256?: string; repoName?: string };
       };
       expect(firstBody.data?.repoName).toBeDefined();
@@ -179,7 +181,7 @@ describe("workspace Git export hardening", () => {
 
       const noOpRes = await worker.fetch(
         authedRequest(auth, "POST", "/api/threads/thr_race/export-git/prepare", {
-          files: [{ path: "notes/export-0.md", content: "# Export 0\n" }],
+          files: [{ path: `notes/export-${okIndex}.md`, content: `# Export ${okIndex}\n` }],
         }),
         auth.env,
       );
