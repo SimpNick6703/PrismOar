@@ -341,7 +341,7 @@ a {
 
 .main-container.workspace-wide {
   max-width: none;
-  padding: 14px 16px 28px;
+  padding: 12px 16px 16px;
 }
 
 .hero {
@@ -1551,7 +1551,7 @@ a {
 }
 
 .ws-layout-lr .ws-chat-height-md {
-  height: 420px;
+  height: clamp(320px, calc(100vh - 520px), 420px);
 }
 
 .ws-layout-lr .ws-chat-height-lg {
@@ -2097,8 +2097,8 @@ a {
     position: static;
     display: flex;
     justify-content: flex-end;
-    margin-top: 8px;
-    padding: 0 4px 12px;
+    margin-top: 4px;
+    padding: 0 4px 16px;
   }
 
   .footer {
@@ -2184,7 +2184,7 @@ a {
   .home-center {
     min-height: auto;
     justify-content: flex-start;
-    padding: 12px 4px 24px;
+    padding: 12px 4px 10px;
   }
 
   .home-heading {
@@ -2253,6 +2253,10 @@ a {
   .footer {
     padding: 6px 12px;
     font-size: 0.72rem;
+  }
+
+  .footer-copy {
+    display: none;
   }
 
   .footer-meta-row {
