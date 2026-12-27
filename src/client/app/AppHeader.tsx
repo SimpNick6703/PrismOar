@@ -84,8 +84,6 @@ export function AppHeader({
               "diff",
               ...(me !== null ? (["settings"] as const) : []),
               ...(me?.effectiveRole === "admin" ? (["admin"] as const) : []),
-              "privacy",
-              "terms",
             ] as const
           ).map((id) => (
             <a
@@ -101,27 +99,6 @@ export function AppHeader({
         </nav>
 
         <div className="topbar-right">
-          <button
-            type="button"
-            className="health-pill"
-            title={
-              health.requestId !== null
-                ? `Request ID: ${health.requestId}${health.checkedAt !== null ? ` · checked ${health.checkedAt}` : ""} (click to re-ping)`
-                : "Click to re-ping /api/health"
-            }
-            onClick={onCheckHealth}
-          >
-            <span className={`health-dot${health.status === "error" ? " err" : ""}`} />
-            <span>
-              {health.status === "idle"
-                ? "api: check"
-                : health.status === "loading"
-                  ? "api: checking..."
-                  : health.status === "ok"
-                    ? "api: ok"
-                    : "api: error"}
-            </span>
-          </button>
           <span className="sr-only" role="status" aria-live="polite">
             {health.status === "idle" || health.status === "loading"
               ? ""
@@ -149,6 +126,18 @@ export function AppHeader({
           />
         </div>
       </header>
+
+      {health.status === "error" && (
+        <div className="health-error-banner" role="alert">
+          <span>
+            API health check failed
+            {health.requestId !== null ? ` (req: ${health.requestId.slice(0, 8)})` : ""}.
+          </span>
+          <button type="button" className="btn btn-sm" onClick={onCheckHealth}>
+            Retry
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -80,7 +80,11 @@ export function WorkspaceView({
   onThreadsLoaded,
 }: WorkspaceViewProps): ReactElement {
   const [orientation, setOrientation] = useState<Orientation>("LR");
-  const [leftCollapsed, setLeftCollapsed] = useState(false);
+  const [leftCollapsed, setLeftCollapsed] = useState<boolean>(() =>
+    typeof window !== "undefined" && typeof window.innerWidth === "number"
+      ? window.innerWidth < 768
+      : false,
+  );
   const [chatCollapsed, setChatCollapsed] = useState(false);
   const [starterFilesOpen, setStarterFilesOpen] = useState(false);
   const [selectedFilePath, setSelectedFilePath] = useState<string>(

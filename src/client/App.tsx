@@ -510,14 +510,49 @@ export function App(): ReactElement {
       </main>
 
       <footer className="footer">
-        <span>PrismOar · MIT License · Interactive skill-learning workspace</span>
-        <span>
-          <a href="/llms.md">llms.md</a> · <a href="/robots.txt">robots.txt</a> ·{" "}
-          <a href="/api/health">/api/health</a>
+        <span className="footer-copy">
+          PrismOar · MIT License · Interactive skill-learning workspace
         </span>
+        <div className="footer-meta-row">
+          <nav className="footer-links" aria-label="Footer navigation">
+            <a href="/privacy" onClick={(event) => handleNavClick(event, "privacy")}>
+              Privacy
+            </a>
+            <span aria-hidden="true">·</span>
+            <a href="/terms" onClick={(event) => handleNavClick(event, "terms")}>
+              Terms
+            </a>
+            <span aria-hidden="true">·</span>
+            <a href="/llms.md">llms.md</a>
+            <span aria-hidden="true">·</span>
+            <a href="/robots.txt">robots.txt</a>
+            <span aria-hidden="true">·</span>
+            <a href="/api/health">/api/health</a>
+            <button
+              type="button"
+              className="health-pill"
+              title={
+                health.requestId !== null
+                  ? `Request ID: ${health.requestId}${health.checkedAt !== null ? ` · checked ${health.checkedAt}` : ""} (click to re-ping)`
+                  : "Click to re-ping /api/health"
+              }
+              onClick={() => void checkHealth()}
+            >
+              <span className={`health-dot${health.status === "error" ? " err" : ""}`} />
+              <span>
+                {health.status === "idle"
+                  ? "api: check"
+                  : health.status === "loading"
+                    ? "api: checking..."
+                    : health.status === "ok"
+                      ? "api: ok"
+                      : "api: error"}
+              </span>
+            </button>
+          </nav>
+          <CircuitMiniGame />
+        </div>
       </footer>
-
-      <CircuitMiniGame />
     </div>
   );
 }

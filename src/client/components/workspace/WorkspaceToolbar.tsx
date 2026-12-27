@@ -1,4 +1,4 @@
-import type { ReactElement } from "react";
+import { useEffect, useRef, type ReactElement } from "react";
 import { getSessionByokKey } from "../../api.js";
 import type { WorkspaceModelItem } from "../../workspace-state.js";
 import { LAST_MODEL_STORAGE_KEY, type CreditsSummary, type Orientation } from "./parsers.js";
@@ -50,6 +50,37 @@ export function WorkspaceToolbar({
   workspaceError,
   onDismissError,
 }: WorkspaceToolbarProps): ReactElement {
+  const exportMenuRef = useRef<HTMLDetailsElement | null>(null);
+  const exportSummaryRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    function onPointerDown(event: PointerEvent): void {
+      const menu = exportMenuRef.current;
+      if (menu !== null && menu.open && event.target instanceof Node && !menu.contains(event.target)) {
+        menu.open = false;
+      }
+    }
+    function onKeyDown(event: KeyboardEvent): void {
+      const menu = exportMenuRef.current;
+      if (event.key === "Escape" && menu !== null && menu.open) {
+        menu.open = false;
+        exportSummaryRef.current?.focus();
+      }
+    }
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, []);
+
+  function closeExportMenu(): void {
+    if (exportMenuRef.current !== null) {
+      exportMenuRef.current.open = false;
+    }
+  }
+
   return (
     <>
       <div className="ws-toolbar">
@@ -120,56 +151,83 @@ export function WorkspaceToolbar({
                 : `credits: ${credits.percentUsed}% used`}
             </span>
           )}
-          <button type="button" className="btn btn-sm btn-primary" onClick={onExportJson}>
-            Export
-          </button>
           {signedIn && (
-            <>
-              <label className={`btn btn-sm ws-import-label${importing ? " is-disabled" : ""}`}>
-                {importing ? "Importing..." : "Import JSON"}
-                <input
-                  type="file"
-                  className="sr-only"
-                  accept=".json,application/json"
-                  disabled={importing}
-                  aria-label="Import thread JSON file"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    e.target.value = "";
-                    if (file !== undefined) {
-                      void onImportJsonFile(file);
-                    }
-                  }}
-                />
-              </label>
-              <button
-                type="button"
-                className="btn btn-sm"
-                aria-expanded={docIntelOpen}
-                onClick={onToggleDocIntel}
-              >
-                Doc AI
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={activeThreadId === null || preparingGitSnapshot}
-                aria-label={
-                  activeThreadId === null
-                    ? "Git Snapshot (open or start a saved thread first)"
-                    : "Prepare Git Snapshot"
-                }
-                title={
-                  activeThreadId === null
-                    ? "Open or start a saved thread before creating a Git snapshot."
-                    : undefined
-                }
-                onClick={() => void onPrepareGitSnapshot()}
-              >
-                {preparingGitSnapshot ? "Preparing..." : "Git Snapshot"}
-              </button>
-            </>
+            <button
+              type="button"
+              className="btn btn-sm"
+              aria-expanded={docIntelOpen}
+              onClick={onToggleDocIntel}
+            >
+              Doc AI
+            </button>
           )}
+          <details ref={exportMenuRef} className="ws-export-menu">
+            <summary ref={exportSummaryRef} className="btn btn-sm btn-primary ws-export-summary">
+              Export / Sync
+            </summary>
+            <div className="ws-export-menu-panel" role="region" aria-label="Export and sync actions">
+              <button
+                type="button"
+                className="btn btn-sm ws-export-menu-item"
+                onClick={() => {
+                  onExportJson();
+                  closeExportMenu();
+                }}
+              >
+                Export JSON
+              </button>
+              {signedIn && (
+                <>
+                  <label
+                    className={`btn btn-sm ws-import-label ws-export-menu-item${importing ? " is-disabled" : ""}`}
+                  >
+                    {importing ? "Importing..." : "Import JSON"}
+                    <input
+                      type="file"
+                      className="sr-only"
+                      accept=".json,application/json"
+                      disabled={importing}
+                      aria-label="Import thread JSON file"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = "";
+                        closeExportMenu();
+                        if (file !== undefined) {
+                          void onImportJsonFile(file);
+                        }
+                      }}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="btn btn-sm ws-export-menu-item"
+                    disabled={activeThreadId === null || preparingGitSnapshot}
+                    aria-label={
+                      activeThreadId === null
+                        ? "Git Snapshot (select or start a saved thread first)"
+                        : "Prepare Git Snapshot"
+                    }
+                    title={
+                      activeThreadId === null
+                        ? "Select or start a saved thread to create a Git snapshot"
+                        : "Create a branchable Git snapshot in Cloudflare Artifacts"
+                    }
+                    onClick={() => {
+                      closeExportMenu();
+                      void onPrepareGitSnapshot();
+                    }}
+                  >
+                    {preparingGitSnapshot ? "Preparing..." : "Git Snapshot"}
+                  </button>
+                  {activeThreadId === null && (
+                    <span className="ws-menu-hint">
+                      Select or start a saved thread to create a Git snapshot.
+                    </span>
+                  )}
+                </>
+              )}
+            </div>
+          </details>
         </div>
       </div>
 

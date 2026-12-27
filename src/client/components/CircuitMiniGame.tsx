@@ -41,7 +41,7 @@ class MiniGameErrorBoundary extends Component<
   public override render(): ReactNode {
     if (this.state.hasError) {
       return (
-        <aside id="board-duel-panel" className="minigame-dock" aria-label="Board Duel unavailable">
+        <aside id="board-duel-panel" className="minigame-popover" aria-label="Board Duel unavailable">
           <div className="minigame-card">
             <div className="tile-head">
               <span className="tile-tag">vs ai</span>
@@ -67,8 +67,8 @@ class MiniGameErrorBoundary extends Component<
 
 /**
  * Optional 100% client-side AI-only 3x3 adjacent alignment duel.
- * Renders only the lightweight collapsed dock button initially and lazily
- * loads the expanded board and minigame logic on first click.
+ * Renders the trigger inline inside the footer row and lazily loads the
+ * popover panel opening above it on first click so it never overlaps content.
  *
  * Example:
  * ```tsx
@@ -98,25 +98,21 @@ export function CircuitMiniGame(): ReactElement {
   }, []);
 
   return (
-    <>
-      {!open && (
-        <div className="minigame-dock">
-          <button
-            ref={launcherRef}
-            type="button"
-            className="btn btn-sm"
-            aria-expanded={false}
-            aria-controls="board-duel-panel"
-            onClick={() => {
-              hasInteractedRef.current = true;
-              setHasOpened(true);
-              setOpen(true);
-            }}
-          >
-            Board Duel
-          </button>
-        </div>
-      )}
+    <div className="minigame-anchor">
+      <button
+        ref={launcherRef}
+        type="button"
+        className="btn btn-sm"
+        aria-expanded={open}
+        aria-controls="board-duel-panel"
+        onClick={() => {
+          hasInteractedRef.current = true;
+          setHasOpened(true);
+          setOpen((prev) => !prev);
+        }}
+      >
+        Board Duel
+      </button>
       {hasOpened && (
         <MiniGameErrorBoundary onReset={() => handleHide(true)}>
           <Suspense
@@ -124,7 +120,7 @@ export function CircuitMiniGame(): ReactElement {
               open ? (
                 <aside
                   id="board-duel-panel"
-                  className="minigame-dock"
+                  className="minigame-popover"
                   aria-label="Loading Board Duel"
                 >
                   <div className="minigame-card">
@@ -140,6 +136,6 @@ export function CircuitMiniGame(): ReactElement {
           </Suspense>
         </MiniGameErrorBoundary>
       )}
-    </>
+    </div>
   );
 }
