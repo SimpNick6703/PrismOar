@@ -337,7 +337,7 @@ export function nodeStroke(kind: LearningNode["kind"], status: LearningNode["sta
   if (kind === "branch") return "var(--teal)";
   if (status === "active") return "var(--amber)";
   if (kind === "start" || status === "covered") return "var(--accent)";
-  return "var(--border-strong)";
+  return "var(--border-control)";
 }
 
 export const MAP_NODE_WIDTH = 168;
