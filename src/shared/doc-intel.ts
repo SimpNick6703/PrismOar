@@ -52,6 +52,8 @@ export type DocIntelProviderId = "sarvam" | "azure";
 export const DOC_INTEL_LIMITS = {
   /** Cloudflare Workers Free HTTP request body limit (100 MB). */
   maxWorkerPayloadBytes: 100 * 1024 * 1024,
+  /** Streaming multipart request body ceiling (20 MiB Sarvam file + 1 MiB framing overhead). */
+  maxMultipartPayloadBytes: 21 * 1024 * 1024,
   /** Combined raw-file budget aligned with multipart handling headroom. */
   maxFilesPerRequest: 1,
   /** Per-file cap for Sarvam multipart upload (20 MB). */

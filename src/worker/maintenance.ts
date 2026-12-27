@@ -155,6 +155,14 @@ export async function expireTransientRecords(
          )`,
       )
       .bind(nowMs, safeLimit),
+    db
+      .prepare(
+        `DELETE FROM doc_intel_jobs
+         WHERE rowid IN (
+           SELECT rowid FROM doc_intel_jobs WHERE expires_at <= ?1 LIMIT ?2
+         )`,
+      )
+      .bind(nowMs, safeLimit),
   ]);
 
   const expiredRes = await db

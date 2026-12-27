@@ -176,6 +176,10 @@ export async function requireAdmin(
   return auth;
 }
 
+export type BoundedBytesResult =
+  | { readonly ok: true; readonly bytes: Uint8Array<ArrayBuffer> }
+  | { readonly ok: false; readonly response: Response };
+
 export type BoundedTextResult =
   | { readonly ok: true; readonly text: string }
   | { readonly ok: false; readonly response: Response };
@@ -200,13 +204,14 @@ function payloadTooLargeResponse(requestId: string, maxBytes: number): Response 
 }
 
 /**
- * Reads a UTF-8 request body while enforcing a strict byte limit.
- * Rejects with HTTP 413 PAYLOAD_TOO_LARGE when Content-Length or streamed bytes exceed maxBytes.
+ * Reads raw request body bytes while enforcing a strict streaming byte limit.
+ * Checks Content-Length first and cancels the incoming ReadableStream immediately
+ * with HTTP 413 PAYLOAD_TOO_LARGE when streamed bytes exceed maxBytes.
  */
-export async function readBoundedText(
+export async function readBoundedBytes(
   c: AppContext,
   maxBytes: number,
-): Promise<BoundedTextResult> {
+): Promise<BoundedBytesResult> {
   const requestId = c.get("requestId");
   const contentLengthHeader = c.req.header("Content-Length");
   if (contentLengthHeader !== undefined) {
@@ -218,7 +223,7 @@ export async function readBoundedText(
 
   const stream = c.req.raw.body;
   if (stream === null) {
-    return { ok: true, text: "" };
+    return { ok: true, bytes: new Uint8Array(0) };
   }
 
   const reader = stream.getReader();
@@ -242,13 +247,13 @@ export async function readBoundedText(
       chunks.push(value);
     }
   } catch {
-    return { ok: true, text: "" };
+    return { ok: true, bytes: new Uint8Array(0) };
   } finally {
     reader.releaseLock();
   }
 
   if (totalBytes === 0) {
-    return { ok: true, text: "" };
+    return { ok: true, bytes: new Uint8Array(0) };
   }
 
   const merged = new Uint8Array(totalBytes);
@@ -258,7 +263,25 @@ export async function readBoundedText(
     offset += chunk.byteLength;
   }
 
-  return { ok: true, text: JSON_TEXT_DECODER.decode(merged) };
+  return { ok: true, bytes: merged };
+}
+
+/**
+ * Reads a UTF-8 request body while enforcing a strict byte limit.
+ * Rejects with HTTP 413 PAYLOAD_TOO_LARGE when Content-Length or streamed bytes exceed maxBytes.
+ */
+export async function readBoundedText(
+  c: AppContext,
+  maxBytes: number,
+): Promise<BoundedTextResult> {
+  const bounded = await readBoundedBytes(c, maxBytes);
+  if (!bounded.ok) {
+    return bounded;
+  }
+  if (bounded.bytes.byteLength === 0) {
+    return { ok: true, text: "" };
+  }
+  return { ok: true, text: JSON_TEXT_DECODER.decode(bounded.bytes) };
 }
 
 /**

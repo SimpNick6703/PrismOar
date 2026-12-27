@@ -44,6 +44,71 @@ describe("Git Smart HTTP packfile builder and pusher", () => {
     }
   });
 
+  it("builds valid multi-level nested Git trees iteratively and enforces defensive depth/directory/collision caps", async () => {
+    const packed = await buildInitialCommitReceivePack({
+      files: [
+        { path: "README.md", content: "root\n" },
+        { path: "a/b/c/d/e/f/g/leaf.md", content: "depth 8\n" },
+        { path: "a/b/sibling.md", content: "sibling\n" },
+      ],
+      branch: "main",
+      message: "Nested tree test",
+      timestampSec: 1_700_000_000,
+    });
+
+    const dir = mkdtempSync(join(tmpdir(), "prismoar-pack-nested-"));
+    try {
+      execFileSync("git", ["init", "--bare", dir]);
+      execFileSync("git", ["-C", dir, "index-pack", "--strict", "--stdin"], {
+        input: Buffer.from(packed.packfile),
+      });
+      const treeOut = execFileSync("git", ["-C", dir, "ls-tree", "-r", "--name-only", packed.commitSha], {
+        encoding: "utf8",
+      });
+      expect(treeOut.trim().split("\n").sort()).toEqual([
+        "README.md",
+        "a/b/c/d/e/f/g/leaf.md",
+        "a/b/sibling.md",
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    await expect(
+      buildInitialCommitReceivePack({
+        files: [{ path: "a/b/c/d/e/f/g/h/too-deep.md", content: "nope" }],
+        branch: "main",
+        message: "Too deep",
+        timestampSec: 1_700_000_000,
+      }),
+    ).rejects.toThrow(/depth/i);
+
+    const manyDirFiles = Array.from({ length: 11 }, (_, idx) => ({
+      path: `g${idx}/d1/d2/note.md`,
+      content: `file ${idx}`,
+    }));
+    await expect(
+      buildInitialCommitReceivePack({
+        files: manyDirFiles,
+        branch: "main",
+        message: "Too many dirs",
+        timestampSec: 1_700_000_000,
+      }),
+    ).rejects.toThrow(/directory count/i);
+
+    await expect(
+      buildInitialCommitReceivePack({
+        files: [
+          { path: "notes.md", content: "file" },
+          { path: "notes.md/child.md", content: "nested" },
+        ],
+        branch: "main",
+        message: "Collision",
+        timestampSec: 1_700_000_000,
+      }),
+    ).rejects.toThrow(/collides/i);
+  });
+
   it("posts Smart HTTP v1 git-receive-pack with Bearer auth and verifies unpack ok + ref ok", async () => {
     const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
       expect(String(url)).toBe("https://git.artifacts.cloudflare.net/default/repo-1.git/git-receive-pack");

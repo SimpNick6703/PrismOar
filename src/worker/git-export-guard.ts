@@ -8,6 +8,9 @@ const MAX_FILES_PER_EXPORT = 20;
 const MAX_LINES_PER_FILE = 500;
 const MAX_BYTES_PER_FILE = 64 * 1024;
 const MAX_TOTAL_BYTES = 256 * 1024;
+export const MAX_PATH_LENGTH = 256;
+export const MAX_PATH_DEPTH = 8;
+export const MAX_TOTAL_DIRECTORIES = 32;
 export const DEFAULT_MAX_EXPORTS_PER_24H = 5;
 
 export interface ExportFileEntry {
@@ -54,25 +57,48 @@ export function validateExportFiles(files: readonly ExportFileEntry[]): ExportVa
 
   let totalBytes = 0;
   const seenPaths = new Set<string>();
+  const seenDirs = new Set<string>();
   for (const file of files) {
     const rawPath = file.path;
+    if (rawPath.length > MAX_PATH_LENGTH) {
+      return {
+        ok: false,
+        responseCode: "INVALID_EXPORT_PATH",
+        message: `Export path must not exceed ${MAX_PATH_LENGTH} characters.`,
+      };
+    }
     if (
       rawPath.length === 0 ||
       rawPath !== rawPath.trim() ||
       CONTROL_CHAR_PATTERN.test(rawPath) ||
       rawPath.startsWith("/") ||
       rawPath.includes("\\") ||
-      WINDOWS_DRIVE_PATTERN.test(rawPath) ||
-      rawPath
-        .split("/")
-        .some(
-          (segment) =>
-            segment.length === 0 ||
-            segment === "." ||
-            segment === ".." ||
-            segment.toLowerCase() === ".git" ||
-            !SAFE_SEGMENT_PATTERN.test(segment),
-        )
+      WINDOWS_DRIVE_PATTERN.test(rawPath)
+    ) {
+      return {
+        ok: false,
+        responseCode: "INVALID_EXPORT_PATH",
+        message: "Export path must be a safe relative path.",
+      };
+    }
+
+    const segments = rawPath.split("/");
+    if (segments.length > MAX_PATH_DEPTH) {
+      return {
+        ok: false,
+        responseCode: "INVALID_EXPORT_PATH",
+        message: `Export path depth must not exceed ${MAX_PATH_DEPTH} segments.`,
+      };
+    }
+    if (
+      segments.some(
+        (segment) =>
+          segment.length === 0 ||
+          segment === "." ||
+          segment === ".." ||
+          segment.toLowerCase() === ".git" ||
+          !SAFE_SEGMENT_PATTERN.test(segment),
+      )
     ) {
       return {
         ok: false,
@@ -87,6 +113,35 @@ export function validateExportFiles(files: readonly ExportFileEntry[]): ExportVa
         responseCode: "INVALID_EXPORT_PATH",
         message: "Export contains duplicate file paths.",
       };
+    }
+    if (seenDirs.has(rawPath)) {
+      return {
+        ok: false,
+        responseCode: "INVALID_EXPORT_PATH",
+        message: "Export contains colliding file and directory paths.",
+      };
+    }
+
+    let dirPrefix = "";
+    for (let i = 0; i < segments.length - 1; i += 1) {
+      const segment = segments[i];
+      if (segment === undefined) continue;
+      dirPrefix = dirPrefix.length === 0 ? segment : `${dirPrefix}/${segment}`;
+      if (seenPaths.has(dirPrefix)) {
+        return {
+          ok: false,
+          responseCode: "INVALID_EXPORT_PATH",
+          message: "Export contains colliding file and directory paths.",
+        };
+      }
+      seenDirs.add(dirPrefix);
+      if (seenDirs.size > MAX_TOTAL_DIRECTORIES) {
+        return {
+          ok: false,
+          responseCode: "INVALID_EXPORT_PATH",
+          message: `Export must not exceed ${MAX_TOTAL_DIRECTORIES} unique directories.`,
+        };
+      }
     }
     seenPaths.add(rawPath);
 

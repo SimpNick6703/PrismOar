@@ -7,6 +7,10 @@ const INIT_SQL = readFileSync(
   resolve(process.cwd(), "migrations/0001_init.sql"),
   "utf8",
 );
+const DOC_INTEL_JOBS_SQL = readFileSync(
+  resolve(process.cwd(), "migrations/0004_doc_intel_jobs.sql"),
+  "utf8",
+);
 
 export interface SqliteD1Harness {
   readonly sqlite: DatabaseSync;
@@ -174,6 +178,7 @@ export function createSqliteD1Harness(options: SqliteD1Options = {}): SqliteD1Ha
   const sqlite = new DatabaseSync(":memory:");
   sqlite.exec("PRAGMA foreign_keys = ON;");
   sqlite.exec(INIT_SQL);
+  sqlite.exec(DOC_INTEL_JOBS_SQL);
   const delayMs = options.statementDelayMs ?? 0;
 
   const db = {
