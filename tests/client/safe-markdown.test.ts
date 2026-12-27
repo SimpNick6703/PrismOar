@@ -38,14 +38,15 @@ describe("SafeMarkdown stateful parser", () => {
 
   it("renders 1-column tables and multi-column tables with inline code and escaped pipes", () => {
     const oneCol = renderMd("| Metric |\n|---|\n| Latency |");
+    expect(oneCol).toContain('<div class="scrollable-region md-table-wrap" tabindex="0" role="region" aria-label="Markdown table">');
     expect(oneCol).toContain("<table class=\"md-table\">");
-    expect(oneCol).toContain("<th>Metric</th>");
+    expect(oneCol).toContain("<th scope=\"col\">Metric</th>");
     expect(oneCol).toContain("<td>Latency</td>");
 
     const multiCol = renderMd(
       "| Item | Price - USD | Expression |\n|---|---:|---|\n| A \\| B | 10 - 5 | `x | y` |",
     );
-    expect(multiCol).toContain("<th>Price - USD</th>");
+    expect(multiCol).toContain("<th scope=\"col\">Price - USD</th>");
     expect(multiCol).toContain("<td>A | B</td>");
     expect(multiCol).toContain("<td>10 - 5</td>");
     expect(multiCol).toContain("<td><code class=\"md-code\">x | y</code></td>");
@@ -58,11 +59,15 @@ describe("SafeMarkdown stateful parser", () => {
 
   it("renders closed and unclosed fenced code blocks verbatim without parsing markdown inside", () => {
     const closed = renderMd("```ts\n## not a heading\nconst x = 10 - 5;\n```\nAfter");
-    expect(closed).toContain("<pre class=\"md-code-block\"><code>## not a heading\nconst x = 10 - 5;</code></pre>");
+    expect(closed).toContain(
+      '<pre class="scrollable-region md-code-block" tabindex="0" role="region" aria-label="Code snippet"><code>## not a heading\nconst x = 10 - 5;</code></pre>',
+    );
     expect(closed).toContain("<p class=\"md-para\">After</p>");
 
     const unclosed = renderMd("```\nline one\n- not a list");
-    expect(unclosed).toContain("<pre class=\"md-code-block\"><code>line one\n- not a list</code></pre>");
+    expect(unclosed).toContain(
+      '<pre class="scrollable-region md-code-block" tabindex="0" role="region" aria-label="Code snippet"><code>line one\n- not a list</code></pre>',
+    );
   });
 
   it("renders inline code, bold with inner asterisks, italic, and unmatched delimiters safely", () => {

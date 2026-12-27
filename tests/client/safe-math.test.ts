@@ -2,6 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { SafeMarkdown } from "../../src/client/components/SafeMarkdown.js";
+import { SafeMath } from "../../src/client/components/SafeMath.js";
 
 describe("SafeMarkdown LaTeX MathML rendering", () => {
   it("renders inline and display LaTeX as native MathML with zero inline styles", () => {
@@ -60,5 +61,42 @@ describe("SafeMarkdown LaTeX MathML rendering", () => {
     expect(html).toContain("<math");
     expect(html).not.toContain("<img");
     expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
+    expect(html).not.toContain("aria-label=");
+    expect(html).toContain(
+      '<annotation encoding="application/x-tex">\\text{&lt;img src=x onerror=alert(1)&gt;}</annotation>',
+    );
+  });
+
+  it("omits aria-label on <math> and wraps native MathML in <semantics> with TeX <annotation>", () => {
+    const inlineHtml = renderToStaticMarkup(
+      createElement(SafeMath, { tex: "\\frac{a + b}{\\sqrt{c}}", display: false }),
+    );
+    expect(inlineHtml).toContain('<math display="inline" class="md-math-inline">');
+    expect(inlineHtml).not.toContain("aria-label=");
+    expect(inlineHtml).toContain("<semantics><mfrac>");
+    expect(inlineHtml).toContain("<msqrt>");
+    expect(inlineHtml).toContain(
+      '<annotation encoding="application/x-tex">\\frac{a + b}{\\sqrt{c}}</annotation></semantics>',
+    );
+
+    const displayHtml = renderToStaticMarkup(
+      createElement(SafeMath, {
+        tex: "\\begin{bmatrix} 1 & 0 \\\\ 0 & 1 \\end{bmatrix}",
+        display: true,
+      }),
+    );
+    expect(displayHtml).toContain('<math display="block" class="md-math-display">');
+    expect(displayHtml).not.toContain("aria-label=");
+    expect(displayHtml).toContain("<semantics>");
+    expect(displayHtml).toContain("<mtable>");
+    expect(displayHtml).toContain(
+      '<annotation encoding="application/x-tex">\\begin{bmatrix} 1 &amp; 0 \\\\ 0 &amp; 1 \\end{bmatrix}</annotation></semantics>',
+    );
+
+    const emptyHtml = renderToStaticMarkup(createElement(SafeMath, { tex: "   ", display: false }));
+    expect(emptyHtml).not.toContain("aria-label=");
+    expect(emptyHtml).toContain(
+      '<semantics><mrow></mrow><annotation encoding="application/x-tex"></annotation></semantics>',
+    );
   });
 });

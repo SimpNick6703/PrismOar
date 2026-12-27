@@ -1,0 +1,73 @@
+import type { ReactElement, ReactNode, Ref, UIEventHandler } from "react";
+
+interface ScrollableRegionBaseProps {
+  readonly label: string;
+  readonly role?: "region" | "log";
+  readonly ariaLive?: "polite" | "assertive" | "off";
+  readonly className?: string;
+  readonly children?: ReactNode;
+}
+
+export interface ScrollableDivRegionProps extends ScrollableRegionBaseProps {
+  readonly as?: "div";
+  readonly ref?: Ref<HTMLDivElement>;
+  readonly onScroll?: UIEventHandler<HTMLDivElement>;
+}
+
+export interface ScrollablePreRegionProps extends ScrollableRegionBaseProps {
+  readonly as: "pre";
+  readonly ref?: Ref<HTMLPreElement>;
+  readonly onScroll?: UIEventHandler<HTMLPreElement>;
+}
+
+export type ScrollableRegionProps = ScrollableDivRegionProps | ScrollablePreRegionProps;
+
+/**
+ * Keyboard-focusable (`tabIndex={0}`) scrollable container with a required
+ * accessible region name (WCAG 2.2 SC 2.1.1 Keyboard, Technique G202).
+ * Supports both `div` and `pre` elements while forwarding `ref` and `onScroll`.
+ */
+export function ScrollableRegion(props: ScrollableRegionProps): ReactElement {
+  const {
+    label,
+    role = "region",
+    ariaLive,
+    className,
+    children,
+  } = props;
+
+  const mergedClass =
+    className !== undefined && className.length > 0
+      ? `scrollable-region ${className}`
+      : "scrollable-region";
+
+  if (props.as === "pre") {
+    return (
+      <pre
+        ref={props.ref}
+        className={mergedClass}
+        tabIndex={0}
+        role={role}
+        aria-label={label}
+        aria-live={ariaLive}
+        onScroll={props.onScroll}
+      >
+        {children}
+      </pre>
+    );
+  }
+
+  return (
+    <div
+      ref={props.ref}
+      className={mergedClass}
+      tabIndex={0}
+      role={role}
+      aria-label={label}
+      aria-live={ariaLive}
+      onScroll={props.onScroll}
+    >
+      {children}
+    </div>
+  );
+}

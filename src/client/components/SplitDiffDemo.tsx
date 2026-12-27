@@ -1,5 +1,7 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import { computeSplitDiff } from "../../shared/line-diff.js";
+import { PanelHeader } from "./PanelHeader.js";
+import { ScrollableRegion } from "./ScrollableRegion.js";
 
 const DEFAULT_LEFT = `<role>
 You are a concise technical mentor guiding a learner through a decision graph.
@@ -144,16 +146,15 @@ export function SplitDiffDemo(): ReactElement {
             aria-pressed={hideUnchanged}
             onClick={() => setHideUnchanged((prev) => !prev)}
           >
-            {hideUnchanged ? "Show all lines" : "Hide unchanged lines"}
+            Hide unchanged lines
           </button>
         </div>
       </div>
 
       <div className="panel">
-        <div className="panel-head">
-          <strong>Markdown + XML Role Tags (Client-Side Diff · 0 ms Worker CPU)</strong>
+        <PanelHeader title="Markdown + XML Role Tags (Client-Side Diff · 0 ms Worker CPU)">
           <span className="tile-tag">split view</span>
-        </div>
+        </PanelHeader>
         <div className="panel-body">
           <div className="diff-editors">
             <label>
@@ -178,9 +179,11 @@ export function SplitDiffDemo(): ReactElement {
             </label>
           </div>
 
-          <div
+          <ScrollableRegion
             ref={scrollContainerRef}
             className="diff-table-scroll"
+            role="region"
+            label="Prompt split diff table"
             onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
           >
             <table className="diff-table">
@@ -288,7 +291,7 @@ export function SplitDiffDemo(): ReactElement {
                 )}
               </tbody>
             </table>
-          </div>
+          </ScrollableRegion>
         </div>
       </div>
     </section>

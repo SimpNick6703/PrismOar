@@ -1,10 +1,19 @@
-import { memo, useEffect, useState, type FormEvent, type ReactElement } from "react";
+import {
+  memo,
+  useEffect,
+  useState,
+  type FormEvent,
+  type ReactElement,
+  type RefObject,
+} from "react";
 import { TTS_LANGUAGES } from "../../../shared/doc-intel.js";
 import { formatLocalDateTime } from "../../../shared/format-time.js";
 import type { WorkspaceMessage } from "../../workspace-state.js";
 import { getTtsPreferences } from "../../tts-prefs.js";
 import { FormField } from "../FormField.js";
+import { PanelHeader } from "../PanelHeader.js";
 import { SafeMarkdown } from "../SafeMarkdown.js";
+import { ScrollableRegion } from "../ScrollableRegion.js";
 import type { PrefillRequest } from "./parsers.js";
 import { useTtsPlayer, type TtsStatus } from "./useTtsPlayer.js";
 
@@ -53,7 +62,12 @@ const ChatComposer = memo(function ChatComposer({
           />
         )}
       </FormField>
-      <button type="submit" className="btn btn-primary" disabled={sending}>
+      <button
+        type="submit"
+        className="btn btn-primary"
+        disabled={sending}
+        aria-label={sending ? "Sending message" : undefined}
+      >
         {sending ? "..." : "Send"}
       </button>
     </form>
@@ -78,7 +92,12 @@ const MessageList = memo(function MessageList({
   onToggleSpeak,
 }: MessageListProps): ReactElement {
   return (
-    <div className="msg-list ws-msg-scroll">
+    <ScrollableRegion
+      className="msg-list ws-msg-scroll"
+      role="log"
+      ariaLive="polite"
+      label="Conversation history"
+    >
       {messages.map((msg) => {
         const isActive = activeTtsMessageId === msg.id;
         const isLoading = isActive && ttsStatus === "loading";
@@ -128,7 +147,7 @@ const MessageList = memo(function MessageList({
           </div>
         );
       })}
-    </div>
+    </ScrollableRegion>
   );
 });
 
@@ -168,6 +187,7 @@ export interface ChatPaneProps {
   readonly prefillRequest: PrefillRequest | null;
   readonly onSubmitMessage: (trimmedText: string) => Promise<boolean>;
   readonly onCollapse?: () => void;
+  readonly hideButtonRef?: RefObject<HTMLButtonElement | null>;
 }
 
 export function ChatPane({
@@ -181,6 +201,7 @@ export function ChatPane({
   prefillRequest,
   onSubmitMessage,
   onCollapse,
+  hideButtonRef,
 }: ChatPaneProps): ReactElement {
   const { activeMessageId, status, errorMessage, toggleSpeak, stop } = useTtsPlayer();
   const [speechLanguage, setSpeechLanguage] = useState<string>(
@@ -206,8 +227,7 @@ export function ChatPane({
 
   return (
     <div className={`panel ws-chat-panel ws-chat-height-${chatHeight}`}>
-      <div className="panel-head">
-        <strong>CONVERSATION</strong>
+      <PanelHeader title="CONVERSATION">
         <span className="ws-msg-actions">
           {signedIn && (
             <select
@@ -230,7 +250,7 @@ export function ChatPane({
           <button
             type="button"
             className="btn btn-sm ws-pane-toggle-btn"
-            aria-label={`Cycle conversation height (current: ${CHAT_HEIGHT_LABELS[chatHeight]})`}
+            aria-label={`${CHAT_HEIGHT_LABELS[chatHeight]}, cycle conversation height`}
             title={`Height: ${CHAT_HEIGHT_LABELS[chatHeight]} (click to cycle, or drag bottom-right corner)`}
             onClick={cycleChatHeight}
           >
@@ -238,6 +258,7 @@ export function ChatPane({
           </button>
           {onCollapse !== undefined && (
             <button
+              ref={hideButtonRef}
               type="button"
               className="btn btn-sm ws-pane-toggle-btn"
               aria-expanded={true}
@@ -249,7 +270,7 @@ export function ChatPane({
             </button>
           )}
         </span>
-      </div>
+      </PanelHeader>
       <div className="panel-body ws-chat-body">
         {!signedIn && (
           <div className="ws-guest-banner" role="status">

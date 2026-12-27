@@ -112,7 +112,7 @@ export function AppHeader({
             aria-pressed={theme === "light"}
             onClick={onToggleTheme}
           >
-            {theme === "dark" ? "Soft Light" : "Low-Glare Dark"}
+            Soft Light theme
           </button>
 
           <AuthPopover

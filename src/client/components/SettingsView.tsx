@@ -25,6 +25,7 @@ import {
   type TtsReadingMode,
 } from "../tts-prefs.js";
 import { FormField } from "./FormField.js";
+import { PanelHeader } from "./PanelHeader.js";
 
 export interface CreditsData {
   readonly percentUsed: number;
@@ -337,12 +338,11 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
 
       <div className="settings-grid">
         <div className="panel">
-          <div className="panel-head">
-            <strong>Hosted Credits</strong>
+          <PanelHeader title="Hosted Credits">
             <span className="tile-tag">
               {buildCreditMeterProps(credits, sessionByokActive).valueText}
             </span>
-          </div>
+          </PanelHeader>
           <div className="panel-body">
             <div className="starter-meta">
               Daily hosted budget: {credits?.dailyLimitInr ?? 0} INR (BYOK exempt).
@@ -366,10 +366,9 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
         </div>
 
         <div className="panel">
-          <div className="panel-head">
-            <strong>BYOK API Key</strong>
+          <PanelHeader title="BYOK API Key">
             <span className="tile-tag">session-only default</span>
-          </div>
+          </PanelHeader>
           <form className="panel-body" onSubmit={(e) => void handleSaveByok(e)}>
             <FormField id="byok-api-key-input" label="Provider API key">
               {({ id }) => (
@@ -399,9 +398,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
         </div>
 
         <div className="panel">
-          <div className="panel-head">
-            <strong>Preferences</strong>
-          </div>
+          <PanelHeader title="Preferences" />
           <div className="panel-body">
             <label className="check-row">
               <input
@@ -502,10 +499,9 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
         </div>
 
         <div className="panel">
-          <div className="panel-head">
-            <strong>Speech (Bulbul TTS)</strong>
+          <PanelHeader title="Speech (Bulbul TTS)">
             <span className="tile-tag">{ttsPrefs.model}</span>
-          </div>
+          </PanelHeader>
           <div className="panel-body">
             <label className="starter-meta" htmlFor="tts-model-select">
               TTS model
@@ -616,9 +612,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
         </div>
 
         <div className="panel settings-card-wide">
-          <div className="panel-head">
-            <strong>Connected Accounts</strong>
-          </div>
+          <PanelHeader title="Connected Accounts" />
           <div className="panel-body">
             {identities.map((id) => (
               <div key={`${id.provider}-${id.providerUserId}`} className="list-row">
@@ -628,6 +622,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
                 <button
                   type="button"
                   className="btn btn-sm"
+                  aria-label={`Unlink ${id.provider}`}
                   disabled={identities.length <= 1}
                   onClick={() => void handleUnlink(id.provider)}
                 >
@@ -641,10 +636,9 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
 
       {userAuditLogEnabled && (
         <div className="panel settings-audit-panel">
-          <div className="panel-head">
-            <strong>Your Activity Log</strong>
+          <PanelHeader title="Your Activity Log">
             <span className="starter-meta">system local time</span>
-          </div>
+          </PanelHeader>
           <div className="panel-body">
             {auditLogs.length === 0 ? (
               <span className="starter-meta">No activity logged yet.</span>

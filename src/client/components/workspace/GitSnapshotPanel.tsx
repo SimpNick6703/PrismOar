@@ -1,6 +1,7 @@
 import { useState, type FormEvent, type ReactElement } from "react";
 import { formatLocalDateTime } from "../../../shared/format-time.js";
 import { FormField } from "../FormField.js";
+import { StatusBanner } from "../StatusBanner.js";
 import type { GitSnapshotState } from "./git-export.js";
 
 export interface GitSnapshotPanelProps {
@@ -51,11 +52,21 @@ export function GitSnapshotPanel({
     }
   }
 
+  const panelStatusMessage =
+    state.kind === "prepared"
+      ? state.finalizedHeadSha !== null
+        ? `Git snapshot ready to clone on branch ${state.branch}.`
+        : `Git snapshot prepared for repository ${state.repoName} on branch ${state.branch}.`
+      : state.kind === "unchanged"
+        ? "No changes since the last Git snapshot."
+        : state.responseCode === "EXPORT_RATE_LIMITED"
+          ? "You have reached the 5-per-24h Git export limit. Try again after an earlier snapshot expires."
+          : state.message;
+  const panelStatusTone = state.kind === "error" ? "assertive" : "polite";
+
   return (
     <section
       className={`ws-git-panel${state.kind === "error" ? " is-error" : ""}`}
-      role={state.kind === "error" ? "alert" : "status"}
-      aria-live={state.kind === "error" ? "assertive" : "polite"}
       aria-label="Git snapshot status"
     >
       <div className="ws-git-panel-head">
@@ -79,6 +90,12 @@ export function GitSnapshotPanel({
           Dismiss
         </button>
       </div>
+
+      <StatusBanner
+        message={panelStatusMessage}
+        tone={panelStatusTone}
+        visuallyHidden={state.kind !== "error"}
+      />
 
       {state.kind === "prepared" && (
         <div className="ws-git-panel-body">
@@ -143,11 +160,7 @@ export function GitSnapshotPanel({
                   </>
                 )}
               </p>
-              {copyNote !== null && (
-                <span className="starter-meta" role="status" aria-live="polite">
-                  {copyNote}
-                </span>
-              )}
+              {copyNote !== null && <StatusBanner message={copyNote} tone="polite" />}
             </div>
           ) : (
             <p className="starter-meta">
@@ -161,8 +174,13 @@ export function GitSnapshotPanel({
             </p>
           ) : (
             <form className="compose-row" onSubmit={(e) => void handleFinalizeSubmit(e)}>
-              <FormField label="Pushed commit SHA" visuallyHidden>
-                {({ id }) => (
+              <FormField
+                label="Pushed commit SHA"
+                visuallyHidden
+                hint="7-64 hexadecimal characters after git push"
+                error={finalizeError}
+              >
+                {({ id, describedById, invalid }) => (
                   <input
                     id={id}
                     type="text"
@@ -172,6 +190,8 @@ export function GitSnapshotPanel({
                     placeholder="Commit SHA after push (7-64 hex chars)"
                     maxLength={64}
                     autoComplete="off"
+                    aria-describedby={describedById}
+                    aria-invalid={invalid || undefined}
                   />
                 )}
               </FormField>
@@ -180,11 +200,6 @@ export function GitSnapshotPanel({
               </button>
             </form>
           )}
-          {finalizeError !== null && (
-            <p className="starter-error-detail" role="alert">
-              {finalizeError}
-            </p>
-          )}
         </div>
       )}
 
@@ -192,14 +207,6 @@ export function GitSnapshotPanel({
         <p className="starter-meta">
           No changes since the last Git snapshot (SHA-256{" "}
           <code title={state.contentSha256}>{state.contentSha256.slice(0, 16)}</code>).
-        </p>
-      )}
-
-      {state.kind === "error" && (
-        <p className="starter-error-detail">
-          {state.responseCode === "EXPORT_RATE_LIMITED"
-            ? "You have reached the 5-per-24h Git export limit. Try again after an earlier snapshot expires."
-            : state.message}
         </p>
       )}
     </section>

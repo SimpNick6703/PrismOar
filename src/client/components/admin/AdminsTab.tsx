@@ -1,4 +1,14 @@
-import type { FormEvent, ReactElement } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactElement,
+} from "react";
+import { handleEscapeKey, useListRemovalFocus } from "../../focus-management.js";
 import type { AuthProviderInfo } from "../AuthPopover.js";
 import { FormField } from "../FormField.js";
 import type { AdminAllowRow } from "./types.js";
@@ -18,6 +28,38 @@ export interface AdminsTabProps {
   readonly onProviderUserIdChange: (value: string) => void;
   readonly onAddAdmin: (e: FormEvent) => void;
   readonly onRemoveAdmin: (provider: string, providerUserId: string) => void;
+}
+
+/**
+ * Pure helper computing the next `confirmingKey` state when requesting removal,
+ * cancelling, switching rows, or syncing with admin list updates.
+ */
+export function resolveAdminConfirmingKey(
+  currentKey: string | null,
+  action:
+    | { readonly type: "request"; readonly entryKey: string; readonly isLastAdmin: boolean }
+    | { readonly type: "cancel" }
+    | {
+        readonly type: "sync";
+        readonly adminKeys: readonly string[];
+        readonly removingKey: string | null;
+      },
+): string | null {
+  if (action.type === "cancel") {
+    return null;
+  }
+  if (action.type === "request") {
+    return action.isLastAdmin ? null : action.entryKey;
+  }
+  if (
+    currentKey === null ||
+    action.adminKeys.length <= 1 ||
+    action.removingKey === currentKey ||
+    !action.adminKeys.includes(currentKey)
+  ) {
+    return null;
+  }
+  return currentKey;
 }
 
 function buildProviderOptions(
@@ -51,8 +93,62 @@ export function AdminsTab({
   onAddAdmin,
   onRemoveAdmin,
 }: AdminsTabProps): ReactElement {
+  const [confirmingKey, setConfirmingKey] = useState<string | null>(null);
+  const providerUserIdInputRef = useRef<HTMLInputElement | null>(null);
+  const removeButtonRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
+  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
+
   const isLastAdmin = admins.length <= 1;
   const providerOptions = buildProviderOptions(configuredProviders, provider);
+  const adminKeys = useMemo(
+    () => admins.map((a) => `${a.provider}:${a.provider_user_id}`),
+    [admins],
+  );
+
+  useEffect(() => {
+    setConfirmingKey((prev) =>
+      resolveAdminConfirmingKey(prev, { type: "sync", adminKeys, removingKey }),
+    );
+  }, [adminKeys, removingKey]);
+
+  useEffect(() => {
+    if (confirmingKey !== null) {
+      cancelButtonRef.current?.focus();
+    }
+  }, [confirmingKey]);
+
+  const focusRemoveButtonByKey = useCallback((entryKey: string): void => {
+    removeButtonRefs.current.get(entryKey)?.focus();
+  }, []);
+
+  const focusProviderUserIdInput = useCallback((): void => {
+    providerUserIdInputRef.current?.focus();
+  }, []);
+
+  const { recordRemoval } = useListRemovalFocus({
+    itemKeys: adminKeys,
+    minFocusableCount: 2,
+    focusItemByKey: focusRemoveButtonByKey,
+    focusFallback: focusProviderUserIdInput,
+  });
+
+  function cancelConfirmation(entryKey: string): void {
+    setConfirmingKey(null);
+    queueMicrotask(() => {
+      removeButtonRefs.current.get(entryKey)?.focus();
+    });
+  }
+
+  function handleConfirmKeyDown(entryKey: string, event: KeyboardEvent<HTMLElement>): void {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      handleEscapeKey(event.key, () => setConfirmingKey(null), () => {
+        queueMicrotask(() => {
+          removeButtonRefs.current.get(entryKey)?.focus();
+        });
+      });
+    }
+  }
 
   return (
     <div className="panel">
@@ -77,6 +173,7 @@ export function AdminsTab({
           <FormField label="Provider user ID">
             {({ id }) => (
               <input
+                ref={providerUserIdInputRef}
                 id={id}
                 type="text"
                 className="text-input"
@@ -90,9 +187,10 @@ export function AdminsTab({
             Add Admin
           </button>
         </div>
-        {admins.map((a) => {
+        {admins.map((a, index) => {
           const entryKey = `${a.provider}:${a.provider_user_id}`;
           const isRemoving = removingKey === entryKey;
+          const isConfirming = !isLastAdmin && confirmingKey === entryKey;
           const disabled = isLastAdmin || isRemoving;
           const ariaLabel = isLastAdmin
             ? `Remove ${entryKey} (cannot remove the last remaining admin)`
@@ -102,24 +200,76 @@ export function AdminsTab({
               <span>
                 <code>{a.provider}</code> · {a.provider_user_id}
               </span>
-              <span className="list-row-actions">
+              <span
+                className="list-row-actions"
+                onKeyDown={
+                  isConfirming ? (event) => handleConfirmKeyDown(entryKey, event) : undefined
+                }
+              >
                 {a.note !== null && a.note.length > 0 && (
                   <span className="starter-meta">{a.note}</span>
                 )}
-                <button
-                  type="button"
-                  className="btn btn-sm btn-danger"
-                  disabled={disabled}
-                  aria-label={ariaLabel}
-                  title={
-                    isLastAdmin
-                      ? "At least one admin must remain in the allowlist."
-                      : `Remove admin ${entryKey}`
-                  }
-                  onClick={() => onRemoveAdmin(a.provider, a.provider_user_id)}
-                >
-                  {isRemoving ? "Removing..." : "Remove"}
-                </button>
+                {isConfirming ? (
+                  <span
+                    className="list-row-actions"
+                    role="group"
+                    aria-label={`Confirm removal of admin ${entryKey}`}
+                  >
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-danger"
+                      disabled={isRemoving}
+                      aria-label={`Confirm remove ${entryKey}`}
+                      onClick={() => {
+                        recordRemoval(entryKey, index);
+                        setConfirmingKey(null);
+                        onRemoveAdmin(a.provider, a.provider_user_id);
+                      }}
+                    >
+                      {isRemoving ? "Removing..." : "Confirm Remove"}
+                    </button>
+                    <button
+                      ref={cancelButtonRef}
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={isRemoving}
+                      aria-label={`Cancel removing ${entryKey}`}
+                      onClick={() => cancelConfirmation(entryKey)}
+                    >
+                      Cancel
+                    </button>
+                  </span>
+                ) : (
+                  <button
+                    ref={(el) => {
+                      if (el !== null) {
+                        removeButtonRefs.current.set(entryKey, el);
+                      } else {
+                        removeButtonRefs.current.delete(entryKey);
+                      }
+                    }}
+                    type="button"
+                    className="btn btn-sm btn-danger"
+                    disabled={disabled}
+                    aria-label={ariaLabel}
+                    title={
+                      isLastAdmin
+                        ? "At least one admin must remain in the allowlist."
+                        : `Remove admin ${entryKey}`
+                    }
+                    onClick={() =>
+                      setConfirmingKey((prev) =>
+                        resolveAdminConfirmingKey(prev, {
+                          type: "request",
+                          entryKey,
+                          isLastAdmin,
+                        }),
+                      )
+                    }
+                  >
+                    {isRemoving ? "Removing..." : "Remove"}
+                  </button>
+                )}
               </span>
             </div>
           );

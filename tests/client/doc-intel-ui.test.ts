@@ -75,7 +75,32 @@ describe("Document AI client parsers and panel", () => {
     expect(html).toContain("100 MB");
     expect(html).toContain("Insert into Chat");
     expect(html).toContain('accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"');
+    expect(html).toContain(
+      'aria-label="Upload PDF / Image, PDF, PNG, or JPEG for text extraction"',
+    );
+    expect(html).toContain("<code>.pdf</code>");
+    expect(html).toContain("<code>.png</code>");
+    expect(html).toContain("<code>.jpg</code>/<code>.jpeg</code>");
+    expect(html).not.toContain("`.pdf`");
+    expect(html).toContain('<div class="ws-doc-result">');
+    expect(html).not.toContain('<div class="ws-doc-result" role="status"');
+    expect(html).toContain(
+      'role="status" aria-live="polite" aria-atomic="true">Extracted 1 page(s)',
+    );
     expect(html).not.toContain("style=");
+
+    const pollingHtml = renderToStaticMarkup(
+      createElement(DocIntelPanel, {
+        provider: "sarvam",
+        state: { kind: "polling", provider: "sarvam", jobId: "job_1", language: "hi-IN", attempt: 2 },
+        onSubmitFile: async () => {},
+        onInsertIntoChat: () => {},
+        onReset: () => {},
+        onDismiss: () => {},
+      }),
+    );
+    expect(pollingHtml).toContain('aria-label="Processing..., PDF or image extraction"');
+    expect(pollingHtml).toContain('role="status" aria-live="polite" aria-atomic="true">Extracting text (hi-IN, poll #2)...');
 
     const azureHtml = renderToStaticMarkup(
       createElement(DocIntelPanel, {

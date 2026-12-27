@@ -1,6 +1,7 @@
 import type { FormEvent, ReactElement } from "react";
 import { formatLocalDateTime } from "../../../shared/format-time.js";
 import { FormField } from "../FormField.js";
+import { ScrollableRegion } from "../ScrollableRegion.js";
 import type { AuditRow } from "./types.js";
 
 interface AuditDebugTabProps {
@@ -57,7 +58,15 @@ export function AuditDebugTab({
             Lookup
           </button>
         </div>
-        {debugJson !== null && <pre className="file-preview">{debugJson}</pre>}
+        {debugJson !== null && (
+          <ScrollableRegion
+            as="pre"
+            className="file-preview"
+            label="Request debug JSON output"
+          >
+            {debugJson}
+          </ScrollableRegion>
+        )}
       </form>
     </div>
   );

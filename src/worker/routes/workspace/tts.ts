@@ -13,6 +13,13 @@ import {
 } from "../../http-utils.js";
 import { DEFAULT_TTS_BASE_URL, synthesizeSpeech } from "../../providers/ai/bulbul.js";
 import { resolveAiCredentials } from "./ai-credentials.js";
+import {
+  acquireHostedCreditReservation,
+  estimateTtsInr,
+  releaseHostedCreditReservation,
+  settleHostedCreditReservation,
+  type HostedCreditReservation,
+} from "./hosted-credits.js";
 
 const MAX_TTS_BODY_BYTES = 16 * 1024;
 const MAX_TTS_TEXT_CHARS = 2_000;
@@ -67,13 +74,14 @@ export function registerWorkspaceTtsRoute(
         ? Math.max(0.5, Math.min(2.0, rawPace))
         : undefined;
 
+    const now = Date.now();
     const sessionKey = c.req.header("X-Sarvam-Key") ?? null;
     const creds = await resolveAiCredentials(
       auth.db,
       c.env,
       auth.session.userId,
       sessionKey,
-      Date.now(),
+      now,
     );
     if (creds === null) {
       return jsonResponse<null>(
@@ -88,12 +96,30 @@ export function registerWorkspaceTtsRoute(
       );
     }
 
+    let reservation: HostedCreditReservation | null = null;
+    if (creds.source === "hosted") {
+      const estimatedInr = estimateTtsInr(text.length);
+      const reserveRes = await acquireHostedCreditReservation(auth.db, {
+        requestId,
+        userId: auth.session.userId,
+        estimatedInr,
+        nowMs: now,
+      });
+      if (!reserveRes.ok) {
+        return reserveRes.response;
+      }
+      reservation = reserveRes.reservation;
+    }
+
     try {
       const ttsBaseUrl = (c.env.TTS_BASE_URL ?? DEFAULT_TTS_BASE_URL).trim() || DEFAULT_TTS_BASE_URL;
       const speech = await synthesizeSpeech(
         { baseUrl: ttsBaseUrl, apiKey: creds.apiKey },
         { text, voice, language, model, pace },
       );
+      if (reservation !== null) {
+        await settleHostedCreditReservation(auth.db, reservation, reservation.estimatedInr, Date.now());
+      }
       return new Response(speech.bytes, {
         status: 200,
         headers: {
@@ -103,6 +129,13 @@ export function registerWorkspaceTtsRoute(
         },
       });
     } catch (err: unknown) {
+      if (reservation !== null) {
+        try {
+          await releaseHostedCreditReservation(auth.db, reservation, Date.now());
+        } catch {
+          // Best-effort release; cron also reclaims stale reservations after TTL.
+        }
+      }
       const errName = err instanceof Error ? err.name : "UnknownError";
       const statusMatch =
         err instanceof Error ? /\bstatus\s+(\d{3})\b/i.exec(err.message) : null;

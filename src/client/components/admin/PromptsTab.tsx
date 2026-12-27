@@ -1,6 +1,8 @@
 import type { FormEvent, ReactElement } from "react";
 import { computeSplitDiff } from "../../../shared/line-diff.js";
 import { FormField } from "../FormField.js";
+import { PanelHeader } from "../PanelHeader.js";
+import { ScrollableRegion } from "../ScrollableRegion.js";
 import type { PromptRow, PromptVersionRow } from "./types.js";
 
 interface PromptsTabProps {
@@ -37,8 +39,7 @@ export function PromptsTab({
   return (
     <div className="workspace-grid">
       <div className="panel">
-        <div className="panel-head">
-          <strong>Prompts</strong>
+        <PanelHeader title="Prompts">
           <a
             href="/diff"
             className="btn btn-sm"
@@ -58,7 +59,7 @@ export function PromptsTab({
           >
             Split Diff Viewer
           </a>
-        </div>
+        </PanelHeader>
         <div className="panel-body">
           {prompts.map((p) => (
             <button
@@ -75,10 +76,9 @@ export function PromptsTab({
         </div>
       </div>
       <form className="panel" onSubmit={onPublish}>
-        <div className="panel-head">
-          <strong>{selectedSlug || "Select prompt"}</strong>
+        <PanelHeader title={selectedSlug || "Select prompt"}>
           <span className="tile-tag">v{versions[0]?.version_number ?? 0}</span>
-        </div>
+        </PanelHeader>
         <div className="panel-body">
           <FormField label="Prompt template markdown">
             {({ id }) => (
@@ -107,7 +107,11 @@ export function PromptsTab({
             Publish New Version
           </button>
           {draftMd !== latestContent && (
-            <pre className="file-preview">
+            <ScrollableRegion
+              as="pre"
+              className="file-preview"
+              label="Draft prompt diff preview"
+            >
               {diffResult.rows
                 .filter((r) => r.kind !== "equal" && r.kind !== "collapsed")
                 .slice(0, 20)
@@ -119,7 +123,7 @@ export function PromptsTab({
                       : `~ ${r.leftText} -> ${r.rightText}`,
                 )
                 .join("\n")}
-            </pre>
+            </ScrollableRegion>
           )}
         </div>
       </form>

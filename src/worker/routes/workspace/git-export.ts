@@ -144,7 +144,6 @@ export function registerWorkspaceGitExportRoutes(
           setDefaultBranch: "main",
         });
         remoteUrl = created.remote;
-        cloneToken = created.token;
 
         const pushed = await pushInitialCommitToArtifacts({
           remoteUrl: created.remote,
@@ -155,7 +154,27 @@ export function registerWorkspaceGitExportRoutes(
           timestampSec: Math.floor(insertNow / 1000),
         });
         headSha = pushed.commitSha;
-        exportStatus = "active";
+
+        // Mint a read-only clone token and revoke the temporary write token before activating.
+        const repo = await c.env.ARTIFACTS.get(repoName);
+        let readTokenPlaintext: string;
+        try {
+          const readTok = await repo.createToken("read", TWENTY_FOUR_HOURS_MS / 1000);
+          const revoked = await repo.revokeToken(created.token);
+          if (!revoked) {
+            throw new Error("Failed to revoke temporary write token.");
+          }
+          readTokenPlaintext = readTok.plaintext;
+        } finally {
+          const disposeSymbol = (Symbol as { readonly dispose?: symbol }).dispose;
+          if (disposeSymbol !== undefined) {
+            const maybeDispose = Reflect.get(repo, disposeSymbol);
+            if (typeof maybeDispose === "function") {
+              (maybeDispose as () => void).call(repo);
+            }
+          }
+        }
+        cloneToken = readTokenPlaintext;
 
         await auth.db.batch([
           auth.db
@@ -171,26 +190,7 @@ export function registerWorkspaceGitExportRoutes(
             )
             .bind(nextHash, threadId, auth.session.userId),
         ]);
-
-        // Mint a read-only clone token and revoke the temporary write token when supported.
-        try {
-          const repo = await c.env.ARTIFACTS.get(repoName);
-          try {
-            const readTok = await repo.createToken("read", TWENTY_FOUR_HOURS_MS / 1000);
-            cloneToken = readTok.plaintext;
-            await repo.revokeToken(created.token);
-          } finally {
-            const disposeSymbol = (Symbol as { readonly dispose?: symbol }).dispose;
-            if (disposeSymbol !== undefined) {
-              const maybeDispose = Reflect.get(repo, disposeSymbol);
-              if (typeof maybeDispose === "function") {
-                (maybeDispose as () => void).call(repo);
-              }
-            }
-          }
-        } catch {
-          // Keep initial token as fallback if read-only swap fails.
-        }
+        exportStatus = "active";
       } catch (err: unknown) {
         const errName = err instanceof Error ? err.name : "UnknownError";
         const errCode =

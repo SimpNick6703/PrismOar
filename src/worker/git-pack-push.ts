@@ -1,10 +1,15 @@
-import type { ExportFileEntry } from "./git-export-guard.js";
+import {
+  MAX_PATH_DEPTH,
+  MAX_TOTAL_DIRECTORIES,
+  type ExportFileEntry,
+} from "./git-export-guard.js";
 import { safeFetch } from "./outbound-fetch.js";
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 const ZERO_SHA = "0000000000000000000000000000000000000000";
 const PUSH_TIMEOUT_MS = 20_000;
+const MAX_TREE_OBJECTS = MAX_TOTAL_DIRECTORIES + 1;
 
 interface GitObject {
   readonly type: 1 | 2 | 3; // 1=commit, 2=tree, 3=blob
@@ -100,17 +105,32 @@ function encodePktLine(payload: string): Uint8Array {
   return concatBytes([TEXT_ENCODER.encode(lenHex), data]);
 }
 
-function insertPathIntoTree(root: TreeDirNode, path: string, blob: GitObject): void {
+function insertPathIntoTree(
+  root: TreeDirNode,
+  path: string,
+  blob: GitObject,
+  dirCounter: { count: number },
+): void {
   const segments = path.split("/").filter((s) => s.length > 0);
   if (segments.length === 0) {
     throw new Error("Invalid empty file path in export.");
+  }
+  if (segments.length > MAX_PATH_DEPTH) {
+    throw new Error(`Export path depth exceeds maximum of ${MAX_PATH_DEPTH} segments.`);
   }
   let current = root;
   for (let i = 0; i < segments.length - 1; i += 1) {
     const seg = segments[i];
     if (seg === undefined) continue;
+    if (current.files.has(seg)) {
+      throw new Error("Export path collides with an existing file.");
+    }
     let child = current.dirs.get(seg);
     if (child === undefined) {
+      dirCounter.count += 1;
+      if (dirCounter.count > MAX_TOTAL_DIRECTORIES) {
+        throw new Error(`Export directory count exceeds maximum of ${MAX_TOTAL_DIRECTORIES}.`);
+      }
       child = { dirs: new Map(), files: new Map() };
       current.dirs.set(seg, child);
     }
@@ -118,12 +138,15 @@ function insertPathIntoTree(root: TreeDirNode, path: string, blob: GitObject): v
   }
   const leaf = segments[segments.length - 1];
   if (leaf !== undefined) {
+    if (current.dirs.has(leaf)) {
+      throw new Error("Export file collides with an existing directory.");
+    }
     current.files.set(leaf, blob);
   }
 }
 
 async function buildTreeObjects(
-  dir: TreeDirNode,
+  rootDir: TreeDirNode,
   objects: GitObject[],
 ): Promise<GitObject> {
   interface SortableEntry {
@@ -132,36 +155,78 @@ async function buildTreeObjects(
     readonly name: string;
     readonly shaBytes: Uint8Array;
   }
-  const entries: SortableEntry[] = [];
+  interface TraversalFrame {
+    readonly node: TreeDirNode;
+    visited: boolean;
+  }
 
-  for (const [name, blob] of dir.files.entries()) {
-    entries.push({
-      sortKey: name,
-      mode: "100644",
-      name,
-      shaBytes: blob.shaBytes,
-    });
-  }
-  for (const [name, subDir] of dir.dirs.entries()) {
-    const subTree = await buildTreeObjects(subDir, objects);
-    entries.push({
-      sortKey: `${name}/`,
-      mode: "40000",
-      name,
-      shaBytes: subTree.shaBytes,
-    });
-  }
-  // Git sorts tree entries strictly by UTF-8 bytes with "/" appended to directories.
-  entries.sort((a, b) => (a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0));
+  const builtTrees = new Map<TreeDirNode, GitObject>();
+  const stack: TraversalFrame[] = [{ node: rootDir, visited: false }];
+  let treeObjectCount = 0;
 
-  const chunks: Uint8Array[] = [];
-  for (const entry of entries) {
-    chunks.push(TEXT_ENCODER.encode(`${entry.mode} ${entry.name}\0`));
-    chunks.push(entry.shaBytes);
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    if (frame === undefined) {
+      break;
+    }
+
+    if (!frame.visited) {
+      frame.visited = true;
+      const children = Array.from(frame.node.dirs.values());
+      for (let i = children.length - 1; i >= 0; i -= 1) {
+        const subDir = children[i];
+        if (subDir !== undefined) {
+          stack.push({ node: subDir, visited: false });
+        }
+      }
+      continue;
+    }
+
+    stack.pop();
+    treeObjectCount += 1;
+    if (treeObjectCount > MAX_TREE_OBJECTS) {
+      throw new Error(`Git tree object count exceeds maximum of ${MAX_TREE_OBJECTS}.`);
+    }
+
+    const entries: SortableEntry[] = [];
+    for (const [name, blob] of frame.node.files.entries()) {
+      entries.push({
+        sortKey: name,
+        mode: "100644",
+        name,
+        shaBytes: blob.shaBytes,
+      });
+    }
+    for (const [name, subDir] of frame.node.dirs.entries()) {
+      const subTree = builtTrees.get(subDir);
+      if (subTree === undefined) {
+        throw new Error(`Missing built Git tree object for directory "${name}".`);
+      }
+      entries.push({
+        sortKey: `${name}/`,
+        mode: "40000",
+        name,
+        shaBytes: subTree.shaBytes,
+      });
+    }
+    // Git sorts tree entries strictly by UTF-8 bytes with "/" appended to directories.
+    entries.sort((a, b) => (a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0));
+
+    const chunks: Uint8Array[] = [];
+    for (const entry of entries) {
+      chunks.push(TEXT_ENCODER.encode(`${entry.mode} ${entry.name}\0`));
+      chunks.push(entry.shaBytes);
+    }
+    const treeObj = await makeGitObject(2, concatBytes(chunks));
+    objects.push(treeObj);
+    builtTrees.set(frame.node, treeObj);
   }
-  const treeObj = await makeGitObject(2, concatBytes(chunks));
-  objects.push(treeObj);
-  return treeObj;
+
+  const rootTree = builtTrees.get(rootDir);
+  if (rootTree === undefined) {
+    throw new Error("Failed to construct root Git tree object.");
+  }
+  return rootTree;
 }
 
 /**
@@ -180,11 +245,12 @@ export async function buildInitialCommitReceivePack(params: {
 }> {
   const objects: GitObject[] = [];
   const rootDir: TreeDirNode = { dirs: new Map(), files: new Map() };
+  const dirCounter = { count: 0 };
 
   for (const file of params.files) {
     const blob = await makeGitObject(3, TEXT_ENCODER.encode(file.content));
     objects.push(blob);
-    insertPathIntoTree(rootDir, file.path, blob);
+    insertPathIntoTree(rootDir, file.path, blob, dirCounter);
   }
 
   const rootTree = await buildTreeObjects(rootDir, objects);

@@ -4,6 +4,7 @@ import type { DocIntelProviderId } from "../../shared/doc-intel.js";
 import { buildLearningMap, buildStarterLearningMap } from "../../shared/learning-map.js";
 import { parseLiteral, parseRecord } from "../../shared/runtime-guards.js";
 import { apiFetch } from "../api.js";
+import { useDisclosureFocus, usePairedToggleFocus } from "../focus-management.js";
 import {
   formatSubmitError,
   resolveModelsRefreshFailure,
@@ -12,6 +13,7 @@ import {
   type WorkspaceMessage,
   type WorkspaceModelItem,
 } from "../workspace-state.js";
+import { LiveAnnouncer } from "./LiveAnnouncer.js";
 import { ChatPane } from "./workspace/ChatPane.js";
 import { DocIntelPanel } from "./workspace/DocIntelPanel.js";
 import {
@@ -118,6 +120,31 @@ export function WorkspaceView({
   const [docIntelOpen, setDocIntelOpen] = useState(false);
   const [docIntelProvider, setDocIntelProvider] = useState<DocIntelProviderId>("sarvam");
   const docIntel = useDocIntel();
+  const showThreadsButtonRef = useRef<HTMLButtonElement | null>(null);
+  const hideThreadsButtonRef = useRef<HTMLButtonElement | null>(null);
+  const showChatButtonRef = useRef<HTMLButtonElement | null>(null);
+  const hideChatButtonRef = useRef<HTMLButtonElement | null>(null);
+  const docIntelButtonRef = useRef<HTMLButtonElement | null>(null);
+  const exportSummaryRef = useRef<HTMLElement | null>(null);
+
+  const threadsFocus = usePairedToggleFocus({
+    collapsed: leftCollapsed,
+    showButtonRef: showThreadsButtonRef,
+    hideButtonRef: hideThreadsButtonRef,
+  });
+  const chatFocus = usePairedToggleFocus({
+    collapsed: chatCollapsed,
+    showButtonRef: showChatButtonRef,
+    hideButtonRef: hideChatButtonRef,
+  });
+  const docIntelFocus = useDisclosureFocus({
+    open: docIntelOpen,
+    triggerRef: docIntelButtonRef,
+  });
+  const gitSnapshotFocus = useDisclosureFocus({
+    open: gitSnapshot !== null,
+    triggerRef: exportSummaryRef,
+  });
   const [threads, setThreads] = useState<readonly ThreadSummary[]>(() => initialThreads ?? []);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [activeTopicTitle, setActiveTopicTitle] = useState<string>(activeBundle.title);
@@ -804,16 +831,35 @@ export function WorkspaceView({
   return (
     <section className="ws-shell">
       <h1 className="sr-only">Workspace: {activeTopicTitle}</h1>
+      <LiveAnnouncer message={exportStatus} tone="polite" visuallyHidden />
       <WorkspaceToolbar
         leftCollapsed={leftCollapsed}
-        onToggleLeft={() => setLeftCollapsed((prev) => !prev)}
+        onToggleLeft={() => {
+          setLeftCollapsed((prev) => {
+            if (prev) {
+              threadsFocus.markExpandedByUser();
+            } else {
+              threadsFocus.markCollapsedByUser();
+            }
+            return !prev;
+          });
+        }}
         orientation={orientation}
         onSelectOrientation={(next) => {
           setOrientation(next);
           requestViewReset();
         }}
         chatCollapsed={chatCollapsed}
-        onToggleChat={() => setChatCollapsed((prev) => !prev)}
+        onToggleChat={() => {
+          setChatCollapsed((prev) => {
+            if (prev) {
+              chatFocus.markExpandedByUser();
+            } else {
+              chatFocus.markCollapsedByUser();
+            }
+            return !prev;
+          });
+        }}
         signedIn={signedIn}
         activeThreadId={activeThreadId}
         models={models}
@@ -829,6 +875,10 @@ export function WorkspaceView({
         onExportJson={handleExportJson}
         workspaceError={workspaceError}
         onDismissError={() => setWorkspaceError(null)}
+        showThreadsButtonRef={showThreadsButtonRef}
+        showChatButtonRef={showChatButtonRef}
+        docIntelButtonRef={docIntelButtonRef}
+        exportSummaryRef={exportSummaryRef}
       />
 
       {signedIn && docIntelOpen && (
@@ -841,10 +891,14 @@ export function WorkspaceView({
             requestComposerText(
               `Help me study these extracted document notes (${language}):\n\n${snippet}`,
             );
+            chatFocus.markProgrammaticChange();
             setChatCollapsed(false);
           }}
           onReset={docIntel.reset}
-          onDismiss={() => setDocIntelOpen(false)}
+          onDismiss={() => {
+            docIntelFocus.markCloseFromUser();
+            setDocIntelOpen(false);
+          }}
         />
       )}
 
@@ -855,6 +909,7 @@ export function WorkspaceView({
           finalizeError={gitFinalizeError}
           onFinalizeHead={handleFinalizeGitHead}
           onDismiss={() => {
+            gitSnapshotFocus.markCloseFromUser();
             setGitSnapshot(null);
             setGitFinalizeError(null);
           }}
@@ -881,7 +936,11 @@ export function WorkspaceView({
             onDeleteThread={handleDeleteThread}
             onSwitchStarter={handleSwitchStarter}
             onSearchTranscript={handleSearchTranscript}
-            onCollapse={() => setLeftCollapsed(true)}
+            onCollapse={() => {
+              threadsFocus.markCollapsedByUser();
+              setLeftCollapsed(true);
+            }}
+            hideButtonRef={hideThreadsButtonRef}
           />
         )}
 
@@ -923,7 +982,11 @@ export function WorkspaceView({
               sending={sending}
               prefillRequest={prefillRequest}
               onSubmitMessage={handleSubmitMessage}
-              onCollapse={() => setChatCollapsed(true)}
+              onCollapse={() => {
+                chatFocus.markCollapsedByUser();
+                setChatCollapsed(true);
+              }}
+              hideButtonRef={hideChatButtonRef}
             />
           )}
         </div>

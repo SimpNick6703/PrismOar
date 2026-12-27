@@ -233,7 +233,7 @@ describe("header, footer, settings, overview, and toolbar polish", () => {
       }),
     );
     expect(chatHtml).toContain("ws-chat-height-md");
-    expect(chatHtml).toContain("Cycle conversation height");
+    expect(chatHtml).toContain('aria-label="Medium, cycle conversation height"');
     expect(chatHtml).toContain('aria-label="Hide conversation pane"');
 
     const parsedTurn = parseTurnResponse({
