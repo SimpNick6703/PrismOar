@@ -34,6 +34,22 @@ describe("git-export-guard", () => {
     const res = validateExportFiles([{ path: "big.log", content: tooManyLines }]);
     expect(res.ok).toBe(false);
     expect(res.responseCode).toBe("EXPORT_SIZE_LIMIT_EXCEEDED");
+
+    // 500 lines with a trailing newline is 500 logical lines (allowed).
+    const exact500WithTrailingLf = `${new Array<string>(500).fill("line").join("\n")}\n`;
+    expect(validateExportFiles([{ path: "exact.log", content: exact500WithTrailingLf }]).ok).toBe(true);
+
+    // 501 lines with a trailing newline exceeds MAX_LINES_PER_FILE (rejected).
+    const over500WithTrailingLf = `${new Array<string>(501).fill("line").join("\n")}\n`;
+    const overRes = validateExportFiles([{ path: "over.log", content: over500WithTrailingLf }]);
+    expect(overRes.ok).toBe(false);
+    expect(overRes.responseCode).toBe("EXPORT_SIZE_LIMIT_EXCEEDED");
+
+    // Bare CR-only line endings must also be counted and capped at 500 lines.
+    const crOnly501 = new Array<string>(501).fill("line").join("\r");
+    const crRes = validateExportFiles([{ path: "cr.log", content: crOnly501 }]);
+    expect(crRes.ok).toBe(false);
+    expect(crRes.responseCode).toBe("EXPORT_SIZE_LIMIT_EXCEEDED");
   });
 
   it("rejects .git segments, null bytes, control characters, dot segments, drive prefixes, untrimmed paths, dotfiles, and duplicates", () => {
@@ -95,6 +111,22 @@ describe("git-export-guard", () => {
       { path: "b.md ", content: "two" },
     ]);
     expect(h1).toBe(h2);
+
+    // Code-unit ordering places uppercase 'B' (0x42) before lowercase 'a' (0x61),
+    // independent of host localeCompare rules.
+    const mixedHash = await computeCanonicalExportHash([
+      { path: "a.md", content: "lower" },
+      { path: "B.md", content: "upper" },
+    ]);
+    const expectedCanonical = "B.md\n5\nupper\n---\na.md\n5\nlower";
+    const expectedDigest = await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(expectedCanonical),
+    );
+    const expectedHex = Array.from(new Uint8Array(expectedDigest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    expect(mixedHash).toBe(expectedHex);
   });
 
   it("returns no-op on identical hash and rate-limits above 5 exports/24h", () => {
