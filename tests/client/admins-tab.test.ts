@@ -57,4 +57,43 @@ describe("AdminsTab removal controls", () => {
     expect(html).not.toContain("cannot remove the last remaining admin");
     expect(html).not.toContain("style=");
   });
+
+  it("renders OAuth provider as a select populated with configured providers and fallback", () => {
+    const configuredHtml = renderToStaticMarkup(
+      createElement(AdminsTab, {
+        admins: [{ provider: "github", provider_user_id: "2002", note: null }],
+        provider: "github",
+        providerUserId: "",
+        removingKey: null,
+        configuredProviders: [
+          { id: "github", displayName: "GitHub", iconKey: "github" },
+          { id: "discord", displayName: "Discord", iconKey: "discord" },
+        ],
+        onProviderChange: () => {},
+        onProviderUserIdChange: () => {},
+        onAddAdmin: () => {},
+        onRemoveAdmin: () => {},
+      }),
+    );
+    expect(configuredHtml).toContain("<select");
+    expect(configuredHtml).toContain('<option value="github" selected="">GitHub (github)</option>');
+    expect(configuredHtml).toContain('<option value="discord">Discord (discord)</option>');
+
+    const fallbackHtml = renderToStaticMarkup(
+      createElement(AdminsTab, {
+        admins: [],
+        provider: "custom-sso",
+        providerUserId: "",
+        removingKey: null,
+        onProviderChange: () => {},
+        onProviderUserIdChange: () => {},
+        onAddAdmin: () => {},
+        onRemoveAdmin: () => {},
+      }),
+    );
+    expect(fallbackHtml).toContain('<option value="discord">Discord (discord)</option>');
+    expect(fallbackHtml).toContain('<option value="github">GitHub (github)</option>');
+    expect(fallbackHtml).toContain('<option value="custom-sso" selected="">custom-sso</option>');
+    expect(fallbackHtml).not.toContain("style=");
+  });
 });

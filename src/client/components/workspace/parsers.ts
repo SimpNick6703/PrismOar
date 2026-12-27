@@ -316,6 +316,83 @@ export function nodeStroke(kind: LearningNode["kind"], status: LearningNode["sta
   return "var(--border-strong)";
 }
 
+export const MAP_NODE_WIDTH = 168;
+export const MAP_NODE_HEIGHT = 56;
+export const MAP_NODE_HALF_W = MAP_NODE_WIDTH / 2;
+export const MAP_NODE_HALF_H = MAP_NODE_HEIGHT / 2;
+
+export interface WrappedNodeLabel {
+  readonly lines: readonly string[];
+  readonly truncated: boolean;
+}
+
+/**
+ * Wraps a learning-map node label into at most `maxLines` lines along word
+ * boundaries, only appending an ellipsis if the label exceeds capacity.
+ */
+export function wrapNodeLabel(
+  label: string,
+  maxCharsPerLine = 20,
+  maxLines = 2,
+): WrappedNodeLabel {
+  const clean = label.trim().replace(/\s+/g, " ");
+  if (clean.length <= maxCharsPerLine) {
+    return { lines: [clean], truncated: false };
+  }
+  const words = clean.split(" ");
+  const lines: string[] = [];
+  let current = "";
+  let truncated = false;
+
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i] ?? "";
+    const candidate = current.length === 0 ? word : `${current} ${word}`;
+    if (candidate.length <= maxCharsPerLine) {
+      current = candidate;
+      continue;
+    }
+    if (current.length > 0) {
+      lines.push(current);
+      if (lines.length === maxLines) {
+        truncated = true;
+        break;
+      }
+      current = word;
+    } else {
+      lines.push(`${word.slice(0, maxCharsPerLine - 1)}-`);
+      if (lines.length === maxLines) {
+        truncated = true;
+        break;
+      }
+      current = word.slice(maxCharsPerLine - 1);
+    }
+  }
+
+  if (!truncated && current.length > 0) {
+    if (lines.length < maxLines) {
+      if (current.length > maxCharsPerLine) {
+        lines.push(`${current.slice(0, maxCharsPerLine - 3)}...`);
+        truncated = true;
+      } else {
+        lines.push(current);
+      }
+    } else {
+      truncated = true;
+    }
+  }
+
+  if (truncated && lines.length > 0) {
+    const lastIdx = lines.length - 1;
+    const last = lines[lastIdx] ?? "";
+    lines[lastIdx] =
+      last.length > maxCharsPerLine - 3
+        ? `${last.slice(0, Math.max(1, maxCharsPerLine - 3)).trimEnd()}...`
+        : `${last.trimEnd()}...`;
+  }
+
+  return { lines, truncated };
+}
+
 export interface MapLayoutResult {
   readonly nodeCoords: ReadonlyMap<string, { readonly x: number; readonly y: number }>;
   readonly canvasW: number;
@@ -337,32 +414,32 @@ export function computeMapLayout(
   }
 
   const hasEdgeLabels = learningMap.edges.some((e) => e.label !== undefined && e.label.length > 0);
-  const depthStep = orientation === "LR" ? (hasEdgeLabels ? 265 : 190) : hasEdgeLabels ? 124 : 108;
-  const laneStep = orientation === "LR" ? (hasEdgeLabels ? 104 : 86) : hasEdgeLabels ? 210 : 168;
+  const depthStep = orientation === "LR" ? (hasEdgeLabels ? 344 : 230) : hasEdgeLabels ? 156 : 118;
+  const laneStep = orientation === "LR" ? (hasEdgeLabels ? 132 : 100) : hasEdgeLabels ? 270 : 210;
   const laneSpan = Math.max(1, maxLane - minLane);
 
   for (const node of learningMap.nodes) {
     if (orientation === "LR") {
       coords.set(node.id, {
-        x: 110 + node.depth * depthStep,
-        y: 80 + (node.lane - minLane) * laneStep,
+        x: 118 + node.depth * depthStep,
+        y: 86 + (node.lane - minLane) * laneStep,
       });
     } else {
       coords.set(node.id, {
-        x: 115 + (node.lane - minLane) * laneStep,
-        y: 62 + node.depth * depthStep,
+        x: 145 + (node.lane - minLane) * laneStep,
+        y: 66 + node.depth * depthStep,
       });
     }
   }
 
   const canvasW =
     orientation === "LR"
-      ? Math.max(680, (maxDepth + 1) * depthStep + 60)
-      : Math.max(460, laneSpan * laneStep + 230);
+      ? Math.max(760, (maxDepth + 1) * depthStep + 40)
+      : Math.max(520, laneSpan * laneStep + 290);
   const canvasH =
     orientation === "LR"
-      ? Math.max(260, laneSpan * laneStep + 160)
-      : Math.max(380, (maxDepth + 1) * depthStep + 70);
+      ? Math.max(240, laneSpan * laneStep + 168)
+      : Math.max(380, (maxDepth + 1) * depthStep + 64);
 
   return { nodeCoords: coords, canvasW, canvasH };
 }

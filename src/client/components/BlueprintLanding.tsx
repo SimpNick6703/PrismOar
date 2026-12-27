@@ -165,7 +165,7 @@ export function BlueprintLanding({
           aria-label="Ask PrismOar"
           value={customTopic}
           onChange={(e) => setCustomTopic(e.target.value)}
-          placeholder="Ask PrismOar what you want to learn..."
+          placeholder="What do you want to learn?"
         />
         <button
           type="submit"

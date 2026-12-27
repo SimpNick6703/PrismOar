@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent, type ReactElement } from "react";
 import { parseRecord } from "../../shared/runtime-guards.js";
 import { apiFetch } from "../api.js";
+import type { AuthProviderInfo } from "./AuthPopover.js";
 import { AdminsTab } from "./admin/AdminsTab.js";
 import { AuditDebugTab } from "./admin/AuditDebugTab.js";
 import { ObservabilityTab } from "./admin/ObservabilityTab.js";
@@ -31,11 +32,15 @@ import {
   type SettingRow,
 } from "./admin/types.js";
 
+export interface AdminConsoleProps {
+  readonly providers?: readonly AuthProviderInfo[];
+}
+
 /**
  * Admin Console wired to server-protected /api/admin/* endpoints.
  * Automatically receives 403 when previewing in "View As User" mode.
  */
-export function AdminConsole(): ReactElement {
+export function AdminConsole({ providers = [] }: AdminConsoleProps = {}): ReactElement {
   const [tab, setTab] = useState<AdminTab>("prompts");
   const [status, setStatus] = useState<string | null>(null);
   const [prompts, setPrompts] = useState<readonly PromptRow[]>([]);
@@ -55,9 +60,18 @@ export function AdminConsole(): ReactElement {
   const [debugId, setDebugId] = useState("");
   const [debugJson, setDebugJson] = useState<string | null>(null);
   const [admins, setAdmins] = useState<readonly AdminAllowRow[]>([]);
-  const [newAdminProv, setNewAdminProv] = useState("discord");
+  const [newAdminProv, setNewAdminProv] = useState<string>(
+    () => providers[0]?.id ?? "discord",
+  );
   const [newAdminId, setNewAdminId] = useState("");
   const [removingAdminKey, setRemovingAdminKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    const first = providers[0];
+    if (first !== undefined && !providers.some((p) => p.id === newAdminProv)) {
+      setNewAdminProv(first.id);
+    }
+  }, [providers, newAdminProv]);
 
   async function loadTab(next: AdminTab): Promise<void> {
     if (next === "prompts") {
@@ -325,6 +339,7 @@ export function AdminConsole(): ReactElement {
           provider={newAdminProv}
           providerUserId={newAdminId}
           removingKey={removingAdminKey}
+          configuredProviders={providers}
           onProviderChange={setNewAdminProv}
           onProviderUserIdChange={setNewAdminId}
           onAddAdmin={(e) => void handleAddAdmin(e)}

@@ -66,7 +66,7 @@ export function CircuitMiniGamePanel({
     <aside
       ref={dockRef}
       id="board-duel-panel"
-      className="minigame-dock"
+      className="minigame-popover"
       aria-label="Adjacent Alignment Duel vs AI"
     >
       <div className="minigame-card">

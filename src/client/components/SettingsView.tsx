@@ -615,7 +615,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
           </div>
         </div>
 
-        <div className="panel">
+        <div className="panel settings-card-wide">
           <div className="panel-head">
             <strong>Connected Accounts</strong>
           </div>
