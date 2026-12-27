@@ -76,6 +76,7 @@ export function ObservabilityTab({
             <button
               type="button"
               className="btn btn-sm"
+              aria-label={`Test ${d.name}`}
               onClick={() => onTest(d.id)}
             >
               Test

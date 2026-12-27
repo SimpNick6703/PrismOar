@@ -5,6 +5,7 @@ import {
   type DocIntelProviderId,
 } from "../../../shared/doc-intel.js";
 import { SafeMarkdown } from "../SafeMarkdown.js";
+import { StatusBanner } from "../StatusBanner.js";
 import type { DocIntelUiState } from "./useDocIntel.js";
 
 export interface DocIntelPanelProps {
@@ -35,6 +36,18 @@ export function DocIntelPanel({
     provider === "azure"
       ? Math.floor(DOC_INTEL_LIMITS.maxFileBytesAzure / (1024 * 1024))
       : Math.floor(DOC_INTEL_LIMITS.maxFileBytesSarvam / (1024 * 1024));
+
+  const statusBannerMessage =
+    state.kind === "validating"
+      ? "Validating binary header and uploading document..."
+      : state.kind === "polling"
+        ? `Extracting text (${state.language}, poll #${state.attempt})...`
+        : state.kind === "error"
+          ? state.message
+          : state.kind === "completed"
+            ? `Extracted ${state.pageCount} page(s) · ${state.language}${state.truncated ? " · truncated to 64K chars" : ""}`
+            : null;
+  const statusBannerTone = state.kind === "error" ? "assertive" : "polite";
 
   return (
     <section
@@ -82,7 +95,11 @@ export function DocIntelPanel({
             className="sr-only"
             accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"
             disabled={busy}
-            aria-label="Upload PDF, PNG, or JPEG document for text extraction"
+            aria-label={
+              busy
+                ? "Processing..., PDF or image extraction"
+                : "Upload PDF / Image, PDF, PNG, or JPEG for text extraction"
+            }
             onChange={(e) => {
               const file = e.target.files?.[0];
               e.target.value = "";
@@ -103,33 +120,18 @@ export function DocIntelPanel({
       <p className="starter-meta">
         Transient only (raw file discarded after extraction). 1 file per job · max {maxMb} MB for{" "}
         {provider === "azure" ? "Azure (28 MB base64 RAM guard)" : "Sarvam"} · 100 MB Worker body cap ·
-        magic-byte verified `.pdf`, `.png`, `.jpg`/`.jpeg`.
+        magic-byte verified <code>.pdf</code>, <code>.png</code>, <code>.jpg</code>/<code>.jpeg</code>.
       </p>
 
-      {state.kind === "validating" && (
-        <p className="starter-meta" role="status" aria-live="polite">
-          Validating binary header and uploading document...
-        </p>
-      )}
-
-      {state.kind === "polling" && (
-        <p className="starter-meta" role="status" aria-live="polite">
-          Extracting text ({state.language}, poll #{state.attempt})...
-        </p>
-      )}
-
-      {state.kind === "error" && (
-        <p className="starter-error-detail" role="alert">
-          {state.message}
-        </p>
+      {statusBannerMessage !== null && (
+        <StatusBanner message={statusBannerMessage} tone={statusBannerTone} />
       )}
 
       {state.kind === "completed" && (
-        <div className="ws-doc-result" role="status" aria-live="polite">
+        <div className="ws-doc-result">
           <div className="ws-git-panel-head">
             <span className="starter-meta">
-              Extracted {state.pageCount} page(s) · {state.language}
-              {state.truncated ? " · truncated to 64K chars" : ""}
+              Ready to insert ({state.pageCount} page(s) · {state.language})
             </span>
             <button
               type="button"

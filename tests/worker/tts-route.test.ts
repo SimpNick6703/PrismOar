@@ -1,10 +1,33 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { sha256Hex } from "../../src/worker/crypto.js";
+import { encryptWithAad, sha256Hex } from "../../src/worker/crypto.js";
 import type { AppEnv } from "../../src/worker/env.js";
 import worker from "../../src/worker/index.js";
-import { createSqliteD1Harness } from "./helpers/sqlite-d1.js";
+import { createSqliteD1Harness, type SqliteD1Harness } from "./helpers/sqlite-d1.js";
 
 const BASE_URL = "https://prismoar.example.com";
+const TEST_ENC_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+function seedCreditPolicy(
+  harness: SqliteD1Harness,
+  dailyLimitInr: number,
+  expiresAtIso: string,
+): void {
+  const now = Date.now();
+  harness.sqlite
+    .prepare(
+      `INSERT INTO app_settings (key, value_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+    )
+    .run("credits.daily_limit_inr", JSON.stringify(dailyLimitInr), now);
+  harness.sqlite
+    .prepare(
+      `INSERT INTO app_settings (key, value_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+    )
+    .run("credits.expires_at", JSON.stringify(expiresAtIso), now);
+}
 
 async function seedAuthedEnv(overrides: Partial<AppEnv> = {}) {
   const harness = createSqliteD1Harness();
@@ -23,6 +46,7 @@ async function seedAuthedEnv(overrides: Partial<AppEnv> = {}) {
        VALUES (?, ?, ?, ?, ?)`,
     )
     .run(sessionHash, "usr_tts_1", csrfHash, now + 86_400_000, now);
+  seedCreditPolicy(harness, 100, new Date(now + 86_400_000).toISOString());
 
   const env: AppEnv = {
     DB: harness.db,
@@ -159,7 +183,7 @@ describe("POST /api/tts", () => {
     }
   });
 
-  it("returns sanitized 502 error envelope when upstream TTS fails", async () => {
+  it("returns sanitized 502 error envelope and releases hosted credit reservation when upstream TTS fails", async () => {
     const { harness, env, headers } = await seedAuthedEnv();
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response("upstream secret hosted-tts-key boom", { status: 500 }),
@@ -177,6 +201,193 @@ describe("POST /api/tts", () => {
       const raw = await res.text();
       expect(raw).not.toContain("hosted-tts-key");
       expect(raw).toContain("TTS_UPSTREAM_FAILED");
+
+      const bal = harness.sqlite
+        .prepare(`SELECT spent_inr, reserved_inr FROM credit_balances WHERE user_id = ?`)
+        .get("usr_tts_1") as { spent_inr: number; reserved_inr: number } | undefined;
+      expect(bal?.spent_inr).toBe(0);
+      expect(bal?.reserved_inr).toBe(0);
+
+      const resRow = harness.sqlite
+        .prepare(`SELECT status FROM credit_reservations WHERE user_id = ?`)
+        .get("usr_tts_1") as { status: string } | undefined;
+      expect(resRow?.status).toBe("released");
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("blocks hosted TTS with 402/429 and zero upstream calls when credits are disabled, expired, or exhausted", async () => {
+    const { harness, env, headers } = await seedAuthedEnv();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      // 1. Disabled credits (daily_limit_inr = 0) -> 402 HOSTED_CREDITS_DISABLED
+      seedCreditPolicy(harness, 0, new Date(Date.now() + 86_400_000).toISOString());
+      const disabledRes = await worker.fetch(
+        new Request(`${BASE_URL}/api/tts`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ text: "Hello disabled" }),
+        }),
+        env,
+      );
+      expect(disabledRes.status).toBe(402);
+      const disabledJson = (await disabledRes.json()) as { responseCode: string };
+      expect(disabledJson.responseCode).toBe("HOSTED_CREDITS_DISABLED");
+
+      // 2. Expired credits -> 402 HOSTED_CREDITS_EXPIRED
+      seedCreditPolicy(harness, 50, "2020-01-01T00:00:00Z");
+      const expiredRes = await worker.fetch(
+        new Request(`${BASE_URL}/api/tts`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ text: "Hello expired" }),
+        }),
+        env,
+      );
+      expect(expiredRes.status).toBe(402);
+      const expiredJson = (await expiredRes.json()) as { responseCode: string };
+      expect(expiredJson.responseCode).toBe("HOSTED_CREDITS_EXPIRED");
+
+      // 3. Exhausted daily limit -> 429 DAILY_CREDIT_LIMIT_REACHED
+      const now = Date.now();
+      seedCreditPolicy(harness, 10, new Date(now + 86_400_000).toISOString());
+      const usageDate = new Date(now).toISOString().slice(0, 10);
+      harness.sqlite
+        .prepare(
+          `INSERT INTO credit_balances (user_id, usage_date, spent_inr, reserved_inr, updated_at)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run("usr_tts_1", usageDate, 10, 0, now);
+
+      const exhaustedRes = await worker.fetch(
+        new Request(`${BASE_URL}/api/tts`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ text: "Hello exhausted" }),
+        }),
+        env,
+      );
+      expect(exhaustedRes.status).toBe(429);
+      const exhaustedJson = (await exhaustedRes.json()) as { responseCode: string };
+      expect(exhaustedJson.responseCode).toBe("DAILY_CREDIT_LIMIT_REACHED");
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("reserves and settles hosted INR spend on success and exempts BYOK (session and saved) from credit limits", async () => {
+    const { harness, env, headers } = await seedAuthedEnv({
+      CREDENTIAL_ENCRYPTION_KEY: TEST_ENC_KEY,
+    });
+    const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03]);
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      return new Response(
+        JSON.stringify({ audios: [Buffer.from(mp3Bytes).toString("base64")] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    try {
+      // Active hosted call reserves and settles spend.
+      const hostedRes = await worker.fetch(
+        new Request(`${BASE_URL}/api/tts`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ text: "Settle hosted speech synthesis." }),
+        }),
+        env,
+      );
+      expect(hostedRes.status).toBe(200);
+
+      const balAfterHosted = harness.sqlite
+        .prepare(`SELECT spent_inr, reserved_inr FROM credit_balances WHERE user_id = ?`)
+        .get("usr_tts_1") as { spent_inr: number; reserved_inr: number } | undefined;
+      expect(balAfterHosted?.spent_inr).toBeGreaterThan(0);
+      expect(balAfterHosted?.reserved_inr).toBe(0);
+
+      const settledRow = harness.sqlite
+        .prepare(`SELECT status, actual_inr FROM credit_reservations WHERE user_id = ?`)
+        .get("usr_tts_1") as { status: string; actual_inr: number } | undefined;
+      expect(settledRow?.status).toBe("settled");
+      expect(settledRow?.actual_inr).toBeGreaterThan(0);
+
+      // Disable hosted credits and verify session BYOK + saved encrypted BYOK remain exempt.
+      const spentBeforeByok = balAfterHosted?.spent_inr ?? 0;
+      seedCreditPolicy(harness, 0, "2020-01-01T00:00:00Z");
+
+      const byokSessionRes = await worker.fetch(
+        new Request(`${BASE_URL}/api/tts`, {
+          method: "POST",
+          headers: { ...headers, "X-Sarvam-Key": "byok-session-override" },
+          body: JSON.stringify({ text: "Session BYOK speech" }),
+        }),
+        env,
+      );
+      expect(byokSessionRes.status).toBe(200);
+
+      const encrypted = await encryptWithAad("byok-saved-key-1234", TEST_ENC_KEY, "usr_tts_1");
+      const now = Date.now();
+      harness.sqlite
+        .prepare(
+          `INSERT INTO byok_credentials (user_id, ciphertext, iv, key_version, plan_tier, max_output_tokens, preferred_model, expires_at, updated_at)
+           VALUES (?, ?, ?, 'v1', 'payg', 4096, 'sarvam-105b', ?, ?)`,
+        )
+        .run("usr_tts_1", encrypted.ciphertext, encrypted.iv, now + 86_400_000, now);
+
+      const byokSavedRes = await worker.fetch(
+        new Request(`${BASE_URL}/api/tts`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ text: "Saved BYOK speech" }),
+        }),
+        env,
+      );
+      expect(byokSavedRes.status).toBe(200);
+
+      const balAfterByok = harness.sqlite
+        .prepare(`SELECT spent_inr, reserved_inr FROM credit_balances WHERE user_id = ?`)
+        .get("usr_tts_1") as { spent_inr: number; reserved_inr: number } | undefined;
+      expect(balAfterByok?.spent_inr).toBe(spentBeforeByok);
+      expect(balAfterByok?.reserved_inr).toBe(0);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("returns HTTP 400 on unsupported TTS language, invalid voice/model, or out-of-range pace", async () => {
+    const { harness, env, headers } = await seedAuthedEnv();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      const cases: Array<{ readonly body: Record<string, unknown>; readonly expectedCode: string }> = [
+        { body: { text: "Hello", language: "as-IN" }, expectedCode: "INVALID_TTS_LANGUAGE" },
+        { body: { text: "Hello", language: "xx-ZZ" }, expectedCode: "INVALID_TTS_LANGUAGE" },
+        { body: { text: "Hello", language: "" }, expectedCode: "INVALID_TTS_LANGUAGE" },
+        { body: { text: "Hello", voice: "bad voice!" }, expectedCode: "INVALID_TTS_VOICE" },
+        { body: { text: "Hello", voice: "" }, expectedCode: "INVALID_TTS_VOICE" },
+        { body: { text: "Hello", model: "bad model$" }, expectedCode: "INVALID_TTS_MODEL" },
+        { body: { text: "Hello", pace: 0.4 }, expectedCode: "INVALID_TTS_PACE" },
+        { body: { text: "Hello", pace: 2.5 }, expectedCode: "INVALID_TTS_PACE" },
+        { body: { text: "Hello", pace: "fast" }, expectedCode: "INVALID_TTS_PACE" },
+      ];
+
+      for (const testCase of cases) {
+        const res = await worker.fetch(
+          new Request(`${BASE_URL}/api/tts`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(testCase.body),
+          }),
+          env,
+        );
+        expect(res.status).toBe(400);
+        const json = (await res.json()) as { responseCode: string };
+        expect(json.responseCode).toBe(testCase.expectedCode);
+      }
+
+      expect(fetchSpy).not.toHaveBeenCalled();
     } finally {
       harness.close();
     }

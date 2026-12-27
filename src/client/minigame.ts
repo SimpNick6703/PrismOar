@@ -28,13 +28,14 @@ export interface DuelCellA11y {
 
 /**
  * Computes the accessible label and toggle pressed state for a 3x3 duel cell.
- * Only player-owned cells expose `aria-pressed` since only player markers can
- * be toggled for movement selection (WCAG 2.2 SC 4.1.2).
+ * Prefixes the accessible name with the visible marker (`X`, `O`, or `+`) so
+ * speech control and screen readers satisfy WCAG 2.2 SC 2.5.3 Label in Name
+ * and SC 4.1.2 Name, Role, Value.
  *
  * Example:
  * ```ts
  * describeDuelCell(4, "player", true, false, false);
- * // { ariaLabel: "Cell 5 player, selected", ariaPressed: true }
+ * // { ariaLabel: "X, Cell 5, player, selected", ariaPressed: true }
  * ```
  */
 export function describeDuelCell(
@@ -44,17 +45,21 @@ export function describeDuelCell(
   isValidTarget: boolean,
   isWin: boolean,
 ): DuelCellA11y {
+  const marker = owner === "player" ? "X" : owner === "bot" ? "O" : isValidTarget ? "+" : null;
   const base = owner ?? (isValidTarget ? "valid move" : "empty");
-  const suffixes: string[] = [];
+  const parts: string[] = [];
+  if (marker !== null) {
+    parts.push(marker);
+  }
+  parts.push(`Cell ${index + 1}`, base);
   if (isSelected) {
-    suffixes.push("selected");
+    parts.push("selected");
   }
   if (isWin) {
-    suffixes.push("winning line");
+    parts.push("winning line");
   }
-  const suffix = suffixes.length > 0 ? `, ${suffixes.join(", ")}` : "";
   return {
-    ariaLabel: `Cell ${index + 1} ${base}${suffix}`,
+    ariaLabel: parts.join(", "),
     ariaPressed: owner === "player" ? isSelected : undefined,
   };
 }

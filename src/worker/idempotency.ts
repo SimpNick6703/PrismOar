@@ -307,6 +307,13 @@ export interface WithIdempotencyResult<TData> {
   readonly envelope: ApiEnvelope<TData | null>;
 }
 
+function isRetryableEnvelope(envelope: ApiEnvelope<unknown>): boolean {
+  return (
+    envelope.statusCode >= 500 ||
+    (envelope.success === false && envelope.error?.retryable === true)
+  );
+}
+
 /**
  * Executes a mutating handler at most once per (scope, userId, key) and replays
  * the stored ApiEnvelope on identical retries after validating its runtime shape.
@@ -394,7 +401,11 @@ export async function withIdempotency<TData>(
 
   try {
     const envelope = await handler();
-    await store.complete(input.scope, input.userId, input.key, envelope, nowMs);
+    if (isRetryableEnvelope(envelope)) {
+      await store.failRetryable(input.scope, input.userId, input.key);
+    } else {
+      await store.complete(input.scope, input.userId, input.key, envelope, nowMs);
+    }
     return { replayed: false, envelope };
   } catch (err) {
     await store.failRetryable(input.scope, input.userId, input.key);

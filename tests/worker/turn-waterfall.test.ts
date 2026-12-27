@@ -11,11 +11,15 @@ interface MockTurnState {
   readonly dailyLimitInr: number;
   readonly expiresAtIso: string;
   readonly spentInr: number;
+  readonly precheckCount?: number;
+  readonly precheckTokens?: number;
 }
 
 function createTurnMockDb(state: MockTurnState) {
   let postSessionWaves = 0;
   let releasedCredits = false;
+  let settledCredits = false;
+  let precheckQueryCount = 0;
   let updatedTitleInFinalBatch: string | null = null;
 
   const db = {
@@ -44,10 +48,33 @@ function createTurnMockDb(state: MockTurnState) {
             } as unknown as T;
           }
           postSessionWaves += 1;
+          if (sql.includes("COUNT(*) AS cnt")) {
+            precheckQueryCount += 1;
+            return {
+              cnt: state.precheckCount ?? 1,
+              total_tokens: state.precheckTokens ?? 10,
+            } as unknown as T;
+          }
           return null;
         },
         async all<T>() {
           postSessionWaves += 1;
+          if (sql.includes("SELECT id, role, content_text, token_estimate, created_at")) {
+            return {
+              results: Array.from({ length: 4 }, (_, idx) => ({
+                id: `msg_cmp_${idx}`,
+                role: idx % 2 === 0 ? "user" : "assistant",
+                content_text: `Historical message ${idx}`,
+                token_estimate: 2_500,
+                created_at: 1_700_000_000_000 + idx,
+              })) as unknown as T[],
+            };
+          }
+          if (sql.includes("SELECT role, content_text FROM messages")) {
+            return {
+              results: [{ role: "user", content_text: "Refreshed message" }] as unknown as T[],
+            };
+          }
           return { results: [] as T[] };
         },
         async run() {
@@ -129,7 +156,12 @@ function createTurnMockDb(state: MockTurnState) {
           };
         }
         if (s.sql.includes("COUNT(*) AS cnt")) {
-          return { success: true, results: [{ cnt: 1, total_tokens: 10 }], meta: {} };
+          precheckQueryCount += 1;
+          return {
+            success: true,
+            results: [{ cnt: state.precheckCount ?? 1, total_tokens: state.precheckTokens ?? 10 }],
+            meta: {},
+          };
         }
         if (s.sql.includes("SELECT role, content_text FROM messages")) {
           return {
@@ -140,6 +172,9 @@ function createTurnMockDb(state: MockTurnState) {
         }
         if (s.sql.includes("SET status = 'released'")) {
           releasedCredits = true;
+        }
+        if (s.sql.includes("SET status = 'settled'")) {
+          settledCredits = true;
         }
         if (s.sql.includes("UPDATE threads") && s.sql.includes("SET title = ?1")) {
           updatedTitleInFinalBatch = String(s.params[0] ?? "");
@@ -154,6 +189,8 @@ function createTurnMockDb(state: MockTurnState) {
     db,
     getPostSessionWaves: () => postSessionWaves,
     wasCreditsReleased: () => releasedCredits,
+    wasCreditsSettled: () => settledCredits,
+    getPrecheckQueryCount: () => precheckQueryCount,
     getUpdatedTitle: () => updatedTitleInFinalBatch,
   };
 }
@@ -388,10 +425,10 @@ describe("getCreditPolicy and POST /api/threads/:id/turn D1 waterfall", () => {
     );
     expect(r429.res.status).toBe(429);
 
-    // 502 TURN_UPSTREAM_FAILED releases credits and does not update title.
+    // 502 TURN_UPSTREAM_FAILED settles credits when parallel title call spent tokens, and never mutates title.
     vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
       const reqBody = JSON.parse(String(init?.body ?? "{}")) as { max_tokens?: number };
-      if (reqBody.max_tokens === 32) {
+      if (reqBody.max_tokens === 256) {
         return new Response(
           JSON.stringify({
             model: "sarvam-105b",
@@ -404,7 +441,7 @@ describe("getCreditPolicy and POST /api/threads/:id/turn D1 waterfall", () => {
       return new Response("upstream error", { status: 500 });
     });
 
-    const r502 = await sendTurn(
+    const r502WithTitleTokens = await sendTurn(
       {
         csrfHash,
         threadExists: true,
@@ -415,8 +452,210 @@ describe("getCreditPolicy and POST /api/threads/:id/turn D1 waterfall", () => {
       },
       { message: "Hello" },
     );
-    expect(r502.res.status).toBe(502);
-    expect(r502.mock.wasCreditsReleased()).toBe(true);
-    expect(r502.mock.getUpdatedTitle()).toBeNull();
+    expect(r502WithTitleTokens.res.status).toBe(502);
+    expect(r502WithTitleTokens.mock.wasCreditsSettled()).toBe(true);
+    expect(r502WithTitleTokens.mock.wasCreditsReleased()).toBe(false);
+    expect(r502WithTitleTokens.mock.getUpdatedTitle()).toBeNull();
+
+    // 502 with zero auxiliary tokens (both main and title fail) releases credits and never mutates title.
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("upstream error", { status: 500 }));
+    const r502ZeroAux = await sendTurn(
+      {
+        csrfHash,
+        threadExists: true,
+        titleSource: "pending",
+        dailyLimitInr: 10,
+        expiresAtIso: "2099-01-01T00:00:00Z",
+        spentInr: 0,
+      },
+      { message: "Hello" },
+    );
+    expect(r502ZeroAux.res.status).toBe(502);
+    expect(r502ZeroAux.mock.wasCreditsReleased()).toBe(true);
+    expect(r502ZeroAux.mock.wasCreditsSettled()).toBe(false);
+    expect(r502ZeroAux.mock.getUpdatedTitle()).toBeNull();
+  });
+
+  it("does not execute COMPACTION_PRECHECK_SQL a second time when a turn triggers compaction", async () => {
+    const csrfToken = "csrf-turn-compact-precheck-123";
+    const csrfHash = await sha256Hex(csrfToken);
+    const mock = createTurnMockDb({
+      csrfHash,
+      threadExists: true,
+      titleSource: "auto",
+      dailyLimitInr: 10,
+      expiresAtIso: "2099-01-01T00:00:00Z",
+      spentInr: 0,
+      precheckCount: 6,
+      precheckTokens: 10_000,
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            model: "sarvam-105b",
+            choices: [{ message: { content: "Compaction or reply." }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    );
+
+    const res = await worker.fetch(
+      new Request("https://prismoar.example.com/api/threads/thr_1/turn", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://prismoar.example.com",
+          Cookie: `__Host-session=session_token_turn_0123456789abcdef; __Host-csrf=${csrfToken}`,
+          "X-CSRF-Token": csrfToken,
+        },
+        body: JSON.stringify({ message: "Trigger compaction", contextLength: 8_192 }),
+      }),
+      {
+        APP_ORIGIN: "https://prismoar.example.com",
+        ENVIRONMENT: "production",
+        SARVAM_API_KEY: "hosted-key-test",
+        DB: mock.db,
+      },
+    );
+
+    expect(res.status).toBe(200);
+    expect(mock.getPrecheckQueryCount()).toBe(1);
+  });
+
+  it("executes GET /api/me/credits post-auth reads in a single D1 batch wave and handles missing/invalid rows", async () => {
+    const runCreditsCase = async (opts: {
+      readonly policyRows: ReadonlyArray<{ key: string; value_json: string }>;
+      readonly balanceRows: ReadonlyArray<{ spent_inr: number; reserved_inr: number }>;
+      readonly byokRows: ReadonlyArray<{ expires_at: number }>;
+    }) => {
+      let postSessionWaves = 0;
+      let batchCalls = 0;
+      const db = {
+        prepare(sql: string) {
+          const stmt = {
+            sql,
+            bind() {
+              return stmt;
+            },
+            async first<T>() {
+              if (sql.includes("FROM sessions s")) {
+                return {
+                  token_hash: "tok_cred_1",
+                  user_id: "usr_cred_1",
+                  csrf_hash: "csrf_unused",
+                  preview_role: null,
+                  expires_at: Date.now() + 60_000,
+                  display_name: "Learner",
+                  avatar_url: null,
+                  is_admin: 0,
+                } as unknown as T;
+              }
+              postSessionWaves += 1;
+              return null;
+            },
+            async all<T>() {
+              postSessionWaves += 1;
+              return { results: [] as T[] };
+            },
+          };
+          return stmt;
+        },
+        async batch(stmts: D1PreparedStatement[]) {
+          postSessionWaves += 1;
+          batchCalls += 1;
+          return stmts.map((rawStmt) => {
+            const s = rawStmt as unknown as { sql: string };
+            if (s.sql.includes("FROM app_settings")) {
+              return { success: true, results: [...opts.policyRows], meta: {} };
+            }
+            if (s.sql.includes("FROM credit_balances")) {
+              return { success: true, results: [...opts.balanceRows], meta: {} };
+            }
+            if (s.sql.includes("FROM byok_credentials")) {
+              return { success: true, results: [...opts.byokRows], meta: {} };
+            }
+            return { success: true, results: [], meta: {} };
+          });
+        },
+      } as unknown as D1Database;
+
+      const res = await worker.fetch(
+        new Request("https://prismoar.example.com/api/me/credits", {
+          method: "GET",
+          headers: {
+            Cookie: "__Host-session=session_token_credits_0123456789",
+          },
+        }),
+        {
+          APP_ORIGIN: "https://prismoar.example.com",
+          ENVIRONMENT: "production",
+          DB: db,
+        },
+      );
+      const body = (await res.json()) as ApiEnvelope<{
+        percentUsed: number;
+        dailyLimitInr: number;
+        expiresAt: string;
+        byokSaved: boolean;
+        byokExpiresAt: number | null;
+      }>;
+      return { res, body, postSessionWaves, batchCalls };
+    };
+
+    // Standard populated case: 1 batched post-auth D1 wave.
+    const populated = await runCreditsCase({
+      policyRows: [
+        { key: "credits.daily_limit_inr", value_json: "20" },
+        { key: "credits.expires_at", value_json: '"2099-01-01T00:00:00Z"' },
+      ],
+      balanceRows: [{ spent_inr: 4, reserved_inr: 1 }],
+      byokRows: [{ expires_at: 2_000_000_000_000 }],
+    });
+    expect(populated.res.status).toBe(200);
+    expect(populated.postSessionWaves).toBe(1);
+    expect(populated.batchCalls).toBe(1);
+    expect(populated.body.data).toEqual({
+      percentUsed: 25,
+      dailyLimitInr: 20,
+      expiresAt: "2099-01-01T00:00:00Z",
+      byokSaved: true,
+      byokExpiresAt: 2_000_000_000_000,
+    });
+
+    // Missing credit_balances & missing/expired byok_credentials rows.
+    const missingRows = await runCreditsCase({
+      policyRows: [
+        { key: "credits.daily_limit_inr", value_json: "10" },
+        { key: "credits.expires_at", value_json: '"2099-01-01T00:00:00Z"' },
+      ],
+      balanceRows: [],
+      byokRows: [],
+    });
+    expect(missingRows.postSessionWaves).toBe(1);
+    expect(missingRows.body.data).toEqual({
+      percentUsed: 0,
+      dailyLimitInr: 10,
+      expiresAt: "2099-01-01T00:00:00Z",
+      byokSaved: false,
+      byokExpiresAt: null,
+    });
+
+    // Zero or invalid credits.daily_limit_inr fails closed to 100% used.
+    const invalidPolicy = await runCreditsCase({
+      policyRows: [{ key: "credits.daily_limit_inr", value_json: "not-valid-json" }],
+      balanceRows: [],
+      byokRows: [],
+    });
+    expect(invalidPolicy.postSessionWaves).toBe(1);
+    expect(invalidPolicy.body.data).toEqual({
+      percentUsed: 100,
+      dailyLimitInr: 0,
+      expiresAt: "",
+      byokSaved: false,
+      byokExpiresAt: null,
+    });
   });
 });

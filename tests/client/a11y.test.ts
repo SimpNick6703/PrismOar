@@ -63,6 +63,46 @@ describe("FormField accessibility", () => {
     expect(forMatch).not.toBeNull();
     expect(html).toContain(`id="${forMatch?.[1] ?? ""}"`);
   });
+
+  it("binds error alone and combined hint + error with deterministic IDs, aria-describedby, aria-invalid, and role=alert", () => {
+    const errorOnlyHtml = renderToStaticMarkup(
+      createElement(FormField, {
+        id: "sha-only",
+        label: "Commit SHA",
+        error: "Invalid SHA",
+        children: ({ id, describedById, invalid }) =>
+          createElement("input", {
+            id,
+            type: "text",
+            "aria-describedby": describedById,
+            "aria-invalid": invalid || undefined,
+          }),
+      }),
+    );
+    expect(errorOnlyHtml).toContain('aria-describedby="sha-only-error"');
+    expect(errorOnlyHtml).toContain('aria-invalid="true"');
+    expect(errorOnlyHtml).toContain('<p id="sha-only-error" class="starter-error-detail" role="alert">Invalid SHA</p>');
+
+    const combinedHtml = renderToStaticMarkup(
+      createElement(FormField, {
+        id: "sha-both",
+        label: "Commit SHA",
+        hint: "7-64 hexadecimal characters after git push",
+        error: "Must be hex",
+        children: ({ id, describedById, invalid }) =>
+          createElement("input", {
+            id,
+            type: "text",
+            "aria-describedby": describedById,
+            "aria-invalid": invalid || undefined,
+          }),
+      }),
+    );
+    expect(combinedHtml).toContain('aria-describedby="sha-both-hint sha-both-error"');
+    expect(combinedHtml).toContain('aria-invalid="true"');
+    expect(combinedHtml).toContain('<span id="sha-both-hint" class="starter-meta">7-64 hexadecimal characters after git push</span>');
+    expect(combinedHtml).toContain('<p id="sha-both-error" class="starter-error-detail" role="alert">Must be hex</p>');
+  });
 });
 
 describe("Route metadata, landmarks, and single h1 per view", () => {
@@ -96,7 +136,7 @@ describe("Route metadata, landmarks, and single h1 per view", () => {
     expect(headerIdx).toBeGreaterThan(skipIdx);
     expect(html).toContain('<main id="main-content" tabindex="-1"');
     expect(html).toContain('aria-current="page"');
-    expect(html).toContain('aria-pressed="false"');
+    expect(html).toContain('aria-pressed="false">Soft Light theme</button>');
     expect(html).toContain('aria-expanded="false"');
     expect(html).toContain('aria-controls="auth-popover-panel"');
     expect(html).not.toContain('role="menu"');
@@ -104,26 +144,48 @@ describe("Route metadata, landmarks, and single h1 per view", () => {
     expect(html.match(/<h1[\s>]/g)).toHaveLength(1);
   });
 
-  it("renders aria-pressed on BlueprintLanding mode pills", () => {
+  it("renders aria-pressed on BlueprintLanding mode pills, manifest starter titles, and semantic h2 recent heading", () => {
     const html = renderToStaticMarkup(
       createElement(BlueprintLanding, {
         signedIn: false,
         recentPaths: [],
         onStartCustomPath: () => undefined,
         onOpenRecentPath: () => undefined,
-        onOpenStarter: () => undefined,
+        onOpenStarter: (_starterId: string) => undefined,
         onSignInClick: () => undefined,
       }),
     );
     expect(html).toContain('aria-pressed="true">Guided Chat</button>');
     expect(html).toContain('aria-pressed="false">Diagnose</button>');
     expect(html).toContain('aria-pressed="false">Quest</button>');
+    expect(html).toContain("Outage Root-Cause Lab");
+    expect(html).toContain("System Design Tradeoff Graph");
+    expect(html).toContain("Auth &amp; Edge Security Walkthrough");
     expect(html.match(/<h1[\s>]/g)).toHaveLength(1);
+
+    const signedInHtml = renderToStaticMarkup(
+      createElement(BlueprintLanding, {
+        signedIn: true,
+        recentPaths: [
+          {
+            id: "thr-1",
+            title: "Caching Strategy",
+            mode: "guided_chat",
+            lastActivityAt: Date.UTC(2026, 11, 26, 12, 0, 0),
+          },
+        ],
+        onStartCustomPath: () => undefined,
+        onOpenRecentPath: () => undefined,
+        onOpenStarter: (_starterId: string) => undefined,
+        onSignInClick: () => undefined,
+      }),
+    );
+    expect(signedInHtml).toContain('<h2 class="starter-meta recent-heading">Recent paths</h2>');
   });
 });
 
 describe("WorkspaceView Learning Map and composer accessibility", () => {
-  it("uses role=group on SVG, aria-pressed and aria-labelledby on nodes, pan buttons, and labeled composer", () => {
+  it("uses role=group on SVG, role=button and full aria-label on node rects, pan buttons, and labeled composer", () => {
     const html = renderToStaticMarkup(
       createElement(WorkspaceView, {
         starters: [SAMPLE_BUNDLE],
@@ -143,8 +205,10 @@ describe("WorkspaceView Learning Map and composer accessibility", () => {
     expect(html).toContain('aria-label="Pan up"');
     expect(html).toContain('aria-label="Pan down"');
     expect(html).toContain('aria-label="Pan right"');
-    expect(html).toContain('aria-pressed="true"');
-    expect(html).toContain('aria-labelledby="');
+    expect(html).toContain('<rect role="button" tabindex="0" aria-pressed="true" aria-label="Observe 502 spike, start"');
+    expect(html).toContain('<rect role="button" tabindex="0" aria-pressed="false" aria-label="Verify rollback, goal"');
+    expect(html).toContain('<text aria-hidden="true"');
+    expect(html).not.toContain('aria-labelledby="');
     expect(html).toContain('aria-expanded="true"');
     expect(html).toContain('role="status" aria-live="polite"');
 
@@ -164,6 +228,11 @@ describe("SettingsView and AdminConsole accessibility", () => {
 
     expect(html.match(/<h1[\s>]/g)).toHaveLength(1);
     expect(html).toContain("<h1>Settings &amp; Credentials</h1>");
+    expect(html).toContain("<h2>Hosted Credits</h2>");
+    expect(html).toContain("<h2>BYOK API Key</h2>");
+    expect(html).toContain("<h2>Preferences</h2>");
+    expect(html).toContain("<h2>Speech (Bulbul TTS)</h2>");
+    expect(html).toContain("<h2>Connected Accounts</h2>");
     expect(html).toContain('role="status" aria-live="polite"');
     const byokLabel = html.match(
       /<label for="([^"]+)" class="field-label">Provider API key<\/label>/,
@@ -211,7 +280,9 @@ describe("CircuitMiniGame and SplitDiffDemo accessibility", () => {
 
     expect(html.match(/<h1[\s>]/g)).toHaveLength(1);
     expect(html).toContain("<h1>Prompt Split Diff Viewer</h1>");
-    expect(html).toContain('aria-pressed="true"');
+    expect(html).toContain('aria-pressed="true">Hide unchanged lines</button>');
+    expect(html).toContain("<h2>Markdown + XML Role Tags (Client-Side Diff · 0 ms Worker CPU)</h2>");
+    expect(html).toContain('<div class="scrollable-region diff-table-scroll" tabindex="0" role="region" aria-label="Prompt split diff table">');
     expect(html).toContain('<caption class="sr-only">Side-by-side prompt revision comparison</caption>');
     expect(html).toContain("<thead>");
     expect(html.match(/<th scope="col"/g)).toHaveLength(4);

@@ -6,6 +6,7 @@ import {
   detectDocMagicMime,
   extractLowerExtension,
   isSupportedDocIntelLanguage,
+  isSupportedTtsLanguage,
   validateDocUpload,
 } from "../../src/shared/doc-intel.js";
 
@@ -28,6 +29,12 @@ describe("Document Intelligence language catalog", () => {
     expect(isSupportedDocIntelLanguage("sat-IN")).toBe(true);
     expect(isSupportedDocIntelLanguage("xx-ZZ")).toBe(false);
     expect(TTS_LANGUAGES.length).toBe(11);
+    expect(isSupportedTtsLanguage("en-IN")).toBe(true);
+    expect(isSupportedTtsLanguage("hi-IN")).toBe(true);
+    expect(isSupportedTtsLanguage("pa-IN")).toBe(true);
+    expect(isSupportedTtsLanguage("as-IN")).toBe(false);
+    expect(isSupportedTtsLanguage("ur-IN")).toBe(false);
+    expect(isSupportedTtsLanguage("xx-ZZ")).toBe(false);
   });
 });
 

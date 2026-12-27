@@ -1,6 +1,7 @@
-import type { ReactElement } from "react";
+import { useCallback, type ReactElement } from "react";
 import type { CartridgeBundle } from "../../../shared/cartridge-schema.js";
 import { SafeMarkdown } from "../SafeMarkdown.js";
+import { useAccessibleTabs } from "../useAccessibleTabs.js";
 
 export interface StarterNotesPanelProps {
   readonly files: CartridgeBundle["files"];
@@ -19,6 +20,27 @@ export function StarterNotesPanel({
   onToggleOpen,
   onSelectFilePath,
 }: StarterNotesPanelProps): ReactElement | null {
+  const activeIndex = Math.max(
+    0,
+    files.findIndex((file) => file.path === activeStarterFile?.path),
+  );
+
+  const handleSelectIndex = useCallback(
+    (index: number): void => {
+      const target = files[index];
+      if (target !== undefined) {
+        onSelectFilePath(target.path);
+      }
+    },
+    [files, onSelectFilePath],
+  );
+
+  const { getTabProps, getTabPanelProps } = useAccessibleTabs({
+    count: files.length,
+    activeIndex,
+    onSelectIndex: handleSelectIndex,
+  });
+
   if (files.length === 0) {
     return null;
   }
@@ -36,17 +58,17 @@ export function StarterNotesPanel({
         </button>
       </div>
       {open && (
-        <div className="ws-starter-notes" aria-label="Starter notes and files">
+        <section className="ws-starter-notes" aria-label="Starter notes and files">
           <div className="ws-file-tabs" role="tablist" aria-label="Starter bundle files">
-            {files.map((file) => {
-              const isSelected = activeStarterFile?.path === file.path;
+            {files.map((file, index) => {
+              const isSelected = index === activeIndex;
               const matchesSelectedNode = file.path === `nodes/${selectedNodeId}.md`;
+              const tabProps = getTabProps(index);
               return (
                 <button
                   key={file.path}
                   type="button"
-                  role="tab"
-                  aria-selected={isSelected}
+                  {...tabProps}
                   className={`ws-file-tab${isSelected ? " active" : ""}${matchesSelectedNode ? " node-linked" : ""}`}
                   onClick={() => onSelectFilePath(file.path)}
                 >
@@ -56,7 +78,7 @@ export function StarterNotesPanel({
             })}
           </div>
           {activeStarterFile !== null && (
-            <div className="ws-file-viewer" role="tabpanel">
+            <div className="ws-file-viewer" {...getTabPanelProps()}>
               {activeStarterFile.path.endsWith(".md") ? (
                 <SafeMarkdown text={activeStarterFile.content} />
               ) : (
@@ -66,7 +88,7 @@ export function StarterNotesPanel({
               )}
             </div>
           )}
-        </div>
+        </section>
       )}
     </>
   );

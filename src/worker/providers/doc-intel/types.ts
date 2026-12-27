@@ -7,7 +7,7 @@ import {
 export type DocIntelJobStatus = "pending" | "running" | "succeeded" | "failed";
 
 export interface DocIntelSubmitInput {
-  readonly fileBytes: Uint8Array;
+  readonly file: Blob;
   readonly safeFilename: string;
   readonly mimeType: DetectedDocMime;
   readonly language: string;

@@ -373,6 +373,79 @@ describe("workspace & admin route protection", () => {
       expect(body.responseCode).toBe("INVALID_DESTINATION");
     }
   });
+
+  it("returns 503 ENCRYPTION_UNAVAILABLE when authorization is set without CREDENTIAL_ENCRYPTION_KEY and 201 hasAuth: false without authorization", async () => {
+    const rawSession = "session_token_admin_otlp_enc";
+    const rawCsrf = "csrf_token_admin_otlp_enc";
+    const [sessionHash, csrfHash] = await Promise.all([
+      sha256Hex(rawSession),
+      sha256Hex(rawCsrf),
+    ]);
+    const db = createAdminSessionDb(sessionHash, csrfHash);
+
+    const makeReq = (payload: Record<string, unknown>) =>
+      new Request("https://prismoar.example.com/api/admin/observability/destinations", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://prismoar.example.com",
+          Cookie: `__Host-session=${rawSession}; __Host-csrf=${rawCsrf}`,
+          "X-CSRF-Token": rawCsrf,
+        },
+        body: JSON.stringify(payload),
+      });
+
+    // Missing encryption key with authorization -> 503 ENCRYPTION_UNAVAILABLE.
+    const resMissing = await worker.fetch(
+      makeReq({
+        name: "Auth OTLP",
+        endpointUrl: "https://otlp.example.com/v1/traces",
+        authorization: "Bearer secret-token-1234",
+      }),
+      {
+        DB: db,
+        APP_ORIGIN: "https://prismoar.example.com",
+        ENVIRONMENT: "production",
+      },
+    );
+    expect(resMissing.status).toBe(503);
+    const missingBody = (await resMissing.json()) as ApiEnvelope<null>;
+    expect(missingBody.responseCode).toBe("ENCRYPTION_UNAVAILABLE");
+
+    // Empty-string encryption key with authorization -> 503 ENCRYPTION_UNAVAILABLE.
+    const resEmpty = await worker.fetch(
+      makeReq({
+        name: "Auth OTLP Empty Key",
+        endpointUrl: "https://otlp.example.com/v1/traces",
+        authorization: "Bearer secret-token-1234",
+      }),
+      {
+        DB: db,
+        APP_ORIGIN: "https://prismoar.example.com",
+        ENVIRONMENT: "production",
+        CREDENTIAL_ENCRYPTION_KEY: "",
+      },
+    );
+    expect(resEmpty.status).toBe(503);
+    const emptyBody = (await resEmpty.json()) as ApiEnvelope<null>;
+    expect(emptyBody.responseCode).toBe("ENCRYPTION_UNAVAILABLE");
+
+    // Unauthenticated destination without encryption key -> 201 with hasAuth: false.
+    const resNoAuth = await worker.fetch(
+      makeReq({
+        name: "Public OTLP",
+        endpointUrl: "https://otlp.example.com/v1/traces",
+      }),
+      {
+        DB: db,
+        APP_ORIGIN: "https://prismoar.example.com",
+        ENVIRONMENT: "production",
+      },
+    );
+    expect(resNoAuth.status).toBe(201);
+    const noAuthBody = (await resNoAuth.json()) as ApiEnvelope<{ hasAuth: boolean }>;
+    expect(noAuthBody.data?.hasAuth).toBe(false);
+  });
 });
 
 describe("atomic last-admin and last-identity delete guards", () => {

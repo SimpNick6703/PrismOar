@@ -11,6 +11,7 @@ import type { AppEnv } from "./env.js";
 import {
   applySecurityHeaders,
   buildCspHeader,
+  getResponseCode,
   jsonResponse,
   type AppContext,
   type AppVariables,
@@ -33,7 +34,7 @@ interface HealthPayload {
   readonly status: "ok";
 }
 
-function extractResponseCode(response: Response): Promise<string> {
+export function extractResponseCode(response: Response): Promise<string> {
   const contentType = response.headers.get("Content-Type") ?? "";
   if (!contentType.includes("application/json")) {
     return Promise.resolve(response.ok ? "OK" : `HTTP_${response.status}`);
@@ -137,7 +138,7 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
         const actualRole = c.get("actualRole") ?? null;
         const effectiveRole = c.get("effectiveRole") ?? null;
         const debugInfo = c.get("debugInfo");
-        const explicitCode = c.get("responseCode");
+        const explicitCode = c.get("responseCode") ?? getResponseCode(c.res);
         const resClone = explicitCode !== undefined ? null : c.res;
         const latencyMs = Date.now() - startedAt;
         const createdAt = startedAt;

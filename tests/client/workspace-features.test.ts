@@ -163,18 +163,42 @@ describe("git export file builder and parsers", () => {
 });
 
 describe("stripMarkdownForTts", () => {
-  it("strips Markdown formatting and bounds text to 2000 characters", () => {
-    const cleaned = stripMarkdownForTts(
-      "## Step One\nUse **bold** and `code` with [docs](https://example.com).\n```ts\nconst x = 1;\n```",
+  it("strips Markdown, tables, LaTeX, and summarizes long replies by intro + headings", () => {
+    const shortClean = stripMarkdownForTts(
+      "## Step One\nUse **bold** and `code` with [docs](https://example.com) and $x^2$.\n```ts\nconst x = 1;\n```",
     );
-    expect(cleaned).not.toContain("**");
-    expect(cleaned).not.toContain("`");
-    expect(cleaned).not.toContain("https://example.com");
-    expect(cleaned).toContain("Step One");
-    expect(cleaned).toContain("docs");
+    expect(shortClean).not.toContain("**");
+    expect(shortClean).not.toContain("`");
+    expect(shortClean).not.toContain("$x^2$");
+    expect(shortClean).not.toContain("https://example.com");
+    expect(shortClean).toContain("Step One");
+    expect(shortClean).toContain("docs");
 
-    const longText = "word ".repeat(600);
-    expect(stripMarkdownForTts(longText).length).toBeLessThanOrEqual(2000);
+    const longDoc = [
+      "Here is a concise guide to damage scaling in combat.",
+      "",
+      "## 1. Core Formula",
+      "| Stat | Value |",
+      "| --- | --- |",
+      "| Crit | 150% |",
+      "$$\\text{DMG} = \\alpha \\times \\beta$$",
+      "Detailed explanation ".repeat(35),
+      "",
+      "## 2. Bonuses",
+      "More details here.",
+    ].join("\n");
+
+    const summary = stripMarkdownForTts(longDoc, "summary");
+    expect(summary).toContain("Sections covered: Core Formula. Bonuses.");
+    expect(summary).not.toContain("|");
+    expect(summary).not.toContain("DMG");
+    expect(summary.length).toBeLessThanOrEqual(520);
+
+    const headingsOnly = stripMarkdownForTts(longDoc, "headings");
+    expect(headingsOnly).toBe("Sections: Core Formula. Bonuses.");
+
+    const longFull = stripMarkdownForTts("word ".repeat(600), "full");
+    expect(longFull.length).toBeLessThanOrEqual(2000);
   });
 });
 
@@ -257,11 +281,14 @@ describe("workspace SSR controls and zero inline styles", () => {
       createElement(GitSnapshotPanel, {
         state: {
           kind: "prepared",
+          threadId: "thr_1",
           repoName: "prismoar-thr_1-1000-abcd1234",
           branch: "main",
           contentSha256: "0123456789abcdef0123456789abcdef",
           expiresAt: 1_700_086_400_000,
           finalizedHeadSha: null,
+          remoteUrl: "https://git.artifacts.cloudflare.net/default/prismoar-thr_1.git",
+          cloneToken: "tok_test_123?expires=1700086400",
         },
         finalizing: false,
         finalizeError: null,
@@ -272,12 +299,14 @@ describe("workspace SSR controls and zero inline styles", () => {
     expect(preparedHtml).toContain("prismoar-thr_1-1000-abcd1234");
     expect(preparedHtml).toContain("main");
     expect(preparedHtml).toContain("0123456789abcdef");
+    expect(preparedHtml).toContain("https://git.artifacts.cloudflare.net/default/prismoar-thr_1.git");
+    expect(preparedHtml).toContain("Copy git clone");
     expect(preparedHtml).toContain("Finalize");
     expect(preparedHtml).not.toContain("style=");
 
     const unchangedHtml = renderToStaticMarkup(
       createElement(GitSnapshotPanel, {
-        state: { kind: "unchanged", contentSha256: "abcdef0123456789" },
+        state: { kind: "unchanged", threadId: "thr_1", contentSha256: "abcdef0123456789" },
         finalizing: false,
         finalizeError: null,
         onFinalizeHead: async () => true,
@@ -288,7 +317,12 @@ describe("workspace SSR controls and zero inline styles", () => {
 
     const limitedHtml = renderToStaticMarkup(
       createElement(GitSnapshotPanel, {
-        state: { kind: "error", responseCode: "EXPORT_RATE_LIMITED", message: "Daily Git export limit reached." },
+        state: {
+          kind: "error",
+          threadId: "thr_1",
+          responseCode: "EXPORT_RATE_LIMITED",
+          message: "Daily Git export limit reached.",
+        },
         finalizing: false,
         finalizeError: null,
         onFinalizeHead: async () => true,

@@ -1,6 +1,7 @@
 import { useState, type FormEvent, type ReactElement } from "react";
 import { formatLocalDateTime } from "../../../shared/format-time.js";
 import { FormField } from "../FormField.js";
+import { StatusBanner } from "../StatusBanner.js";
 import type { GitSnapshotState } from "./git-export.js";
 
 export interface GitSnapshotPanelProps {
@@ -11,6 +12,15 @@ export interface GitSnapshotPanelProps {
   readonly onDismiss: () => void;
 }
 
+function buildCloneCommand(remoteUrl: string, cloneToken: string | undefined): string {
+  const safeRemote = remoteUrl.replace(/["'`\r\n]/g, "");
+  if (cloneToken === undefined || cloneToken.length === 0) {
+    return `git clone "${safeRemote}"`;
+  }
+  const safeToken = cloneToken.replace(/["'`\r\n]/g, "");
+  return `git -c http.extraHeader="Authorization: Bearer ${safeToken}" clone "${safeRemote}"`;
+}
+
 export function GitSnapshotPanel({
   state,
   finalizing,
@@ -19,6 +29,16 @@ export function GitSnapshotPanel({
   onDismiss,
 }: GitSnapshotPanelProps): ReactElement {
   const [headSha, setHeadSha] = useState("");
+  const [copyNote, setCopyNote] = useState<string | null>(null);
+
+  async function copyText(text: string, label: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyNote(`${label} copied.`);
+    } catch {
+      setCopyNote(`Copy failed—select the ${label.toLowerCase()} manually.`);
+    }
+  }
 
   async function handleFinalizeSubmit(e: FormEvent): Promise<void> {
     e.preventDefault();
@@ -32,18 +52,28 @@ export function GitSnapshotPanel({
     }
   }
 
+  const panelStatusMessage =
+    state.kind === "prepared"
+      ? state.finalizedHeadSha !== null
+        ? `Git snapshot ready to clone on branch ${state.branch}.`
+        : `Git snapshot prepared for repository ${state.repoName} on branch ${state.branch}.`
+      : state.kind === "unchanged"
+        ? "No changes since the last Git snapshot."
+        : state.responseCode === "EXPORT_RATE_LIMITED"
+          ? "You have reached the 5-per-24h Git export limit. Try again after an earlier snapshot expires."
+          : state.message;
+  const panelStatusTone = state.kind === "error" ? "assertive" : "polite";
+
   return (
     <section
       className={`ws-git-panel${state.kind === "error" ? " is-error" : ""}`}
-      role={state.kind === "error" ? "alert" : "status"}
-      aria-live={state.kind === "error" ? "assertive" : "polite"}
       aria-label="Git snapshot status"
     >
       <div className="ws-git-panel-head">
         <strong>
           {state.kind === "prepared"
             ? state.finalizedHeadSha !== null
-              ? "Git Snapshot Finalized"
+              ? "Git Snapshot Ready to Clone"
               : "Git Snapshot Prepared"
             : state.kind === "unchanged"
               ? "NO_CHANGES_TO_EXPORT"
@@ -60,6 +90,12 @@ export function GitSnapshotPanel({
           Dismiss
         </button>
       </div>
+
+      <StatusBanner
+        message={panelStatusMessage}
+        tone={panelStatusTone}
+        visuallyHidden={state.kind !== "error"}
+      />
 
       {state.kind === "prepared" && (
         <div className="ws-git-panel-body">
@@ -80,14 +116,71 @@ export function GitSnapshotPanel({
             </span>
           </div>
 
+          {state.remoteUrl !== undefined ? (
+            <div className="ws-git-clone-box">
+              <div className="ws-git-clone-row">
+                <code className="ws-git-url">{state.remoteUrl}</code>
+                <div className="ws-rename-actions">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void copyText(state.remoteUrl ?? "", "Remote URL")}
+                  >
+                    Copy URL
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() =>
+                      void copyText(
+                        buildCloneCommand(state.remoteUrl ?? "", state.cloneToken),
+                        "Clone command",
+                      )
+                    }
+                  >
+                    Copy git clone
+                  </button>
+                </div>
+              </div>
+              <p className="starter-meta">
+                {state.finalizedHeadSha !== null ? (
+                  <>
+                    Includes <code>README.md</code>, <code>learning-map.json</code>, and{" "}
+                    <code>transcript.md</code> on <code>{state.branch}</code>. Expires in 24h;{" "}
+                    uses <code>http.extraHeader</code> so the read-only token is not saved in{" "}
+                    <code>.git/config</code>.
+                  </>
+                ) : (
+                  <>
+                    1. Clone this temporary 24h repository using the command above (uses{" "}
+                    <code>http.extraHeader</code> so the token is not written to{" "}
+                    <code>.git/config</code>). 2. Add your exported notes, commit, and push to{" "}
+                    <code>{state.branch}</code>. 3. Paste the pushed commit SHA below and click{" "}
+                    <strong>Finalize</strong>.
+                  </>
+                )}
+              </p>
+              {copyNote !== null && <StatusBanner message={copyNote} tone="polite" />}
+            </div>
+          ) : (
+            <p className="starter-meta">
+              Snapshot reserved in D1 without a remote URL (Artifacts binding unavailable in this environment).
+            </p>
+          )}
+
           {state.finalizedHeadSha !== null ? (
             <p className="starter-meta">
               Status: <code>active</code> · head <code>{state.finalizedHeadSha}</code>
             </p>
           ) : (
             <form className="compose-row" onSubmit={(e) => void handleFinalizeSubmit(e)}>
-              <FormField label="Pushed commit SHA" visuallyHidden>
-                {({ id }) => (
+              <FormField
+                label="Pushed commit SHA"
+                visuallyHidden
+                hint="7-64 hexadecimal characters after git push"
+                error={finalizeError}
+              >
+                {({ id, describedById, invalid }) => (
                   <input
                     id={id}
                     type="text"
@@ -97,6 +190,8 @@ export function GitSnapshotPanel({
                     placeholder="Commit SHA after push (7-64 hex chars)"
                     maxLength={64}
                     autoComplete="off"
+                    aria-describedby={describedById}
+                    aria-invalid={invalid || undefined}
                   />
                 )}
               </FormField>
@@ -105,11 +200,6 @@ export function GitSnapshotPanel({
               </button>
             </form>
           )}
-          {finalizeError !== null && (
-            <p className="starter-error-detail" role="alert">
-              {finalizeError}
-            </p>
-          )}
         </div>
       )}
 
@@ -117,14 +207,6 @@ export function GitSnapshotPanel({
         <p className="starter-meta">
           No changes since the last Git snapshot (SHA-256{" "}
           <code title={state.contentSha256}>{state.contentSha256.slice(0, 16)}</code>).
-        </p>
-      )}
-
-      {state.kind === "error" && (
-        <p className="starter-error-detail">
-          {state.responseCode === "EXPORT_RATE_LIMITED"
-            ? "You have reached the 5-per-24h Git export limit. Try again after an earlier snapshot expires."
-            : state.message}
         </p>
       )}
     </section>

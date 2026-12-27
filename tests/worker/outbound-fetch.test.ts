@@ -10,6 +10,8 @@ import {
   cancelResponseBody,
   clampOutboundTimeoutMs,
   isReservedOutboundHeader,
+  readBoundedResponseBytes,
+  readBoundedResponseJson,
   safeFetch,
 } from "../../src/worker/outbound-fetch.js";
 import { synthesizeSpeech } from "../../src/worker/providers/ai/bulbul.js";
@@ -289,5 +291,72 @@ describe("safeFetch and outbound response body hygiene", () => {
     expect(modRes.statusCode).toBe(503);
     expect(modRes.degraded).toBe(true);
     expect(modErr.isCanceled()).toBe(true);
+  });
+
+  it("reads bounded response bytes and JSON within limit and cancels streams on Content-Length or chunked overflow", async () => {
+    const okBytesRes = new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 });
+    const bytes = await readBoundedResponseBytes(okBytesRes, 4);
+    expect(Array.from(bytes)).toEqual([1, 2, 3, 4]);
+
+    const okJsonRes = new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+    expect(await readBoundedResponseJson(okJsonRes, 64)).toEqual({ ok: true });
+
+    // Oversized Content-Length cancels stream without reading body
+    const headerOverflow = createTrackedResponse("small", {
+      status: 200,
+      headers: { "Content-Length": "1024" },
+    });
+    await expect(readBoundedResponseBytes(headerOverflow.response, 128)).rejects.toThrow(
+      /exceeds/i,
+    );
+    expect(headerOverflow.isCanceled()).toBe(true);
+
+    // Oversized chunked stream without Content-Length cancels stream early
+    let chunkedCanceled = false;
+    let chunksPulled = 0;
+    const chunkedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksPulled += 1;
+        if (chunksPulled > 10) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(new Uint8Array(64).fill(65));
+      },
+      cancel() {
+        chunkedCanceled = true;
+      },
+    });
+    await expect(
+      readBoundedResponseBytes(new Response(chunkedStream, { status: 200 }), 100),
+    ).rejects.toThrow(/exceeds/i);
+    expect(chunkedCanceled).toBe(true);
+    expect(chunksPulled).toBeLessThan(10);
+
+    // Oversized chunked JSON cancels stream early
+    let jsonCanceled = false;
+    let jsonChunks = 0;
+    const oversizedJsonStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        jsonChunks += 1;
+        if (jsonChunks === 1) {
+          controller.enqueue(new TextEncoder().encode(`{"data":"${"x".repeat(40)}`));
+        } else if (jsonChunks === 2) {
+          controller.enqueue(new TextEncoder().encode(`${"x".repeat(40)}"}`));
+        } else {
+          controller.close();
+        }
+      },
+      cancel() {
+        jsonCanceled = true;
+      },
+    });
+    await expect(
+      readBoundedResponseJson(new Response(oversizedJsonStream, { status: 200 }), 64),
+    ).rejects.toThrow(/exceeds/i);
+    expect(jsonCanceled).toBe(true);
   });
 });

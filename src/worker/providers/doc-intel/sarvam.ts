@@ -1,5 +1,5 @@
 import { parseFiniteNumber, parseRecord, parseString } from "../../../shared/runtime-guards.js";
-import { safeFetch } from "../../outbound-fetch.js";
+import { readBoundedResponseJson, safeFetch } from "../../outbound-fetch.js";
 import { buildEndpointUrl } from "../ai/openai-compat.js";
 import {
   boundExtractedMarkdown,
@@ -12,6 +12,9 @@ import {
 export const DEFAULT_SARVAM_DOC_AI_BASE_URL = "https://api.sarvam.ai";
 const SUBMIT_TIMEOUT_MS = 30_000;
 const POLL_TIMEOUT_MS = 15_000;
+const MAX_SARVAM_SUBMIT_RESPONSE_BYTES = 64 * 1024;
+const MAX_SARVAM_STATUS_RESPONSE_BYTES = 64 * 1024;
+const MAX_SARVAM_RESULTS_RESPONSE_BYTES = 8 * 1024 * 1024;
 
 export interface SarvamDocIntelConfig {
   readonly baseUrl?: string | undefined;
@@ -90,6 +93,7 @@ export function formatSarvamResultsMarkdown(payload: unknown): {
   }
 
   if (sections.length === 0 && Array.isArray(root["pages"])) {
+    pageCount = 0;
     for (const page of root["pages"]) {
       const pageRec = parseRecord(page);
       if (pageRec === null) continue;
@@ -125,14 +129,8 @@ export async function submitSarvamDocJob(
     config.baseUrl ?? DEFAULT_SARVAM_DOC_AI_BASE_URL,
     "/doc-ai/v1/job/parse",
   );
-  const copy = new Uint8Array(input.fileBytes.byteLength);
-  copy.set(input.fileBytes);
   const formData = new FormData();
-  formData.append(
-    "file",
-    new Blob([copy], { type: input.mimeType }),
-    input.safeFilename,
-  );
+  formData.append("file", input.file, input.safeFilename);
   formData.append("language", input.language);
   formData.append("output_format", "json");
 
@@ -152,7 +150,7 @@ export async function submitSarvamDocJob(
       if (!response.ok) {
         throw new Error(`Sarvam Doc AI submit failed with status ${response.status}.`);
       }
-      const raw: unknown = await response.json();
+      const raw = await readBoundedResponseJson(response, MAX_SARVAM_SUBMIT_RESPONSE_BYTES);
       const root = parseRecord(raw);
       const jobId = parseString(root?.["job_id"]) ?? "";
       if (jobId.length === 0) {
@@ -199,7 +197,7 @@ export async function pollSarvamDocJob(
       if (!response.ok) {
         throw new Error(`Sarvam Doc AI status check failed with status ${response.status}.`);
       }
-      const raw: unknown = await response.json();
+      const raw = await readBoundedResponseJson(response, MAX_SARVAM_STATUS_RESPONSE_BYTES);
       const root = parseRecord(raw);
       const rawState =
         parseString(root?.["status"]) ?? parseString(root?.["job_state"]) ?? "running";
@@ -249,7 +247,7 @@ export async function pollSarvamDocJob(
       if (!response.ok) {
         throw new Error(`Sarvam Doc AI results fetch failed with status ${response.status}.`);
       }
-      const raw: unknown = await response.json();
+      const raw = await readBoundedResponseJson(response, MAX_SARVAM_RESULTS_RESPONSE_BYTES);
       const formatted = formatSarvamResultsMarkdown(raw);
       return {
         provider: "sarvam",

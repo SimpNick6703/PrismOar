@@ -115,6 +115,75 @@ describe("dynamic learning-map builder", () => {
     const checkpoints = map.nodes.filter((n) => n.kind === "checkpoint");
     expect(checkpoints.map((n) => n.label)).toEqual(["Real Checkpoint"]);
   });
+
+  it("stacks multiple off-topic detours on distinct depths cleanly outside the widest branch lane", () => {
+    const map = buildLearningMap("Tokens Explained", [
+      {
+        role: "assistant",
+        text: "## Key properties\n1. **Deterministic**: same input\n2. **Model-specific**: vocab varies\n3. **Not word-aligned**: subwords\n4. **Special tokens**: EOS/BOS\n## Why it matters\nBilling and context limits.",
+      },
+      { role: "user", text: "Wait, does writing system architecture docs help with promotions?" },
+      { role: "user", text: "Also why does serverless cold start happen in Python?" },
+    ]);
+
+    const branches = map.nodes.filter((n) => n.kind === "branch");
+    const detours = map.nodes.filter((n) => n.kind === "detour");
+    expect(branches).toHaveLength(4);
+    expect(detours).toHaveLength(2);
+    const maxBranchLane = Math.max(...branches.map((b) => b.lane));
+    expect(detours[0]?.lane).toBeGreaterThanOrEqual(maxBranchLane + 1);
+    expect(detours[1]?.lane).toBe(detours[0]?.lane);
+    expect(detours[1]?.depth).toBeGreaterThan(detours[0]?.depth ?? 0);
+  });
+
+  it("respects explicit offTopic overrides from Sarvam Prism over token heuristics", () => {
+    const map = buildLearningMap("Tokens Explained", [
+      { role: "assistant", text: "## Tokenization\nSplitting text into tokens." },
+      { role: "user", text: "Wait tokens actually remind me of laundry coins", offTopic: true },
+      { role: "user", text: "Completely abstract question", offTopic: false },
+    ]);
+    const detours = map.nodes.filter((n) => n.kind === "detour");
+    expect(detours).toHaveLength(1);
+    expect(detours[0]?.label).toContain("Wait tokens");
+  });
+
+  it("matches 3-char tokens only by exact equality while matching 4-char prefixes", () => {
+    const map = buildLearningMap("SQL Basics", [
+      { role: "assistant", text: "## SQL Joins\nCombining relational tables." },
+      { role: "user", text: "Does sql index lookups cleanly?" },
+      { role: "user", text: "Does sqlite store local files?" },
+      { role: "user", text: "What about joining multiple rows?" },
+    ]);
+
+    const detours = map.nodes.filter((n) => n.kind === "detour");
+    expect(detours).toHaveLength(1);
+    expect(detours[0]?.label).toContain("Does sqlite");
+  });
+
+  it("enforces 18-node and 4-detour caps cleanly on long threads", () => {
+    const messages: Array<{ role: "user" | "assistant"; text: string }> = [];
+    for (let i = 1; i <= 25; i += 1) {
+      messages.push({
+        role: "assistant",
+        text: `## Topic Checkpoint ${i}\nDetails for section ${i}.`,
+      });
+      if (i <= 8) {
+        messages.push({
+          role: "user",
+          text: `Unrelated zebra giraffe question number ${i}`,
+        });
+      }
+    }
+
+    const map = buildLearningMap("Graph Theory", messages);
+    const checkpoints = map.nodes.filter((n) => n.kind === "checkpoint");
+    const detours = map.nodes.filter((n) => n.kind === "detour");
+
+    expect(checkpoints).toHaveLength(18);
+    expect(detours).toHaveLength(4);
+    expect(checkpoints[0]?.label).toBe("Topic Checkpoint 1");
+    expect(checkpoints[17]?.label).toBe("Topic Checkpoint 18");
+  });
 });
 
 describe("starter cartridge learning-map converter", () => {
@@ -164,6 +233,90 @@ describe("starter cartridge learning-map converter", () => {
     const map = buildStarterLearningMap({ nodes: [], edges: [] });
     expect(map.nodes).toEqual([]);
     expect(map.edges).toEqual([]);
+  });
+
+  it("computes exact longest-path depths on dense DAGs in topological order", () => {
+    const map = buildStarterLearningMap({
+      nodes: [
+        { id: "n0", label: "Root", kind: "start" },
+        { id: "n1", label: "Step 1", kind: "checkpoint" },
+        { id: "n2", label: "Step 2", kind: "checkpoint" },
+        { id: "n3", label: "Step 3", kind: "checkpoint" },
+        { id: "n4", label: "Step 4", kind: "checkpoint" },
+        { id: "n5", label: "Goal", kind: "terminal" },
+      ],
+      edges: [
+        { src: "n0", dst: "n5", label: "shortcut", probability: 0.1 },
+        { src: "n0", dst: "n3", label: "skip", probability: 0.2 },
+        { src: "n0", dst: "n1", label: "step", probability: 0.7 },
+        { src: "n1", dst: "n4", label: "jump", probability: 0.3 },
+        { src: "n1", dst: "n2", label: "next", probability: 0.7 },
+        { src: "n2", dst: "n5", label: "direct", probability: 0.2 },
+        { src: "n2", dst: "n3", label: "next", probability: 0.8 },
+        { src: "n3", dst: "n4", label: "next", probability: 1.0 },
+        { src: "n4", dst: "n5", label: "finish", probability: 1.0 },
+      ],
+    });
+
+    const depthById = new Map(map.nodes.map((n) => [n.id, n.depth]));
+    expect(depthById.get("n0")).toBe(0);
+    expect(depthById.get("n1")).toBe(1);
+    expect(depthById.get("n2")).toBe(2);
+    expect(depthById.get("n3")).toBe(3);
+    expect(depthById.get("n4")).toBe(4);
+    expect(depthById.get("n5")).toBe(5);
+  });
+
+  it("terminates safely with finite depths on self-loops, pure cycles, and reachable cycles", () => {
+    const selfLoop = buildStarterLearningMap({
+      nodes: [{ id: "loop", label: "Self Loop", kind: "checkpoint" }],
+      edges: [{ src: "loop", dst: "loop", label: "retry", probability: 1.0 }],
+    });
+    expect(selfLoop.nodes).toHaveLength(1);
+    expect(selfLoop.nodes[0]?.depth).toBe(0);
+    expect(selfLoop.nodes[0]?.lane).toBe(0);
+
+    const pureCycle = buildStarterLearningMap({
+      nodes: [
+        { id: "a", label: "Alpha", kind: "checkpoint" },
+        { id: "b", label: "Beta", kind: "checkpoint" },
+        { id: "c", label: "Gamma", kind: "checkpoint" },
+      ],
+      edges: [
+        { src: "a", dst: "b", label: "to-b", probability: 1.0 },
+        { src: "b", dst: "c", label: "to-c", probability: 1.0 },
+        { src: "c", dst: "a", label: "to-a", probability: 1.0 },
+      ],
+    });
+    expect(pureCycle.nodes.map((n) => [n.id, n.depth])).toEqual([
+      ["a", 0],
+      ["b", 1],
+      ["c", 2],
+    ]);
+
+    const reachableCycle = buildStarterLearningMap({
+      nodes: [
+        { id: "root", label: "Start", kind: "start" },
+        { id: "a", label: "Loop A", kind: "checkpoint" },
+        { id: "b", label: "Loop B", kind: "checkpoint" },
+        { id: "tail", label: "Exit", kind: "terminal" },
+      ],
+      edges: [
+        { src: "root", dst: "a", label: "enter", probability: 1.0 },
+        { src: "a", dst: "b", label: "cycle", probability: 0.6 },
+        { src: "b", dst: "a", label: "back", probability: 1.0 },
+        { src: "a", dst: "tail", label: "exit", probability: 0.4 },
+      ],
+    });
+    const reachableDepths = new Map(reachableCycle.nodes.map((n) => [n.id, n.depth]));
+    expect(reachableDepths.get("root")).toBe(0);
+    expect(reachableDepths.get("a")).toBe(1);
+    expect(reachableDepths.get("b")).toBe(2);
+    expect(reachableDepths.get("tail")).toBe(2);
+    for (const node of reachableCycle.nodes) {
+      expect(Number.isFinite(node.depth)).toBe(true);
+      expect(Number.isFinite(node.lane)).toBe(true);
+    }
   });
 });
 

@@ -6,6 +6,7 @@ import { estimateTokens } from "../../compaction.js";
 import { sha256Hex } from "../../crypto.js";
 import type { AppEnv } from "../../env.js";
 import {
+  readBoundedText,
   requireCsrf,
   requireSession,
   type AppContext,
@@ -78,7 +79,11 @@ export function registerWorkspaceThreadImportRoute(
     if (csrfErr !== null) {
       return csrfErr;
     }
-    const rawText = await c.req.text();
+    const bounded = await readBoundedText(c, 512_000);
+    if (!bounded.ok) {
+      return bounded.response;
+    }
+    const rawText = bounded.text;
     return runWithOptionalIdempotency(
       c,
       auth.db,
@@ -147,6 +152,15 @@ export function registerWorkspaceThreadImportRoute(
             });
           }
         });
+        if (normalizedMessages.length === 0) {
+          return errorEnvelope({
+            requestId,
+            statusCode: 400,
+            responseCode: "INVALID_IMPORT_MESSAGES",
+            message: "Import must contain at least 1 message with non-empty text.",
+            retryable: false,
+          });
+        }
         stmts.push(...buildChunkedMessageInsertStatements(auth.db, normalizedMessages));
         await auth.db.batch(stmts);
         return okEnvelope({

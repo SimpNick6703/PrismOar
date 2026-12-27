@@ -10,6 +10,8 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
+import { useDisclosureFocus } from "../focus-management.js";
+import { LiveAnnouncer } from "./LiveAnnouncer.js";
 
 const LazyCircuitMiniGamePanel = lazy(() =>
   import("./CircuitMiniGamePanel.js").then((mod) => ({ default: mod.CircuitMiniGamePanel })),
@@ -41,7 +43,7 @@ class MiniGameErrorBoundary extends Component<
   public override render(): ReactNode {
     if (this.state.hasError) {
       return (
-        <aside id="board-duel-panel" className="minigame-dock" aria-label="Board Duel unavailable">
+        <aside id="board-duel-panel" className="minigame-popover" aria-label="Board Duel unavailable">
           <div className="minigame-card">
             <div className="tile-head">
               <span className="tile-tag">vs ai</span>
@@ -56,7 +58,9 @@ class MiniGameErrorBoundary extends Component<
                 Close
               </button>
             </div>
-            <p className="starter-meta">Could not load Board Duel. Please retry.</p>
+            <p className="starter-meta">
+              <LiveAnnouncer tone="assertive" message="Could not load Board Duel. Please retry." />
+            </p>
           </div>
         </aside>
       );
@@ -65,58 +69,91 @@ class MiniGameErrorBoundary extends Component<
   }
 }
 
+export interface CircuitMiniGameProps {
+  readonly defaultOpenOnDesktop?: boolean;
+}
+
 /**
  * Optional 100% client-side AI-only 3x3 adjacent alignment duel.
- * Renders only the lightweight collapsed dock button initially and lazily
- * loads the expanded board and minigame logic on first click.
+ * Mounts inside the Overview right rail (auto-expanding on wide desktop
+ * viewports when `defaultOpenOnDesktop` is set without stealing initial focus)
+ * and lazily loads on open.
  *
  * Example:
  * ```tsx
- * <CircuitMiniGame />
+ * <CircuitMiniGame defaultOpenOnDesktop />
  * ```
  */
-export function CircuitMiniGame(): ReactElement {
+export function CircuitMiniGame({
+  defaultOpenOnDesktop = false,
+}: CircuitMiniGameProps = {}): ReactElement {
   const [open, setOpen] = useState(false);
   const [hasOpened, setHasOpened] = useState(false);
+  const [autoFocusOnOpen, setAutoFocusOnOpen] = useState(false);
   const launcherRef = useRef<HTMLButtonElement | null>(null);
-  const hasInteractedRef = useRef(false);
-  const returnFocusRef = useRef(false);
+  const {
+    markOpenFromUser,
+    markCloseFromUser,
+    markProgrammatic,
+    consumePanelAutoFocus,
+  } = useDisclosureFocus({
+    open,
+    triggerRef: launcherRef,
+  });
 
   useEffect(() => {
-    if (!hasInteractedRef.current) {
-      return;
+    if (defaultOpenOnDesktop && typeof window !== "undefined" && window.innerWidth >= 1220) {
+      markProgrammatic();
+      setAutoFocusOnOpen(false);
+      setHasOpened(true);
+      setOpen(true);
     }
-    if (!open && returnFocusRef.current) {
-      returnFocusRef.current = false;
-      launcherRef.current?.focus();
-    }
-  }, [open]);
+  }, [defaultOpenOnDesktop, markProgrammatic]);
 
-  const handleHide = useCallback((returnFocus: boolean): void => {
-    returnFocusRef.current = returnFocus;
-    setOpen(false);
-  }, []);
+  const handleHide = useCallback(
+    (returnFocus: boolean): void => {
+      setAutoFocusOnOpen(false);
+      if (returnFocus) {
+        markCloseFromUser();
+      } else {
+        markProgrammatic();
+      }
+      setOpen(false);
+    },
+    [markCloseFromUser, markProgrammatic],
+  );
+
+  const handleOpenFocusConsumed = useCallback((): void => {
+    setAutoFocusOnOpen(false);
+    consumePanelAutoFocus();
+  }, [consumePanelAutoFocus]);
 
   return (
-    <>
-      {!open && (
-        <div className="minigame-dock">
-          <button
-            ref={launcherRef}
-            type="button"
-            className="btn btn-sm"
-            aria-expanded={false}
-            aria-controls="board-duel-panel"
-            onClick={() => {
-              hasInteractedRef.current = true;
-              setHasOpened(true);
-              setOpen(true);
-            }}
-          >
-            Board Duel
-          </button>
-        </div>
-      )}
+    <div className="minigame-anchor">
+      <button
+        ref={launcherRef}
+        type="button"
+        className="btn btn-sm duel-trigger"
+        aria-expanded={open}
+        aria-controls="board-duel-panel"
+        title="Play a quick local 3x3 duel vs AI"
+        onClick={() => {
+          setHasOpened(true);
+          setOpen((prev) => {
+            const nextOpen = !prev;
+            if (nextOpen) {
+              markOpenFromUser();
+              setAutoFocusOnOpen(true);
+            } else {
+              markProgrammatic();
+              setAutoFocusOnOpen(false);
+            }
+            return nextOpen;
+          });
+        }}
+      >
+        Board Duel
+      </button>
       {hasOpened && (
         <MiniGameErrorBoundary onReset={() => handleHide(true)}>
           <Suspense
@@ -124,7 +161,7 @@ export function CircuitMiniGame(): ReactElement {
               open ? (
                 <aside
                   id="board-duel-panel"
-                  className="minigame-dock"
+                  className="minigame-popover"
                   aria-label="Loading Board Duel"
                 >
                   <div className="minigame-card">
@@ -136,10 +173,15 @@ export function CircuitMiniGame(): ReactElement {
               ) : null
             }
           >
-            <LazyCircuitMiniGamePanel open={open} onHide={handleHide} />
+            <LazyCircuitMiniGamePanel
+              open={open}
+              autoFocusOnOpen={autoFocusOnOpen}
+              onOpenFocusConsumed={handleOpenFocusConsumed}
+              onHide={handleHide}
+            />
           </Suspense>
         </MiniGameErrorBoundary>
       )}
-    </>
+    </div>
   );
 }

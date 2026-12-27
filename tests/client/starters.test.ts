@@ -1,9 +1,16 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
+import { parseCartridgeBundle } from "../../src/shared/runtime-guards.js";
 import {
+  STARTER_MANIFEST,
   STARTER_PATHS,
   fetchStarterBundles,
   formatStarterLoadError,
 } from "../../src/client/starters.js";
+
+const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 
 const VALID_BUNDLE = {
   id: "starter-test-1",
@@ -88,5 +95,28 @@ describe("starter bundle loader", () => {
     expect(formatStarterLoadError("unexpected")).toBe(
       "Unable to load starter bundles.",
     );
+  });
+
+  it("keeps STARTER_MANIFEST and STARTER_PATHS in exact parity with public/starters/*.json", () => {
+    const starterDir = resolve(ROOT, "public/starters");
+    const filesOnDisk = readdirSync(starterDir)
+      .filter((name) => name.endsWith(".json"))
+      .sort();
+
+    expect(STARTER_MANIFEST).toHaveLength(filesOnDisk.length);
+    expect(STARTER_PATHS).toEqual(STARTER_MANIFEST.map((entry) => entry.path));
+
+    const manifestPaths = STARTER_MANIFEST.map((entry) => entry.path).sort();
+    expect(manifestPaths).toEqual(filesOnDisk.map((name) => `/starters/${name}`));
+
+    for (const entry of STARTER_MANIFEST) {
+      const fileName = entry.path.replace(/^\/starters\//, "");
+      const raw: unknown = JSON.parse(readFileSync(resolve(starterDir, fileName), "utf8"));
+      const parsed = parseCartridgeBundle(raw);
+      expect(parsed).not.toBeNull();
+      expect(entry.id).toBe(parsed?.id);
+      expect(entry.title).toBe(parsed?.title);
+      expect(entry.mode).toBe(parsed?.mode);
+    }
   });
 });

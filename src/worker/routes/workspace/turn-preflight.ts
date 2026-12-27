@@ -1,7 +1,14 @@
 import { errorEnvelope, type ApiEnvelope } from "../../../shared/api-envelope.js";
-import { asTrimmedString } from "../../../shared/runtime-guards.js";
+import {
+  asTrimmedString,
+  isNullableString,
+  parseFiniteNumber,
+  parseRecord,
+  parseString,
+} from "../../../shared/runtime-guards.js";
 import { MAX_CONTEXT_LENGTH, MIN_CONTEXT_LENGTH } from "../../compaction.js";
 import { decryptWithAad } from "../../crypto.js";
+import { readBatchRows } from "../../d1-rows.js";
 import type { AppContext } from "../../http-utils.js";
 import { moderateInput } from "../../providers/moderation/openai-moderation.js";
 import type { AppSettingRow } from "../../settings-store.js";
@@ -36,6 +43,64 @@ export interface TurnPreflightSuccess {
 export type TurnPreflightResult =
   | TurnPreflightSuccess
   | { readonly ok: false; readonly envelope: ApiEnvelope<null> };
+
+function parseTurnThreadRow(value: unknown): TurnThreadRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const title = parseString(rec["title"]);
+  const titleSource = parseString(rec["title_source"]);
+  const mode = parseString(rec["mode"]);
+  const activeCompactionId = rec["active_compaction_id"];
+  const activeCompactionSummary = rec["active_compaction_summary"];
+  if (
+    id === null ||
+    title === null ||
+    titleSource === null ||
+    mode === null ||
+    !isNullableString(activeCompactionId) ||
+    !isNullableString(activeCompactionSummary)
+  ) {
+    return null;
+  }
+  return {
+    id,
+    title,
+    title_source: titleSource,
+    mode,
+    active_compaction_id: activeCompactionId,
+    active_compaction_summary: activeCompactionSummary,
+  };
+}
+
+function parseModerationPrefRow(value: unknown): { readonly moderation_opt_out: number } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const moderationOptOut = parseFiniteNumber(rec["moderation_opt_out"]);
+  if (moderationOptOut === null) return null;
+  return { moderation_opt_out: moderationOptOut };
+}
+
+function parseSavedByokRow(
+  value: unknown,
+): { readonly ciphertext: string; readonly iv: string; readonly preferred_model: string | null } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const ciphertext = parseString(rec["ciphertext"]);
+  const iv = parseString(rec["iv"]);
+  const preferredModel = rec["preferred_model"];
+  if (ciphertext === null || iv === null || !isNullableString(preferredModel)) return null;
+  return { ciphertext, iv, preferred_model: preferredModel };
+}
+
+function parseAppSettingRow(value: unknown): AppSettingRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const key = parseString(rec["key"]);
+  const valueJson = parseString(rec["value_json"]);
+  if (key === null || valueJson === null) return null;
+  return { key, value_json: valueJson };
+}
 
 /**
  * Executes Wave 1 of POST /api/threads/:id/turn:
@@ -102,7 +167,7 @@ export async function runTurnPreflight(params: {
 
   const preResults = await db.batch(preReadStmts);
 
-  const threadRows = (preResults[0]?.results ?? []) as ReadonlyArray<TurnThreadRow>;
+  const threadRows = readBatchRows(preResults[0], parseTurnThreadRow);
   const thread = threadRows[0] ?? null;
   if (thread === null) {
     return {
@@ -149,7 +214,7 @@ export async function runTurnPreflight(params: {
     .replace(/\s+/g, " ")
     .trim();
 
-  const prefRows = (preResults[1]?.results ?? []) as ReadonlyArray<{ moderation_opt_out: number }>;
+  const prefRows = readBatchRows(preResults[1], parseModerationPrefRow);
   const prefs = prefRows[0] ?? null;
 
   if (
@@ -199,11 +264,7 @@ export async function runTurnPreflight(params: {
     };
   } else {
     if (byokBatchIndex >= 0 && hasEncryptionKey && c.env.CREDENTIAL_ENCRYPTION_KEY !== undefined) {
-      const savedRows = (preResults[byokBatchIndex]?.results ?? []) as ReadonlyArray<{
-        ciphertext: string;
-        iv: string;
-        preferred_model: string | null;
-      }>;
+      const savedRows = readBatchRows(preResults[byokBatchIndex], parseSavedByokRow);
       const saved = savedRows[0] ?? null;
       if (saved !== null) {
         try {
@@ -265,9 +326,8 @@ export async function runTurnPreflight(params: {
     };
   }
 
-  const policyRows = (
-    policyBatchIndex >= 0 ? preResults[policyBatchIndex]?.results ?? [] : []
-  ) as ReadonlyArray<AppSettingRow>;
+  const policyRows =
+    policyBatchIndex >= 0 ? readBatchRows(preResults[policyBatchIndex], parseAppSettingRow) : [];
 
   const modelError = await checkHostedModelAllowed(
     requestId,

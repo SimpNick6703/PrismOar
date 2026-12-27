@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { okEnvelope } from "../../src/shared/api-envelope.js";
+import { errorEnvelope, okEnvelope } from "../../src/shared/api-envelope.js";
 import { parseBoolean, parseRecord, parseString } from "../../src/shared/runtime-guards.js";
 import {
   D1IdempotencyStore,
@@ -401,6 +401,131 @@ describe("withIdempotency state machine", () => {
     expect(afterTtl.replayed).toBe(false);
     expect(afterTtl.envelope.requestId).toBe("req-fresh");
   });
+
+  it("marks returned 5xx and retryable error envelopes as failed_retryable while caching non-retryable 4xx", async () => {
+    const store = new InMemoryIdempotencyStore();
+    const cases: ReadonlyArray<{
+      readonly key: string;
+      readonly statusCode: number;
+      readonly responseCode: string;
+      readonly retryable: boolean;
+    }> = [
+      { key: "50000000-0000-4000-8000-000000000500", statusCode: 500, responseCode: "CREDIT_RESERVATION_FAILED", retryable: true },
+      { key: "50000000-0000-4000-8000-000000000502", statusCode: 502, responseCode: "TURN_UPSTREAM_FAILED", retryable: true },
+      { key: "50000000-0000-4000-8000-000000000503", statusCode: 503, responseCode: "MODERATION_UNAVAILABLE", retryable: true },
+      { key: "50000000-0000-4000-8000-000000000429", statusCode: 429, responseCode: "TRANSIENT_RATE_LIMIT", retryable: true },
+    ];
+
+    for (const tc of cases) {
+      let calls = 0;
+      const first = await withIdempotency(
+        store,
+        {
+          scope: "thread.turn",
+          userId: "usr_1",
+          key: tc.key,
+          payloadJson: JSON.stringify({ message: "retryable" }),
+          nowMs: 1_000,
+        },
+        parseOkData,
+        async () => {
+          calls += 1;
+          return errorEnvelope({
+            requestId: `req-${tc.statusCode}`,
+            statusCode: tc.statusCode,
+            responseCode: tc.responseCode,
+            message: "Transient failure.",
+            retryable: tc.retryable,
+          });
+        },
+      );
+      expect(first.replayed).toBe(false);
+      expect(first.envelope.statusCode).toBe(tc.statusCode);
+      expect(first.envelope.responseCode).toBe(tc.responseCode);
+
+      // Different payload with the same key still fails with 422 IDEMPOTENCY_KEY_REUSED.
+      const mismatch = await withIdempotency(
+        store,
+        {
+          scope: "thread.turn",
+          userId: "usr_1",
+          key: tc.key,
+          payloadJson: JSON.stringify({ message: "different" }),
+          nowMs: 1_500,
+        },
+        parseOkData,
+        async () => okEnvelope({ requestId: "req-unused", data: { ok: true }, message: "OK" }),
+      );
+      expect(mismatch.envelope.statusCode).toBe(422);
+      expect(mismatch.envelope.responseCode).toBe("IDEMPOTENCY_KEY_REUSED");
+
+      // Same payload reclaims the key and executes the handler again.
+      const retry = await withIdempotency(
+        store,
+        {
+          scope: "thread.turn",
+          userId: "usr_1",
+          key: tc.key,
+          payloadJson: JSON.stringify({ message: "retryable" }),
+          nowMs: 2_000,
+        },
+        parseOkData,
+        async () => {
+          calls += 1;
+          return okEnvelope({ requestId: `req-ok-${tc.statusCode}`, data: { ok: true }, message: "OK" });
+        },
+      );
+      expect(retry.replayed).toBe(false);
+      expect(retry.envelope.statusCode).toBe(200);
+      expect(calls).toBe(2);
+    }
+
+    // Non-retryable 400 error remains cached as completed and replays verbatim.
+    let deterministicCalls = 0;
+    const key400 = "40000000-0000-4000-8000-000000000400";
+    const first400 = await withIdempotency(
+      store,
+      {
+        scope: "thread.turn",
+        userId: "usr_1",
+        key: key400,
+        payloadJson: JSON.stringify({ message: "" }),
+        nowMs: 1_000,
+      },
+      parseOkData,
+      async () => {
+        deterministicCalls += 1;
+        return errorEnvelope({
+          requestId: "req-400",
+          statusCode: 400,
+          responseCode: "INVALID_MESSAGE",
+          message: "Empty message.",
+          retryable: false,
+        });
+      },
+    );
+    expect(first400.replayed).toBe(false);
+    expect(first400.envelope.statusCode).toBe(400);
+
+    const replay400 = await withIdempotency(
+      store,
+      {
+        scope: "thread.turn",
+        userId: "usr_1",
+        key: key400,
+        payloadJson: JSON.stringify({ message: "" }),
+        nowMs: 2_000,
+      },
+      parseOkData,
+      async () => {
+        deterministicCalls += 1;
+        return okEnvelope({ requestId: "req-should-not-run", data: { ok: true }, message: "OK" });
+      },
+    );
+    expect(replay400.replayed).toBe(true);
+    expect(replay400.envelope.statusCode).toBe(400);
+    expect(deterministicCalls).toBe(1);
+  });
 });
 
 describe("D1IdempotencyStore", () => {
@@ -587,6 +712,137 @@ describe("D1IdempotencyStore", () => {
       expect(corrupt.replayed).toBe(false);
       expect(corrupt.envelope.statusCode).toBe(500);
       expect(corrupt.envelope.responseCode).toBe("IDEMPOTENCY_STORAGE_CORRUPT");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("marks returned 5xx and retryable error envelopes as failed_retryable in D1 and replays non-retryable 4xx", async () => {
+    const db = createSqliteD1();
+    try {
+      const session = await seedUserSession(db, { nowMs: 1_000 });
+      const store = new D1IdempotencyStore(db);
+      const retryKey = "99999999-9999-4999-8999-999999999502";
+
+      const failed = await withIdempotency(
+        store,
+        {
+          scope: "thread.turn",
+          userId: session.userId,
+          key: retryKey,
+          payloadJson: JSON.stringify({ message: "hello" }),
+          nowMs: 1_000,
+        },
+        parseOkData,
+        async () =>
+          errorEnvelope({
+            requestId: "req-d1-502",
+            statusCode: 502,
+            responseCode: "TURN_UPSTREAM_FAILED",
+            message: "Upstream error.",
+            retryable: true,
+          }),
+      );
+      expect(failed.replayed).toBe(false);
+      expect(failed.envelope.statusCode).toBe(502);
+
+      const rowAfterFail = await db
+        .prepare(`SELECT state FROM idempotency_keys WHERE scope = 'thread.turn' AND user_id = ?1 AND key = ?2`)
+        .bind(session.userId, retryKey)
+        .first<{ state: string }>();
+      expect(rowAfterFail?.state).toBe("failed_retryable");
+
+      // Different payload still returns 422 IDEMPOTENCY_KEY_REUSED.
+      const mismatch = await withIdempotency(
+        store,
+        {
+          scope: "thread.turn",
+          userId: session.userId,
+          key: retryKey,
+          payloadJson: JSON.stringify({ message: "changed" }),
+          nowMs: 1_500,
+        },
+        parseOkData,
+        async () => okEnvelope({ requestId: "req-unused", data: { ok: true }, message: "OK" }),
+      );
+      expect(mismatch.envelope.statusCode).toBe(422);
+
+      // Identical payload reclaims and completes with 200.
+      const recovered = await withIdempotency(
+        store,
+        {
+          scope: "thread.turn",
+          userId: session.userId,
+          key: retryKey,
+          payloadJson: JSON.stringify({ message: "hello" }),
+          nowMs: 2_000,
+        },
+        parseOkData,
+        async () => okEnvelope({ requestId: "req-d1-200", data: { ok: true }, message: "OK" }),
+      );
+      expect(recovered.replayed).toBe(false);
+      expect(recovered.envelope.statusCode).toBe(200);
+
+      // Subsequent identical retry replays the completed 200.
+      const replayed = await withIdempotency(
+        store,
+        {
+          scope: "thread.turn",
+          userId: session.userId,
+          key: retryKey,
+          payloadJson: JSON.stringify({ message: "hello" }),
+          nowMs: 3_000,
+        },
+        parseOkData,
+        async () => okEnvelope({ requestId: "req-unused-2", data: { ok: false }, message: "Nope" }),
+      );
+      expect(replayed.replayed).toBe(true);
+      expect(replayed.envelope.requestId).toBe("req-d1-200");
+
+      // Non-retryable 403 error is stored as completed and replayed.
+      const key403 = "99999999-9999-4999-8999-999999999403";
+      let calls403 = 0;
+      const first403 = await withIdempotency(
+        store,
+        {
+          scope: "thread.turn",
+          userId: session.userId,
+          key: key403,
+          payloadJson: JSON.stringify({ model: "blocked" }),
+          nowMs: 4_000,
+        },
+        parseOkData,
+        async () => {
+          calls403 += 1;
+          return errorEnvelope({
+            requestId: "req-d1-403",
+            statusCode: 403,
+            responseCode: "MODEL_NOT_ALLOWED",
+            message: "Not allowed.",
+            retryable: false,
+          });
+        },
+      );
+      expect(first403.envelope.statusCode).toBe(403);
+
+      const replay403 = await withIdempotency(
+        store,
+        {
+          scope: "thread.turn",
+          userId: session.userId,
+          key: key403,
+          payloadJson: JSON.stringify({ model: "blocked" }),
+          nowMs: 5_000,
+        },
+        parseOkData,
+        async () => {
+          calls403 += 1;
+          return okEnvelope({ requestId: "req-unused-3", data: { ok: true }, message: "OK" });
+        },
+      );
+      expect(replay403.replayed).toBe(true);
+      expect(replay403.envelope.statusCode).toBe(403);
+      expect(calls403).toBe(1);
     } finally {
       db.close();
     }

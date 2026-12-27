@@ -1,13 +1,19 @@
+import {
+  CONTROL_CHAR_PATTERN,
+  countLines,
+  SAFE_SEGMENT_PATTERN,
+} from "../shared/cartridge-schema.js";
 import { sha256Hex } from "./crypto.js";
 
 const ALLOWED_EXTENSIONS = new Set<string>([".md", ".json", ".txt", ".log", ".diff"]);
-const SAFE_SEGMENT_PATTERN = /^[A-Za-z0-9._-]+$/;
-const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
 const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:/;
 const MAX_FILES_PER_EXPORT = 20;
 const MAX_LINES_PER_FILE = 500;
 const MAX_BYTES_PER_FILE = 64 * 1024;
 const MAX_TOTAL_BYTES = 256 * 1024;
+export const MAX_PATH_LENGTH = 256;
+export const MAX_PATH_DEPTH = 8;
+export const MAX_TOTAL_DIRECTORIES = 32;
 export const DEFAULT_MAX_EXPORTS_PER_24H = 5;
 
 export interface ExportFileEntry {
@@ -54,25 +60,48 @@ export function validateExportFiles(files: readonly ExportFileEntry[]): ExportVa
 
   let totalBytes = 0;
   const seenPaths = new Set<string>();
+  const seenDirs = new Set<string>();
   for (const file of files) {
     const rawPath = file.path;
+    if (rawPath.length > MAX_PATH_LENGTH) {
+      return {
+        ok: false,
+        responseCode: "INVALID_EXPORT_PATH",
+        message: `Export path must not exceed ${MAX_PATH_LENGTH} characters.`,
+      };
+    }
     if (
       rawPath.length === 0 ||
       rawPath !== rawPath.trim() ||
       CONTROL_CHAR_PATTERN.test(rawPath) ||
       rawPath.startsWith("/") ||
       rawPath.includes("\\") ||
-      WINDOWS_DRIVE_PATTERN.test(rawPath) ||
-      rawPath
-        .split("/")
-        .some(
-          (segment) =>
-            segment.length === 0 ||
-            segment === "." ||
-            segment === ".." ||
-            segment.toLowerCase() === ".git" ||
-            !SAFE_SEGMENT_PATTERN.test(segment),
-        )
+      WINDOWS_DRIVE_PATTERN.test(rawPath)
+    ) {
+      return {
+        ok: false,
+        responseCode: "INVALID_EXPORT_PATH",
+        message: "Export path must be a safe relative path.",
+      };
+    }
+
+    const segments = rawPath.split("/");
+    if (segments.length > MAX_PATH_DEPTH) {
+      return {
+        ok: false,
+        responseCode: "INVALID_EXPORT_PATH",
+        message: `Export path depth must not exceed ${MAX_PATH_DEPTH} segments.`,
+      };
+    }
+    if (
+      segments.some(
+        (segment) =>
+          segment.length === 0 ||
+          segment === "." ||
+          segment === ".." ||
+          segment.toLowerCase() === ".git" ||
+          !SAFE_SEGMENT_PATTERN.test(segment),
+      )
     ) {
       return {
         ok: false,
@@ -87,6 +116,35 @@ export function validateExportFiles(files: readonly ExportFileEntry[]): ExportVa
         responseCode: "INVALID_EXPORT_PATH",
         message: "Export contains duplicate file paths.",
       };
+    }
+    if (seenDirs.has(rawPath)) {
+      return {
+        ok: false,
+        responseCode: "INVALID_EXPORT_PATH",
+        message: "Export contains colliding file and directory paths.",
+      };
+    }
+
+    let dirPrefix = "";
+    for (let i = 0; i < segments.length - 1; i += 1) {
+      const segment = segments[i];
+      if (segment === undefined) continue;
+      dirPrefix = dirPrefix.length === 0 ? segment : `${dirPrefix}/${segment}`;
+      if (seenPaths.has(dirPrefix)) {
+        return {
+          ok: false,
+          responseCode: "INVALID_EXPORT_PATH",
+          message: "Export contains colliding file and directory paths.",
+        };
+      }
+      seenDirs.add(dirPrefix);
+      if (seenDirs.size > MAX_TOTAL_DIRECTORIES) {
+        return {
+          ok: false,
+          responseCode: "INVALID_EXPORT_PATH",
+          message: `Export must not exceed ${MAX_TOTAL_DIRECTORIES} unique directories.`,
+        };
+      }
     }
     seenPaths.add(rawPath);
 
@@ -106,7 +164,7 @@ export function validateExportFiles(files: readonly ExportFileEntry[]): ExportVa
       };
     }
 
-    const lineCount = file.content.split(/\r?\n/).length;
+    const lineCount = countLines(file.content);
     const byteLength = TEXT_ENCODER.encode(file.content).byteLength;
     totalBytes += byteLength;
 
@@ -128,7 +186,7 @@ export function validateExportFiles(files: readonly ExportFileEntry[]): ExportVa
 export async function computeCanonicalExportHash(files: readonly ExportFileEntry[]): Promise<string> {
   const sorted = files
     .map((f) => ({ path: f.path.trim(), content: f.content }))
-    .sort((a, b) => a.path.localeCompare(b.path));
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const canonical = sorted.map((f) => `${f.path}\n${f.content.length}\n${f.content}`).join("\n---\n");
   return sha256Hex(canonical);
 }

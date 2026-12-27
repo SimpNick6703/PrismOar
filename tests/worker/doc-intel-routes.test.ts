@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DOC_INTEL_LIMITS } from "../../src/shared/doc-intel.js";
 import { sha256Hex } from "../../src/worker/crypto.js";
 import type { AppEnv } from "../../src/worker/env.js";
 import worker from "../../src/worker/index.js";
+import { expireTransientRecords } from "../../src/worker/maintenance.js";
 import { createSqliteD1Harness, type SqliteD1Harness } from "./helpers/sqlite-d1.js";
 
 const ORIGIN = "https://prismoar.example.com";
@@ -18,20 +20,58 @@ async function callWorker(
   return worker.fetch(new Request(`${ORIGIN}${path}`, init), env);
 }
 
-async function seedUserSession(harness: SqliteD1Harness): Promise<void> {
+function seedCreditPolicy(
+  harness: SqliteD1Harness,
+  dailyLimitInr: number,
+  expiresAtIso: string,
+): void {
   const now = Date.now();
+  harness.sqlite
+    .prepare(
+      `INSERT INTO app_settings (key, value_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+    )
+    .run("credits.daily_limit_inr", JSON.stringify(dailyLimitInr), now);
+  harness.sqlite
+    .prepare(
+      `INSERT INTO app_settings (key, value_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+    )
+    .run("credits.expires_at", JSON.stringify(expiresAtIso), now);
+}
+
+async function seedUserSession(
+  harness: SqliteD1Harness,
+  options: {
+    readonly userId?: string;
+    readonly displayName?: string;
+    readonly sessionToken?: string;
+    readonly csrfToken?: string;
+    readonly seedActiveCredits?: boolean;
+  } = {},
+): Promise<void> {
+  const now = Date.now();
+  const userId = options.userId ?? "usr_doc";
+  const displayName = options.displayName ?? "Learner";
+  const sessionToken = options.sessionToken ?? SESSION_TOKEN;
+  const csrfToken = options.csrfToken ?? CSRF_TOKEN;
   const [tokenHash, csrfHash] = await Promise.all([
-    sha256Hex(SESSION_TOKEN),
-    sha256Hex(CSRF_TOKEN),
+    sha256Hex(sessionToken),
+    sha256Hex(csrfToken),
   ]);
   harness.sqlite
     .prepare(`INSERT INTO users (id, display_name, created_at, updated_at) VALUES (?, ?, ?, ?)`)
-    .run("usr_doc", "Learner", now, now);
+    .run(userId, displayName, now, now);
   harness.sqlite
     .prepare(
       `INSERT INTO sessions (token_hash, user_id, csrf_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)`,
     )
-    .run(tokenHash, "usr_doc", csrfHash, now + 86_400_000, now);
+    .run(tokenHash, userId, csrfHash, now + 86_400_000, now);
+  if (options.seedActiveCredits !== false) {
+    seedCreditPolicy(harness, 100, new Date(now + 86_400_000).toISOString());
+  }
 }
 
 describe("Document AI Worker routes", () => {
@@ -42,7 +82,7 @@ describe("Document AI Worker routes", () => {
     vi.restoreAllMocks();
   });
 
-  it("enforces authentication, CSRF, 100 MB Content-Length ceiling, magic bytes, and valid BCP-47 language", async () => {
+  it("enforces authentication, CSRF, 21 MiB multipart Content-Length ceiling, magic bytes, and valid BCP-47 language", async () => {
     const harness = createSqliteD1Harness();
     try {
       await seedUserSession(harness);
@@ -76,12 +116,14 @@ describe("Document AI Worker routes", () => {
             Cookie: `__Host-session=${SESSION_TOKEN}; __Host-csrf=${CSRF_TOKEN}`,
             Origin: ORIGIN,
             "X-CSRF-Token": CSRF_TOKEN,
-            "Content-Length": String(100 * 1024 * 1024 + 1),
+            "Content-Length": String(DOC_INTEL_LIMITS.maxMultipartPayloadBytes + 1),
           },
         },
         env,
       );
       expect(oversized.status).toBe(413);
+      const oversizedBody = (await oversized.json()) as { responseCode: string };
+      expect(oversizedBody.responseCode).toBe("PAYLOAD_TOO_LARGE");
 
       const spoofedForm = new FormData();
       spoofedForm.append("file", new File([SVG_BYTES], "fake.pdf", { type: "application/pdf" }));
@@ -249,6 +291,600 @@ describe("Document AI Worker routes", () => {
       expect(failRes.status).toBe(502);
       const failText = await failRes.text();
       expect(failText).not.toContain("sk_hosted_secret_9876");
+
+      // Verify hosted submit settled first reservation and upstream 502 released second reservation.
+      const resRows = harness.sqlite
+        .prepare(`SELECT status FROM credit_reservations WHERE user_id = ? ORDER BY created_at ASC`)
+        .all("usr_doc") as Array<{ status: string }>;
+      expect(resRows.map((r) => r.status)).toEqual(["settled", "released"]);
+      const bal = harness.sqlite
+        .prepare(`SELECT spent_inr, reserved_inr FROM credit_balances WHERE user_id = ?`)
+        .get("usr_doc") as { spent_inr: number; reserved_inr: number } | undefined;
+      expect(bal?.spent_inr).toBeGreaterThan(0);
+      expect(bal?.reserved_inr).toBe(0);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("enforces hosted credit policy on Sarvam submit and poll while exempting BYOK", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      await seedUserSession(harness, { seedActiveCredits: false });
+      const env: AppEnv = {
+        DB: harness.db,
+        APP_ORIGIN: ORIGIN,
+        SARVAM_API_KEY: "sk_hosted_secret_9876",
+      };
+      const fetchMock = vi.fn<typeof fetch>(async (url) => {
+        const target = String(url);
+        if (target.endsWith("/parse")) {
+          return new Response(JSON.stringify({ job_id: "sarvam_byok_0001", status: "pending" }), {
+            status: 202,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (target.endsWith("/status")) {
+          return new Response(JSON.stringify({ job_id: "sarvam_byok_0001", status: "completed" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ markdown: "BYOK content" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      });
+      globalThis.fetch = fetchMock;
+
+      const makePdfForm = (): FormData => {
+        const form = new FormData();
+        form.append("file", new File([PDF_BYTES], "doc.pdf", { type: "application/pdf" }));
+        return form;
+      };
+      const authedHeaders = {
+        Cookie: `__Host-session=${SESSION_TOKEN}; __Host-csrf=${CSRF_TOKEN}`,
+        Origin: ORIGIN,
+        "X-CSRF-Token": CSRF_TOKEN,
+      };
+
+      // 1. Disabled credits -> 402 HOSTED_CREDITS_DISABLED with zero upstream fetch calls
+      seedCreditPolicy(harness, 0, new Date(Date.now() + 86_400_000).toISOString());
+      const disabledPost = await callWorker(
+        "/api/doc-intel/jobs",
+        { method: "POST", headers: authedHeaders, body: makePdfForm() },
+        env,
+      );
+      expect(disabledPost.status).toBe(402);
+      expect(((await disabledPost.json()) as { responseCode: string }).responseCode).toBe(
+        "HOSTED_CREDITS_DISABLED",
+      );
+
+      // Seed an owned hosted job and verify GET also returns 402 when hosted credits are disabled
+      const now = Date.now();
+      harness.sqlite
+        .prepare(
+          `INSERT INTO doc_intel_jobs (job_id, provider, user_id, credential_source, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run("sarvam_hosted_job_1", "sarvam", "usr_doc", "hosted", now, now + 60_000);
+      const disabledPoll = await callWorker(
+        "/api/doc-intel/jobs/sarvam_hosted_job_1?provider=sarvam",
+        { method: "GET", headers: { Cookie: `__Host-session=${SESSION_TOKEN}` } },
+        env,
+      );
+      expect(disabledPoll.status).toBe(402);
+      expect(((await disabledPoll.json()) as { responseCode: string }).responseCode).toBe(
+        "HOSTED_CREDITS_DISABLED",
+      );
+
+      // 2. Expired credits -> 402 HOSTED_CREDITS_EXPIRED on both POST and GET
+      seedCreditPolicy(harness, 100, "2020-01-01T00:00:00Z");
+      const expiredPost = await callWorker(
+        "/api/doc-intel/jobs",
+        { method: "POST", headers: authedHeaders, body: makePdfForm() },
+        env,
+      );
+      expect(expiredPost.status).toBe(402);
+      expect(((await expiredPost.json()) as { responseCode: string }).responseCode).toBe(
+        "HOSTED_CREDITS_EXPIRED",
+      );
+      const expiredPoll = await callWorker(
+        "/api/doc-intel/jobs/sarvam_hosted_job_1?provider=sarvam",
+        { method: "GET", headers: { Cookie: `__Host-session=${SESSION_TOKEN}` } },
+        env,
+      );
+      expect(expiredPoll.status).toBe(402);
+      expect(((await expiredPoll.json()) as { responseCode: string }).responseCode).toBe(
+        "HOSTED_CREDITS_EXPIRED",
+      );
+
+      // 3. Exhausted daily limit -> 429 DAILY_CREDIT_LIMIT_REACHED on POST
+      seedCreditPolicy(harness, 10, new Date(now + 86_400_000).toISOString());
+      const usageDate = new Date(now).toISOString().slice(0, 10);
+      harness.sqlite
+        .prepare(
+          `INSERT INTO credit_balances (user_id, usage_date, spent_inr, reserved_inr, updated_at)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run("usr_doc", usageDate, 10, 0, now);
+      const exhaustedPost = await callWorker(
+        "/api/doc-intel/jobs",
+        { method: "POST", headers: authedHeaders, body: makePdfForm() },
+        env,
+      );
+      expect(exhaustedPost.status).toBe(429);
+      expect(((await exhaustedPost.json()) as { responseCode: string }).responseCode).toBe(
+        "DAILY_CREDIT_LIMIT_REACHED",
+      );
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // 4. BYOK session key bypasses disabled/exhausted hosted credits on both POST and GET
+      seedCreditPolicy(harness, 0, "2020-01-01T00:00:00Z");
+      const byokPost = await callWorker(
+        "/api/doc-intel/jobs",
+        {
+          method: "POST",
+          headers: { ...authedHeaders, "X-Sarvam-Key": "byok_sarvam_key_1234" },
+          body: makePdfForm(),
+        },
+        env,
+      );
+      expect(byokPost.status).toBe(202);
+      const byokPoll = await callWorker(
+        "/api/doc-intel/jobs/sarvam_byok_0001?provider=sarvam",
+        {
+          method: "GET",
+          headers: {
+            Cookie: `__Host-session=${SESSION_TOKEN}`,
+            "X-Sarvam-Key": "byok_sarvam_key_1234",
+          },
+        },
+        env,
+      );
+      expect(byokPoll.status).toBe(200);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("enforces per-user D1 job ownership, credential source isolation, expiry 404, and cron cleanup", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      await seedUserSession(harness, {
+        userId: "usr_alice",
+        displayName: "Alice",
+        sessionToken: "sess_alice_token_001",
+        csrfToken: "csrf_alice_token_001",
+      });
+      await seedUserSession(harness, {
+        userId: "usr_bob",
+        displayName: "Bob",
+        sessionToken: "sess_bob_test_token_001",
+        csrfToken: "csrf_bob_test_token_001",
+        seedActiveCredits: false,
+      });
+
+      const env: AppEnv = {
+        DB: harness.db,
+        APP_ORIGIN: ORIGIN,
+        SARVAM_API_KEY: "sk_shared_hosted_key",
+      };
+
+      const fetchMock = vi.fn<typeof fetch>(async (url) => {
+        const target = String(url);
+        if (target.endsWith("/parse")) {
+          return new Response(JSON.stringify({ job_id: "sarvam_alice_job_9911", status: "pending" }), {
+            status: 202,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (target.endsWith("/status")) {
+          return new Response(
+            JSON.stringify({ job_id: "sarvam_alice_job_9911", status: "completed" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ markdown: "INERT_ALICE_DOC_MARKER_9911" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      });
+      globalThis.fetch = fetchMock;
+
+      // Alice submits a hosted Sarvam job -> 202
+      const form = new FormData();
+      form.append("file", new File([PDF_BYTES], "alice.pdf", { type: "application/pdf" }));
+      const aliceSubmit = await callWorker(
+        "/api/doc-intel/jobs",
+        {
+          method: "POST",
+          headers: {
+            Cookie: "__Host-session=sess_alice_token_001; __Host-csrf=csrf_alice_token_001",
+            Origin: ORIGIN,
+            "X-CSRF-Token": "csrf_alice_token_001",
+          },
+          body: form,
+        },
+        env,
+      );
+      expect(aliceSubmit.status).toBe(202);
+
+      // Alice polls her own job -> 200 with extracted Markdown
+      const alicePoll = await callWorker(
+        "/api/doc-intel/jobs/sarvam_alice_job_9911?provider=sarvam",
+        { method: "GET", headers: { Cookie: "__Host-session=sess_alice_token_001" } },
+        env,
+      );
+      expect(alicePoll.status).toBe(200);
+      const aliceBody = (await alicePoll.json()) as { data: { extractedMarkdown: string } };
+      expect(aliceBody.data.extractedMarkdown).toBe("INERT_ALICE_DOC_MARKER_9911");
+
+      // Reset fetch call count before negative ownership checks
+      fetchMock.mockClear();
+
+      // Bob attempts to poll Alice's jobId -> 404 JOB_NOT_FOUND with 0 upstream calls
+      const bobPoll = await callWorker(
+        "/api/doc-intel/jobs/sarvam_alice_job_9911?provider=sarvam",
+        { method: "GET", headers: { Cookie: "__Host-session=sess_bob_test_token_001" } },
+        env,
+      );
+      expect(bobPoll.status).toBe(404);
+      const bobPollText = await bobPoll.text();
+      expect(bobPollText).toContain("JOB_NOT_FOUND");
+      expect(bobPollText).not.toContain("INERT_ALICE_DOC_MARKER_9911");
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // Alice attempts to cross hosted job into BYOK context -> 404 JOB_NOT_FOUND with 0 upstream calls
+      const crossContextPoll = await callWorker(
+        "/api/doc-intel/jobs/sarvam_alice_job_9911?provider=sarvam",
+        {
+          method: "GET",
+          headers: {
+            Cookie: "__Host-session=sess_alice_token_001",
+            "X-Sarvam-Key": "byok_alice_other_key",
+          },
+        },
+        env,
+      );
+      expect(crossContextPoll.status).toBe(404);
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // Bob submitting a colliding non-expired jobId is rejected (409) and cannot overwrite Alice's ownership
+      const collisionForm = new FormData();
+      collisionForm.append("file", new File([PDF_BYTES], "bob.pdf", { type: "application/pdf" }));
+      const bobCollision = await callWorker(
+        "/api/doc-intel/jobs",
+        {
+          method: "POST",
+          headers: {
+            Cookie: "__Host-session=sess_bob_test_token_001; __Host-csrf=csrf_bob_test_token_001",
+            Origin: ORIGIN,
+            "X-CSRF-Token": "csrf_bob_test_token_001",
+          },
+          body: collisionForm,
+        },
+        env,
+      );
+      expect(bobCollision.status).toBe(409);
+      const ownerRow = harness.sqlite
+        .prepare(`SELECT user_id FROM doc_intel_jobs WHERE provider = ? AND job_id = ?`)
+        .get("sarvam", "sarvam_alice_job_9911") as { user_id: string } | undefined;
+      expect(ownerRow?.user_id).toBe("usr_alice");
+
+      // Expire Alice's job -> polling returns 404 with 0 upstream calls, and cron cleans it up
+      fetchMock.mockClear();
+      const past = Date.now() - 10_000;
+      harness.sqlite
+        .prepare(`UPDATE doc_intel_jobs SET expires_at = ? WHERE job_id = ?`)
+        .run(past, "sarvam_alice_job_9911");
+      harness.sqlite
+        .prepare(
+          `INSERT INTO doc_intel_jobs (job_id, provider, user_id, credential_source, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run("sarvam_active_job_0002", "sarvam", "usr_alice", "hosted", Date.now(), Date.now() + 600_000);
+
+      const expiredPoll = await callWorker(
+        "/api/doc-intel/jobs/sarvam_alice_job_9911?provider=sarvam",
+        { method: "GET", headers: { Cookie: "__Host-session=sess_alice_token_001" } },
+        env,
+      );
+      expect(expiredPoll.status).toBe(404);
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      await expireTransientRecords(harness.db, Date.now());
+      const remaining = harness.sqlite
+        .prepare(`SELECT job_id FROM doc_intel_jobs ORDER BY job_id ASC`)
+        .all() as Array<{ job_id: string }>;
+      expect(remaining.map((r) => r.job_id)).toEqual(["sarvam_active_job_0002"]);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("cancels oversized chunked multipart streams early with 413 PAYLOAD_TOO_LARGE and preserves 400/Azure 413", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      await seedUserSession(harness);
+      const env: AppEnv = {
+        DB: harness.db,
+        APP_ORIGIN: ORIGIN,
+        SARVAM_API_KEY: "sk_hosted_secret_9876",
+      };
+      const baseHeaders = {
+        Cookie: `__Host-session=${SESSION_TOKEN}; __Host-csrf=${CSRF_TOKEN}`,
+        Origin: ORIGIN,
+        "X-CSRF-Token": CSRF_TOKEN,
+      };
+
+      // 1. Chunked ReadableStream without Content-Length exceeding 21 MiB (oversized file part)
+      const boundary = "----PrismOarBoundaryTest001";
+      const totalChunks = 30; // 30 MiB
+      const chunkSize = 1024 * 1024;
+      let fileChunksSent = 0;
+      let fileBytesStreamed = 0;
+      let fileStreamCancelled = false;
+      const oversizedFileStream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (fileChunksSent === 0) {
+            const prefix = new TextEncoder().encode(
+              `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="huge.pdf"\r\nContent-Type: application/pdf\r\n\r\n%PDF-1.7\n`,
+            );
+            fileBytesStreamed += prefix.byteLength;
+            controller.enqueue(prefix);
+          }
+          if (fileChunksSent >= totalChunks) {
+            const suffix = new TextEncoder().encode(`\r\n--${boundary}--\r\n`);
+            fileBytesStreamed += suffix.byteLength;
+            controller.enqueue(suffix);
+            controller.close();
+            return;
+          }
+          fileChunksSent += 1;
+          fileBytesStreamed += chunkSize;
+          controller.enqueue(new Uint8Array(chunkSize).fill(65));
+        },
+        cancel() {
+          fileStreamCancelled = true;
+        },
+      });
+
+      const chunkedFileRes = await callWorker(
+        "/api/doc-intel/jobs",
+        {
+          method: "POST",
+          headers: {
+            ...baseHeaders,
+            "Content-Type": `multipart/form-data; boundary=${boundary}`,
+          },
+          body: oversizedFileStream,
+          // @ts-expect-error duplex is required by Node/Undici for streaming request bodies
+          duplex: "half",
+        },
+        env,
+      );
+      expect(chunkedFileRes.status).toBe(413);
+      expect(((await chunkedFileRes.json()) as { responseCode: string }).responseCode).toBe(
+        "PAYLOAD_TOO_LARGE",
+      );
+      expect(fileStreamCancelled).toBe(true);
+      expect(fileBytesStreamed).toBeLessThan(totalChunks * chunkSize);
+
+      // 2. Chunked ReadableStream without Content-Length exceeding 21 MiB (oversized non-file field)
+      let fieldChunksSent = 0;
+      let fieldStreamCancelled = false;
+      const oversizedFieldStream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (fieldChunksSent === 0) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                `--${boundary}\r\nContent-Disposition: form-data; name="language"\r\n\r\n`,
+              ),
+            );
+          }
+          if (fieldChunksSent >= totalChunks) {
+            controller.enqueue(new TextEncoder().encode(`\r\n--${boundary}--\r\n`));
+            controller.close();
+            return;
+          }
+          fieldChunksSent += 1;
+          controller.enqueue(new Uint8Array(chunkSize).fill(97));
+        },
+        cancel() {
+          fieldStreamCancelled = true;
+        },
+      });
+
+      const chunkedFieldRes = await callWorker(
+        "/api/doc-intel/jobs",
+        {
+          method: "POST",
+          headers: {
+            ...baseHeaders,
+            "Content-Type": `multipart/form-data; boundary=${boundary}`,
+          },
+          body: oversizedFieldStream,
+          // @ts-expect-error duplex is required by Node/Undici for streaming request bodies
+          duplex: "half",
+        },
+        env,
+      );
+      expect(chunkedFieldRes.status).toBe(413);
+      expect(fieldStreamCancelled).toBe(true);
+      expect(fieldChunksSent).toBeLessThan(totalChunks);
+
+      // 3. Missing/malformed multipart Content-Type still returns 400 INVALID_MULTIPART
+      const invalidMultipartRes = await callWorker(
+        "/api/doc-intel/jobs",
+        {
+          method: "POST",
+          headers: {
+            ...baseHeaders,
+            "Content-Type": "text/plain",
+          },
+          body: "not a multipart body",
+        },
+        env,
+      );
+      expect(invalidMultipartRes.status).toBe(400);
+      expect(((await invalidMultipartRes.json()) as { responseCode: string }).responseCode).toBe(
+        "INVALID_MULTIPART",
+      );
+
+      // 4. Azure upload > 10 MiB (within 21 MiB multipart cap) still returns 413 FILE_TOO_LARGE
+      const elevenMbPdf = new Uint8Array(11 * 1024 * 1024);
+      elevenMbPdf.set(PDF_BYTES, 0);
+      const azureLargeForm = new FormData();
+      azureLargeForm.append(
+        "file",
+        new File([elevenMbPdf], "large-azure.pdf", { type: "application/pdf" }),
+      );
+      azureLargeForm.append("provider", "azure");
+      const azureTooLargeRes = await callWorker(
+        "/api/doc-intel/jobs",
+        {
+          method: "POST",
+          headers: baseHeaders,
+          body: azureLargeForm,
+        },
+        env,
+      );
+      expect(azureTooLargeRes.status).toBe(413);
+      const azureTooLargeBody = (await azureTooLargeRes.json()) as {
+        responseCode: string;
+        message: string;
+      };
+      expect(azureTooLargeBody.responseCode).toBe("FILE_TOO_LARGE");
+      expect(azureTooLargeBody.message).toContain("Azure");
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("rejects invalid provider with HTTP 400, sends raw binary to Azure, and records debugInfo on upstream 502", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      await seedUserSession(harness);
+      const env: AppEnv = {
+        DB: harness.db,
+        APP_ORIGIN: ORIGIN,
+        SARVAM_API_KEY: "sk_hosted_secret_9876",
+      };
+      const baseHeaders = {
+        Cookie: `__Host-session=${SESSION_TOKEN}; __Host-csrf=${CSRF_TOKEN}`,
+        Origin: ORIGIN,
+        "X-CSRF-Token": CSRF_TOKEN,
+      };
+
+      // 1. Invalid provider on POST -> 400 INVALID_PROVIDER
+      const badPostForm = new FormData();
+      badPostForm.append("file", new File([PDF_BYTES], "doc.pdf", { type: "application/pdf" }));
+      badPostForm.append("provider", "bogus-provider");
+      const badPost = await callWorker(
+        "/api/doc-intel/jobs",
+        { method: "POST", headers: baseHeaders, body: badPostForm },
+        env,
+      );
+      expect(badPost.status).toBe(400);
+      expect(((await badPost.json()) as { responseCode: string }).responseCode).toBe(
+        "INVALID_PROVIDER",
+      );
+
+      // 2. Invalid provider on GET -> 400 INVALID_PROVIDER
+      const badGet = await callWorker(
+        "/api/doc-intel/jobs/sarvam_job_0001?provider=bogus-provider",
+        { method: "GET", headers: { Cookie: `__Host-session=${SESSION_TOKEN}` } },
+        env,
+      );
+      expect(badGet.status).toBe(400);
+      expect(((await badGet.json()) as { responseCode: string }).responseCode).toBe(
+        "INVALID_PROVIDER",
+      );
+
+      // 3. Valid Azure upload forwards raw binary Blob with Content-Type: application/pdf (no base64 JSON)
+      let seenAzureContentType = "";
+      let seenAzureBodyBytes: Uint8Array | null = null;
+      globalThis.fetch = vi.fn<typeof fetch>(async (_url, init) => {
+        seenAzureContentType = new Headers(init?.headers).get("Content-Type") ?? "";
+        expect(init?.body).toBeInstanceOf(Blob);
+        seenAzureBodyBytes = new Uint8Array(await (init?.body as Blob).arrayBuffer());
+        return new Response(null, {
+          status: 202,
+          headers: {
+            "Operation-Location":
+              "https://contoso.cognitiveservices.azure.com/documentintelligence/documentModels/prebuilt-layout/analyzeResults/res_bin1234567?api-version=2024-11-30",
+          },
+        });
+      });
+      const azureForm = new FormData();
+      azureForm.append("file", new File([PDF_BYTES], "binary.pdf", { type: "application/pdf" }));
+      azureForm.append("provider", "azure");
+      const azureSubmit = await callWorker(
+        "/api/doc-intel/jobs",
+        {
+          method: "POST",
+          headers: {
+            ...baseHeaders,
+            "X-Azure-Doc-Endpoint": "https://contoso.cognitiveservices.azure.com",
+            "X-Azure-Doc-Key": "azure_secret_key_12345",
+          },
+          body: azureForm,
+        },
+        env,
+      );
+      expect(azureSubmit.status).toBe(202);
+      expect(seenAzureContentType).toBe("application/pdf");
+      expect(seenAzureBodyBytes).toEqual(PDF_BYTES);
+
+      // 4. Upstream 502 on submit and poll records debug_json in request_logs
+      const pendingLogs: Array<Promise<unknown>> = [];
+      const mockCtx = {
+        waitUntil(promise: Promise<unknown>): void {
+          pendingLogs.push(promise);
+        },
+        passThroughOnException(): void {},
+        props: {},
+      } as ExecutionContext;
+      globalThis.fetch = vi.fn<typeof fetch>(async () => new Response("upstream fail", { status: 503 }));
+      const failPostForm = new FormData();
+      failPostForm.append("file", new File([PDF_BYTES], "fail.pdf", { type: "application/pdf" }));
+      const failPost = await worker.fetch(
+        new Request(`${ORIGIN}/api/doc-intel/jobs`, {
+          method: "POST",
+          headers: baseHeaders,
+          body: failPostForm,
+        }),
+        env,
+        mockCtx,
+      );
+      expect(failPost.status).toBe(502);
+
+      const failPoll = await worker.fetch(
+        new Request(`${ORIGIN}/api/doc-intel/jobs/res_bin1234567?provider=azure`, {
+          method: "GET",
+          headers: {
+            Cookie: `__Host-session=${SESSION_TOKEN}`,
+            "X-Azure-Doc-Endpoint": "https://contoso.cognitiveservices.azure.com",
+            "X-Azure-Doc-Key": "azure_secret_key_12345",
+          },
+        }),
+        env,
+        mockCtx,
+      );
+      expect(failPoll.status).toBe(502);
+      await Promise.all(pendingLogs);
+
+      const logRows = harness.sqlite
+        .prepare(`SELECT route, status_code, debug_json FROM request_logs WHERE status_code = 502 ORDER BY created_at ASC`)
+        .all() as Array<{ route: string; status_code: number; debug_json: string | null }>;
+      expect(logRows.length).toBeGreaterThanOrEqual(2);
+      const submitDebug = JSON.parse(logRows[0]?.debug_json ?? "{}") as Record<string, unknown>;
+      const pollDebug = JSON.parse(logRows[1]?.debug_json ?? "{}") as Record<string, unknown>;
+      expect(submitDebug["stage"]).toBe("doc_intel_submit");
+      expect(submitDebug["upstreamStatus"]).toBe(503);
+      expect(pollDebug["stage"]).toBe("doc_intel_poll");
+      expect(pollDebug["upstreamStatus"]).toBe(503);
     } finally {
       harness.close();
     }

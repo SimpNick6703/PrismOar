@@ -27,6 +27,10 @@ export type GitExportPrepareData =
       readonly branch: string;
       readonly contentSha256: string;
       readonly expiresAt: number;
+      readonly status?: string | undefined;
+      readonly headSha?: string | undefined;
+      readonly remoteUrl?: string | undefined;
+      readonly cloneToken?: string | undefined;
     };
 
 export interface GitExportHeadData {
@@ -38,18 +42,23 @@ export interface GitExportHeadData {
 export type GitSnapshotState =
   | {
       readonly kind: "prepared";
+      readonly threadId: string;
       readonly repoName: string;
       readonly branch: string;
       readonly contentSha256: string;
       readonly expiresAt: number;
       readonly finalizedHeadSha: string | null;
+      readonly remoteUrl?: string | undefined;
+      readonly cloneToken?: string | undefined;
     }
   | {
       readonly kind: "unchanged";
+      readonly threadId: string;
       readonly contentSha256: string;
     }
   | {
       readonly kind: "error";
+      readonly threadId: string;
       readonly responseCode: string | null;
       readonly message: string;
     };
@@ -67,7 +76,26 @@ export function parseGitExportPrepareResult(value: unknown): GitExportPrepareDat
   const branch = parseString(rec["branch"]);
   const expiresAt = parseFiniteNumber(rec["expiresAt"]);
   if (repoName === null || branch === null || expiresAt === null) return null;
-  return { changed: true, repoName, branch, contentSha256, expiresAt };
+  const rawRemote = parseString(rec["remoteUrl"]);
+  const remoteUrl =
+    rawRemote !== null && rawRemote.startsWith("https://") ? rawRemote : undefined;
+  const rawToken = parseString(rec["cloneToken"]);
+  const cloneToken = rawToken !== null && rawToken.length > 0 ? rawToken : undefined;
+  const rawHeadSha = parseString(rec["headSha"]);
+  const headSha = rawHeadSha !== null && rawHeadSha.length > 0 ? rawHeadSha : undefined;
+  const rawStatus = parseString(rec["status"]);
+  const status = rawStatus !== null && rawStatus.length > 0 ? rawStatus : undefined;
+  return {
+    changed: true,
+    repoName,
+    branch,
+    contentSha256,
+    expiresAt,
+    ...(status !== undefined ? { status } : {}),
+    ...(headSha !== undefined ? { headSha } : {}),
+    ...(remoteUrl !== undefined ? { remoteUrl } : {}),
+    ...(cloneToken !== undefined ? { cloneToken } : {}),
+  };
 }
 
 export function parseGitExportHeadResult(value: unknown): GitExportHeadData | null {

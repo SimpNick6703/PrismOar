@@ -8,6 +8,8 @@ import {
 
 export interface CircuitMiniGamePanelProps {
   readonly open: boolean;
+  readonly autoFocusOnOpen?: boolean;
+  readonly onOpenFocusConsumed?: () => void;
   readonly onHide: (returnFocus: boolean) => void;
 }
 
@@ -17,6 +19,8 @@ export interface CircuitMiniGamePanelProps {
  */
 export function CircuitMiniGamePanel({
   open,
+  autoFocusOnOpen = false,
+  onOpenFocusConsumed,
   onHide,
 }: CircuitMiniGamePanelProps): ReactElement | null {
   const [state, setState] = useState(() => createInitialDuel());
@@ -24,10 +28,17 @@ export function CircuitMiniGamePanel({
   const hideButtonRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
-    if (!open) {
+    if (!open || !autoFocusOnOpen) {
       return;
     }
     hideButtonRef.current?.focus();
+    onOpenFocusConsumed?.();
+  }, [open, autoFocusOnOpen, onOpenFocusConsumed]);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key === "Escape") {
         const focusInsideDock =
@@ -66,7 +77,7 @@ export function CircuitMiniGamePanel({
     <aside
       ref={dockRef}
       id="board-duel-panel"
-      className="minigame-dock"
+      className="minigame-popover"
       aria-label="Adjacent Alignment Duel vs AI"
     >
       <div className="minigame-card">

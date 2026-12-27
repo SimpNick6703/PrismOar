@@ -25,6 +25,10 @@ import type { AuthProviderInfo } from "./components/AuthPopover.js";
 import { BlueprintLanding, type RecentPathSummary } from "./components/BlueprintLanding.js";
 import { CircuitMiniGame } from "./components/CircuitMiniGame.js";
 import {
+  createWorkspacePrefetch,
+  type WorkspacePrefetch,
+} from "./components/workspace/workspace-prefetch.js";
+import {
   isUnmodifiedPrimaryClick,
   pathToRoute,
   routeToPath,
@@ -33,6 +37,15 @@ import {
 import { fetchStarterBundles, formatStarterLoadError } from "./starters.js";
 
 export { ROUTE_META, type RouteMetaEntry, type RouteTab };
+
+let workspaceChunkPromise: Promise<typeof import("./components/WorkspaceView.js")> | null = null;
+
+function loadWorkspaceViewModule(): Promise<typeof import("./components/WorkspaceView.js")> {
+  if (workspaceChunkPromise === null) {
+    workspaceChunkPromise = import("./components/WorkspaceView.js");
+  }
+  return workspaceChunkPromise;
+}
 
 const AdminConsole = lazy(() =>
   import("./components/AdminConsole.js").then((mod) => ({ default: mod.AdminConsole })),
@@ -47,7 +60,7 @@ const SplitDiffDemo = lazy(() =>
   import("./components/SplitDiffDemo.js").then((mod) => ({ default: mod.SplitDiffDemo })),
 );
 const WorkspaceView = lazy(() =>
-  import("./components/WorkspaceView.js").then((mod) => ({ default: mod.WorkspaceView })),
+  loadWorkspaceViewModule().then((mod) => ({ default: mod.WorkspaceView })),
 );
 
 /**
@@ -97,6 +110,8 @@ export function App(): ReactElement {
   const [threadsLoaded, setThreadsLoaded] = useState(false);
   const [pendingTopic, setPendingTopic] = useState<string | null>(null);
   const [launchThreadId, setLaunchThreadId] = useState<string | null>(null);
+  const [workspacePrefetch, setWorkspacePrefetch] = useState<WorkspacePrefetch | null>(null);
+  const workspacePrefetchRef = useRef<WorkspacePrefetch | null>(null);
   const [providers, setProviders] = useState<readonly AuthProviderInfo[]>([]);
   const [me, setMe] = useState<MePayload | null>(null);
   const [authMenuOpen, setAuthMenuOpen] = useState(false);
@@ -110,6 +125,7 @@ export function App(): ReactElement {
   const providersLoadedRef = useRef(false);
   const startersRequestedRef = useRef(false);
   const recentThreadsRequestedRef = useRef(false);
+  const pendingStarterIdRef = useRef<string | null>(null);
   const pendingModeRef = useRef<CartridgeBundle["mode"] | null>(null);
 
   useEffect(() => {
@@ -166,6 +182,9 @@ export function App(): ReactElement {
       setRecentPaths([]);
       setThreadsLoaded(false);
       recentThreadsRequestedRef.current = false;
+      workspacePrefetchRef.current?.cancel();
+      workspacePrefetchRef.current = null;
+      setWorkspacePrefetch(null);
       return null;
     } catch {
       setMe(null);
@@ -217,7 +236,7 @@ export function App(): ReactElement {
     let active = true;
     async function loadRecentPaths(): Promise<void> {
       try {
-        const thrRes = await apiFetch("/api/threads?limit=6", parseRecentPaths);
+        const thrRes = await apiFetch("/api/threads?limit=8", parseRecentPaths);
         if (
           active &&
           thrRes.ok &&
@@ -257,9 +276,14 @@ export function App(): ReactElement {
         return;
       }
       setStarters(responses);
+      const desiredStarterId = pendingStarterIdRef.current;
+      pendingStarterIdRef.current = null;
       const desiredMode = pendingModeRef.current;
       pendingModeRef.current = null;
       setActiveBundle((prev) => {
+        if (desiredStarterId !== null) {
+          return responses.find((s) => s.id === desiredStarterId) ?? responses[0] ?? null;
+        }
         if (prev !== null) {
           return prev;
         }
@@ -279,13 +303,49 @@ export function App(): ReactElement {
     }
   }, []);
 
+  const beginWorkspacePrefetch = useCallback(
+    (isSignedIn: boolean, threadId: string | null): void => {
+      void loadWorkspaceViewModule();
+      if (!startersRequestedRef.current) {
+        startersRequestedRef.current = true;
+        void loadStarters();
+      }
+      if (isSignedIn) {
+        workspacePrefetchRef.current?.cancel();
+        const nextPrefetch = createWorkspacePrefetch({
+          includeThreads: !threadsLoaded,
+          threadId,
+        });
+        workspacePrefetchRef.current = nextPrefetch;
+        setWorkspacePrefetch(nextPrefetch);
+      }
+    },
+    [loadStarters, threadsLoaded],
+  );
+
   useEffect(() => {
-    if (route !== "workspace" || startersRequestedRef.current) {
+    if (route !== "workspace") {
+      if (workspacePrefetchRef.current !== null) {
+        workspacePrefetchRef.current.cancel();
+        workspacePrefetchRef.current = null;
+        setWorkspacePrefetch(null);
+      }
       return;
     }
-    startersRequestedRef.current = true;
-    void loadStarters();
-  }, [route, loadStarters]);
+    void loadWorkspaceViewModule();
+    if (!startersRequestedRef.current) {
+      startersRequestedRef.current = true;
+      void loadStarters();
+    }
+    if (me !== null && workspacePrefetchRef.current === null) {
+      const nextPrefetch = createWorkspacePrefetch({
+        includeThreads: !threadsLoaded,
+        threadId: launchThreadId,
+      });
+      workspacePrefetchRef.current = nextPrefetch;
+      setWorkspacePrefetch(nextPrefetch);
+    }
+  }, [route, me, threadsLoaded, launchThreadId, loadStarters]);
 
   async function handleLogout(): Promise<void> {
     const csrf = readCookie("__Host-csrf");
@@ -293,6 +353,9 @@ export function App(): ReactElement {
       method: "POST",
       headers: { "X-CSRF-Token": csrf },
     });
+    workspacePrefetchRef.current?.cancel();
+    workspacePrefetchRef.current = null;
+    setWorkspacePrefetch(null);
     setMe(null);
     setRecentPaths([]);
     setThreadsLoaded(false);
@@ -330,6 +393,7 @@ export function App(): ReactElement {
   }
 
   function handleStartCustomPath(topic: string, mode: CartridgeBundle["mode"]): void {
+    pendingStarterIdRef.current = null;
     const match = starters.find((s) => s.mode === mode) ?? starters[0] ?? null;
     if (match !== null) {
       setActiveBundle(match);
@@ -339,29 +403,40 @@ export function App(): ReactElement {
     }
     setLaunchThreadId(null);
     setPendingTopic(topic);
+    beginWorkspacePrefetch(me !== null, null);
     navigate("workspace");
   }
 
   function handleOpenRecentPath(threadId: string): void {
     setPendingTopic(null);
     setLaunchThreadId(threadId);
+    beginWorkspacePrefetch(me !== null, threadId);
     navigate("workspace");
   }
 
   const handleWorkspaceThreadsLoaded = useCallback((loaded: readonly RecentPathSummary[]): void => {
-    setRecentPaths(loaded.slice(0, 6));
+    setRecentPaths(loaded.slice(0, 8));
     setThreadsLoaded(true);
     recentThreadsRequestedRef.current = true;
   }, []);
 
   const handleOpenStarter = useCallback(
-    (bundle: CartridgeBundle): void => {
-      setActiveBundle(bundle);
+    (starterId: string): void => {
+      pendingModeRef.current = null;
+      const match = starters.find((s) => s.id === starterId) ?? null;
+      if (match !== null) {
+        pendingStarterIdRef.current = null;
+        setActiveBundle(match);
+      } else {
+        pendingStarterIdRef.current = starterId;
+        setActiveBundle(null);
+      }
       setLaunchThreadId(null);
       setPendingTopic(null);
+      beginWorkspacePrefetch(me !== null, null);
       navigate("workspace");
     },
-    [navigate],
+    [beginWorkspacePrefetch, me, navigate, starters],
   );
 
   const handleClearLaunchState = useCallback((): void => {
@@ -406,15 +481,20 @@ export function App(): ReactElement {
         className={`main-container${route === "workspace" ? " workspace-wide" : ""}`}
       >
         {route === "overview" && (
-          <BlueprintLanding
-            starters={starters}
-            signedIn={me !== null}
-            recentPaths={recentPaths}
-            onStartCustomPath={handleStartCustomPath}
-            onOpenRecentPath={handleOpenRecentPath}
-            onOpenStarter={handleOpenStarter}
-            onSignInClick={() => setAuthMenuOpen(true)}
-          />
+          <div className="overview-stage">
+            <BlueprintLanding
+              starters={starters}
+              signedIn={me !== null}
+              recentPaths={recentPaths}
+              onStartCustomPath={handleStartCustomPath}
+              onOpenRecentPath={handleOpenRecentPath}
+              onOpenStarter={handleOpenStarter}
+              onSignInClick={() => setAuthMenuOpen(true)}
+            />
+            <aside className="overview-duel-rail" aria-label="Optional mini-game">
+              <CircuitMiniGame defaultOpenOnDesktop />
+            </aside>
+          </div>
         )}
         {route !== "overview" && (
           <RouteErrorBoundary resetKey={route}>
@@ -425,7 +505,7 @@ export function App(): ReactElement {
                 </p>
               }
             >
-              {route === "workspace" && activeBundle !== null && (
+              {route === "workspace" && (
                 <WorkspaceView
                   starters={starters}
                   activeBundle={activeBundle}
@@ -438,31 +518,11 @@ export function App(): ReactElement {
                   initialThreads={recentPaths}
                   threadsLoaded={threadsLoaded}
                   onThreadsLoaded={handleWorkspaceThreadsLoaded}
+                  startersLoading={startersLoading}
+                  starterError={starterError}
+                  onRetryStarters={() => void loadStarters()}
+                  workspacePrefetch={workspacePrefetch}
                 />
-              )}
-              {route === "workspace" && activeBundle === null && starterError !== null && (
-                <section className="starter-error-card" role="alert" aria-live="assertive">
-                  <h1>Unable to load starter bundles</h1>
-                  <p className="starter-error-detail">{starterError}</p>
-                  <div>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      onClick={() => void loadStarters()}
-                      disabled={startersLoading}
-                    >
-                      {startersLoading ? "Retrying..." : "Retry"}
-                    </button>
-                  </div>
-                </section>
-              )}
-              {route === "workspace" && activeBundle === null && starterError === null && (
-                <section className="legal-card">
-                  <h1>Workspace</h1>
-                  <p className="starter-meta" role="status" aria-live="polite">
-                    Loading starter bundles...
-                  </p>
-                </section>
               )}
               {route === "diff" && <SplitDiffDemo />}
               {route === "settings" && me !== null && (
@@ -484,7 +544,12 @@ export function App(): ReactElement {
                   </button>
                 </section>
               )}
-              {route === "admin" && me?.effectiveRole === "admin" && <AdminConsole />}
+              {route === "admin" && me?.effectiveRole === "admin" && (
+                <AdminConsole
+                  providers={providers}
+                  onOpenDiffViewer={() => navigate("diff")}
+                />
+              )}
               {route === "admin" && me?.effectiveRole !== "admin" && (
                 <section className="legal-card">
                   <h1>Admin access required</h1>
@@ -510,14 +575,48 @@ export function App(): ReactElement {
       </main>
 
       <footer className="footer">
-        <span>PrismOar · MIT License · Interactive skill-learning workspace</span>
-        <span>
-          <a href="/llms.md">llms.md</a> · <a href="/robots.txt">robots.txt</a> ·{" "}
-          <a href="/api/health">/api/health</a>
+        <span className="footer-copy">
+          PrismOar · MIT License · Interactive skill-learning workspace
         </span>
+        <div className="footer-meta-row">
+          <nav className="footer-links" aria-label="Footer navigation">
+            <a href="/privacy" onClick={(event) => handleNavClick(event, "privacy")}>
+              Privacy
+            </a>
+            <span aria-hidden="true">·</span>
+            <a href="/terms" onClick={(event) => handleNavClick(event, "terms")}>
+              Terms
+            </a>
+            <span aria-hidden="true">·</span>
+            <a href="/llms.md">llms.md</a>
+            <span aria-hidden="true">·</span>
+            <a href="/robots.txt">robots.txt</a>
+            <span aria-hidden="true">·</span>
+            <a href="/api/health">/api/health</a>
+            <button
+              type="button"
+              className="health-pill"
+              title={
+                health.requestId !== null
+                  ? `Request ID: ${health.requestId}${health.checkedAt !== null ? ` · checked ${health.checkedAt}` : ""} (click to re-ping)`
+                  : "Click to re-ping /api/health"
+              }
+              onClick={() => void checkHealth()}
+            >
+              <span className={`health-dot${health.status === "error" ? " err" : ""}`} />
+              <span>
+                {health.status === "idle"
+                  ? "api: check"
+                  : health.status === "loading"
+                    ? "api: checking..."
+                    : health.status === "ok"
+                      ? "api: ok"
+                      : "api: error"}
+              </span>
+            </button>
+          </nav>
+        </div>
       </footer>
-
-      <CircuitMiniGame />
     </div>
   );
 }
