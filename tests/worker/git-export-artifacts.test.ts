@@ -157,4 +157,299 @@ describe("POST /api/threads/:id/export-git/prepare with Artifacts binding", () =
       harness.close();
     }
   });
+
+  it("fails closed with 502, rolls back D1, and deletes repo when ARTIFACTS.get throws", async () => {
+    const { harness, headers } = await seedThread();
+    try {
+      const writeTokenMarker = "tok_write_secret_get_fail";
+      globalThis.fetch = vi.fn<typeof fetch>(async () =>
+        new Response("000eunpack ok\n0017ok refs/heads/main\n0000", { status: 200 }),
+      );
+      const deleteMock = vi.fn(async () => undefined);
+      const env: AppEnv = {
+        DB: harness.db,
+        APP_ORIGIN: ORIGIN,
+        ARTIFACTS: {
+          create: vi.fn(async (name: string) => ({
+            id: "repo_get_fail",
+            name,
+            description: null,
+            defaultBranch: "main",
+            remote: `https://git.artifacts.cloudflare.net/default/${name}.git`,
+            token: writeTokenMarker,
+          })),
+          get: vi.fn(async () => {
+            throw new Error("Simulated transient Artifacts get failure");
+          }),
+          delete: deleteMock,
+        } as unknown as Artifacts,
+      };
+      const res = await worker.fetch(
+        new Request(`${ORIGIN}/api/threads/thr_art/export-git/prepare`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ files: [{ path: "README.md", content: "# Hello" }] }),
+        }),
+        env,
+      );
+      expect(res.status).toBe(502);
+      const rawText = await res.text();
+      expect(rawText).not.toContain(writeTokenMarker);
+      const body = JSON.parse(rawText) as { responseCode?: string; data?: { cloneToken?: string } | null };
+      expect(body.responseCode).toBe("ARTIFACTS_CREATE_FAILED");
+      expect(body.data?.cloneToken).not.toBe(writeTokenMarker);
+      expect(deleteMock).toHaveBeenCalledTimes(1);
+
+      const countRow = harness.sqlite
+        .prepare(`SELECT COUNT(*) AS cnt FROM exported_repos WHERE user_id = 'usr_art'`)
+        .get() as { cnt: number };
+      expect(countRow.cnt).toBe(0);
+
+      const threadRow = harness.sqlite
+        .prepare(`SELECT last_export_hash FROM threads WHERE id = 'thr_art'`)
+        .get() as { last_export_hash: string | null };
+      expect(threadRow.last_export_hash).toBeNull();
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("fails closed with 502, rolls back D1, and deletes repo when createToken('read') throws", async () => {
+    const { harness, headers } = await seedThread();
+    try {
+      const writeTokenMarker = "tok_write_secret_create_token_fail";
+      globalThis.fetch = vi.fn<typeof fetch>(async () =>
+        new Response("000eunpack ok\n0017ok refs/heads/main\n0000", { status: 200 }),
+      );
+      const deleteMock = vi.fn(async () => undefined);
+      const disposeMock = vi.fn();
+      const env: AppEnv = {
+        DB: harness.db,
+        APP_ORIGIN: ORIGIN,
+        ARTIFACTS: {
+          create: vi.fn(async (name: string) => ({
+            id: "repo_tok_fail",
+            name,
+            description: null,
+            defaultBranch: "main",
+            remote: `https://git.artifacts.cloudflare.net/default/${name}.git`,
+            token: writeTokenMarker,
+          })),
+          get: vi.fn(async () => ({
+            createToken: vi.fn(async () => {
+              throw new Error("Simulated transient Artifacts createToken failure");
+            }),
+            revokeToken: vi.fn(async () => true),
+            [Symbol.dispose]: disposeMock,
+          })),
+          delete: deleteMock,
+        } as unknown as Artifacts,
+      };
+      const res = await worker.fetch(
+        new Request(`${ORIGIN}/api/threads/thr_art/export-git/prepare`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ files: [{ path: "README.md", content: "# Hello" }] }),
+        }),
+        env,
+      );
+      expect(res.status).toBe(502);
+      const rawText = await res.text();
+      expect(rawText).not.toContain(writeTokenMarker);
+      const body = JSON.parse(rawText) as { responseCode?: string; data?: { cloneToken?: string } | null };
+      expect(body.responseCode).toBe("ARTIFACTS_CREATE_FAILED");
+      expect(body.data?.cloneToken).not.toBe(writeTokenMarker);
+      expect(disposeMock).toHaveBeenCalledTimes(1);
+      expect(deleteMock).toHaveBeenCalledTimes(1);
+
+      const countRow = harness.sqlite
+        .prepare(`SELECT COUNT(*) AS cnt FROM exported_repos WHERE user_id = 'usr_art'`)
+        .get() as { cnt: number };
+      expect(countRow.cnt).toBe(0);
+
+      const threadRow = harness.sqlite
+        .prepare(`SELECT last_export_hash FROM threads WHERE id = 'thr_art'`)
+        .get() as { last_export_hash: string | null };
+      expect(threadRow.last_export_hash).toBeNull();
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("fails closed with 502, rolls back D1, and deletes repo when revokeToken rejects or returns false", async () => {
+    for (const mode of ["reject", "false"] as const) {
+      const { harness, headers } = await seedThread();
+      try {
+        const writeTokenMarker = `tok_write_secret_revoke_${mode}`;
+        globalThis.fetch = vi.fn<typeof fetch>(async () =>
+          new Response("000eunpack ok\n0017ok refs/heads/main\n0000", { status: 200 }),
+        );
+        const deleteMock = vi.fn(async () => undefined);
+        const disposeMock = vi.fn();
+        const env: AppEnv = {
+          DB: harness.db,
+          APP_ORIGIN: ORIGIN,
+          ARTIFACTS: {
+            create: vi.fn(async (name: string) => ({
+              id: `repo_revoke_${mode}`,
+              name,
+              description: null,
+              defaultBranch: "main",
+              remote: `https://git.artifacts.cloudflare.net/default/${name}.git`,
+              token: writeTokenMarker,
+            })),
+            get: vi.fn(async () => ({
+              createToken: vi.fn(async () => ({
+                id: "tok_read_2",
+                plaintext: "tok_readonly_unused",
+                scope: "read" as const,
+                expiresAt: "2027-01-01T00:00:00Z",
+              })),
+              revokeToken: vi.fn(async () => {
+                if (mode === "reject") {
+                  throw new Error("Simulated transient Artifacts revokeToken failure");
+                }
+                return false;
+              }),
+              [Symbol.dispose]: disposeMock,
+            })),
+            delete: deleteMock,
+          } as unknown as Artifacts,
+        };
+        const res = await worker.fetch(
+          new Request(`${ORIGIN}/api/threads/thr_art/export-git/prepare`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ files: [{ path: "README.md", content: "# Hello" }] }),
+          }),
+          env,
+        );
+        expect(res.status).toBe(502);
+        const rawText = await res.text();
+        expect(rawText).not.toContain(writeTokenMarker);
+        const body = JSON.parse(rawText) as { responseCode?: string; data?: { cloneToken?: string } | null };
+        expect(body.responseCode).toBe("ARTIFACTS_CREATE_FAILED");
+        expect(body.data?.cloneToken).not.toBe(writeTokenMarker);
+        expect(disposeMock).toHaveBeenCalledTimes(1);
+        expect(deleteMock).toHaveBeenCalledTimes(1);
+
+        const countRow = harness.sqlite
+          .prepare(`SELECT COUNT(*) AS cnt FROM exported_repos WHERE user_id = 'usr_art'`)
+          .get() as { cnt: number };
+        expect(countRow.cnt).toBe(0);
+
+        const threadRow = harness.sqlite
+          .prepare(`SELECT last_export_hash FROM threads WHERE id = 'thr_art'`)
+          .get() as { last_export_hash: string | null };
+        expect(threadRow.last_export_hash).toBeNull();
+      } finally {
+        harness.close();
+      }
+    }
+  });
+
+  it("rejects deeply nested, overly long, excessive directory, and colliding paths with HTTP 400 before ARTIFACTS.create", async () => {
+    const { harness, headers } = await seedThread();
+    try {
+      const createMock = vi.fn();
+      const env: AppEnv = {
+        DB: harness.db,
+        APP_ORIGIN: ORIGIN,
+        ARTIFACTS: { create: createMock } as unknown as Artifacts,
+      };
+
+      const invalidPayloads: readonly { label: string; files: readonly { path: string; content: string }[] }[] = [
+        {
+          label: "15000-segment deep path",
+          files: [{ path: `${"a/".repeat(15_000)}note.md`, content: "hello" }],
+        },
+        {
+          label: "overly long path",
+          files: [{ path: `${"a".repeat(254)}.md`, content: "hello" }],
+        },
+        {
+          label: "too many unique directories",
+          files: Array.from({ length: 11 }, (_, idx) => ({
+            path: `g${idx}/a/b/note.md`,
+            content: `file ${idx}`,
+          })),
+        },
+        {
+          label: "file/dir prefix collision",
+          files: [
+            { path: "notes.md", content: "top" },
+            { path: "notes.md/child.md", content: "nested" },
+          ],
+        },
+      ];
+
+      for (const payload of invalidPayloads) {
+        const res = await worker.fetch(
+          new Request(`${ORIGIN}/api/threads/thr_art/export-git/prepare`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ files: payload.files }),
+          }),
+          env,
+        );
+        expect(res.status, payload.label).toBe(400);
+        const body = (await res.json()) as { responseCode?: string };
+        expect(body.responseCode, payload.label).toBe("INVALID_EXPORT_PATH");
+      }
+
+      expect(createMock).not.toHaveBeenCalled();
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("allows valid shallow nested paths through Artifacts export", async () => {
+    const { harness, headers } = await seedThread();
+    try {
+      globalThis.fetch = vi.fn<typeof fetch>(async () =>
+        new Response("000eunpack ok\n0017ok refs/heads/main\n0000", { status: 200 }),
+      );
+      const createMock = vi.fn(async (name: string) => ({
+        id: "repo_shallow",
+        name,
+        description: "PrismOar thread snapshot (expires in 24h)",
+        defaultBranch: "main",
+        remote: `https://git.artifacts.cloudflare.net/default/${name}.git`,
+        token: "tok_write_shallow",
+      }));
+      const env: AppEnv = {
+        DB: harness.db,
+        APP_ORIGIN: ORIGIN,
+        ARTIFACTS: {
+          create: createMock,
+          get: vi.fn(async () => ({
+            createToken: vi.fn(async () => ({
+              id: "tok_read_shallow",
+              plaintext: "tok_readonly_shallow",
+              scope: "read" as const,
+              expiresAt: "2027-01-01T00:00:00Z",
+            })),
+            revokeToken: vi.fn(async () => true),
+          })),
+        } as unknown as Artifacts,
+      };
+      const res = await worker.fetch(
+        new Request(`${ORIGIN}/api/threads/thr_art/export-git/prepare`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            files: [
+              { path: "README.md", content: "# Root" },
+              { path: "notes/week1/summary.md", content: "## Week 1" },
+            ],
+          }),
+        }),
+        env,
+      );
+      expect(res.status).toBe(200);
+      expect(createMock).toHaveBeenCalledTimes(1);
+    } finally {
+      harness.close();
+    }
+  });
 });

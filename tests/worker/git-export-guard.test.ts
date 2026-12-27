@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   canExportGit,
   computeCanonicalExportHash,
+  MAX_PATH_DEPTH,
+  MAX_PATH_LENGTH,
+  MAX_TOTAL_DIRECTORIES,
   validateExportFiles,
 } from "../../src/worker/git-export-guard.js";
 
@@ -110,5 +113,67 @@ describe("git-export-guard", () => {
       statusCode: 200,
       responseCode: "OK",
     });
+  });
+
+  it("enforces MAX_PATH_LENGTH, MAX_PATH_DEPTH, MAX_TOTAL_DIRECTORIES, and file/dir prefix collisions", () => {
+    expect(MAX_PATH_LENGTH).toBe(256);
+    expect(MAX_PATH_DEPTH).toBe(8);
+    expect(MAX_TOTAL_DIRECTORIES).toBe(32);
+
+    const exactLengthPath = `${"a".repeat(MAX_PATH_LENGTH - 3)}.md`;
+    expect(exactLengthPath.length).toBe(MAX_PATH_LENGTH);
+    expect(validateExportFiles([{ path: exactLengthPath, content: "ok" }]).ok).toBe(true);
+
+    const tooLongPath = `${"a".repeat(MAX_PATH_LENGTH - 2)}.md`;
+    expect(tooLongPath.length).toBe(MAX_PATH_LENGTH + 1);
+    const longRes = validateExportFiles([{ path: tooLongPath, content: "ok" }]);
+    expect(longRes.ok).toBe(false);
+    expect(longRes.responseCode).toBe("INVALID_EXPORT_PATH");
+
+    const maxDepthPath = `${"d/".repeat(MAX_PATH_DEPTH - 1)}note.md`;
+    expect(validateExportFiles([{ path: maxDepthPath, content: "ok" }]).ok).toBe(true);
+
+    const tooDeepPath = `${"d/".repeat(MAX_PATH_DEPTH)}note.md`;
+    const deepRes = validateExportFiles([{ path: tooDeepPath, content: "ok" }]);
+    expect(deepRes.ok).toBe(false);
+    expect(deepRes.responseCode).toBe("INVALID_EXPORT_PATH");
+
+    const extremeDeepRes = validateExportFiles([
+      { path: `${"a/".repeat(15_000)}note.md`, content: "hello" },
+    ]);
+    expect(extremeDeepRes.ok).toBe(false);
+    expect(extremeDeepRes.responseCode).toBe("INVALID_EXPORT_PATH");
+
+    // 16 files x 2 unique directories each = 32 unique directories (allowed).
+    const exactDirsFiles = Array.from({ length: 16 }, (_, idx) => ({
+      path: `g${idx}/sub/note.md`,
+      content: `file ${idx}`,
+    }));
+    expect(validateExportFiles(exactDirsFiles).ok).toBe(true);
+
+    // 11 files x 3 unique directories each = 33 unique directories (rejected).
+    const tooManyDirsFiles = Array.from({ length: 11 }, (_, idx) => ({
+      path: `g${idx}/a/b/note.md`,
+      content: `file ${idx}`,
+    }));
+    const dirsRes = validateExportFiles(tooManyDirsFiles);
+    expect(dirsRes.ok).toBe(false);
+    expect(dirsRes.responseCode).toBe("INVALID_EXPORT_PATH");
+
+    // File followed by directory of the same prefix.
+    const fileThenDir = validateExportFiles([
+      { path: "notes.md", content: "top" },
+      { path: "notes.md/child.md", content: "nested" },
+    ]);
+    expect(fileThenDir.ok).toBe(false);
+    expect(fileThenDir.responseCode).toBe("INVALID_EXPORT_PATH");
+
+    // Directory followed by file of the same prefix.
+    const dirThenFile = validateExportFiles([
+      { path: "notes.md/child.md", content: "nested" },
+      { path: "notes.md", content: "top" },
+    ]);
+    expect(dirThenFile.ok).toBe(false);
+    expect(dirThenFile.responseCode).toBe("INVALID_EXPORT_PATH");
   });
 });
