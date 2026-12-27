@@ -6,7 +6,11 @@ import {
   filterChatModels,
   parseModelsResponse,
 } from "../../src/worker/providers/ai/openai-compat.js";
-import { routeDecision } from "../../src/worker/providers/ai/sarvam-prism.js";
+import {
+  buildPrismSystemOneUrl,
+  classifyTurnWithPrism,
+  routeDecision,
+} from "../../src/worker/providers/ai/sarvam-prism.js";
 import { synthesizeSpeech } from "../../src/worker/providers/ai/bulbul.js";
 
 describe("openai-compat adapter", () => {
@@ -170,6 +174,67 @@ describe("sarvam-prism adapter", () => {
     );
     expect(result.route).toBe("diagnose");
     expect(result.confidence).toBeCloseTo(0.91);
+  });
+
+  it("calls Sarvam Prism /v2/systemone with typed choice/noul questions and parses calibrated probabilities", async () => {
+    expect(buildPrismSystemOneUrl("https://api.sarvam.ai/v2")).toBe(
+      "https://api.sarvam.ai/v2/systemone",
+    );
+    expect(buildPrismSystemOneUrl("https://api.sarvam.ai")).toBe(
+      "https://api.sarvam.ai/v2/systemone",
+    );
+
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (url, init) => {
+      expect(String(url)).toBe("https://api.sarvam.ai/v2/systemone");
+      const headers = new Headers(init?.headers);
+      expect(headers.get("api-subscription-key")).toBe("prism-test-key");
+      const body = JSON.parse(String(init?.body)) as {
+        model: string;
+        state: string;
+        questions: { route: { type: string }; off_topic: { type: string } };
+      };
+      expect(body.model).toBe("sarvam-prism");
+      expect(body.state).toContain("Tokens Explained");
+      expect(body.questions.route.type).toBe("choice");
+      expect(body.questions.off_topic.type).toBe("noul");
+
+      return new Response(
+        JSON.stringify({
+          model: "sarvam-prism",
+          answers: {
+            route: {
+              choice: "detour",
+              probabilities: { on_topic: 0.08, detour: 0.87, clarify: 0.05 },
+              top_option: "detour",
+              confidence: 0.87,
+            },
+            off_topic: {
+              noul: 0.91,
+              probabilities: { yes: 0.91, no: 0.09 },
+              top_option: "yes",
+              confidence: 0.91,
+            },
+          },
+          usage: { input_tokens: 38, output_tokens: 0 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const res = await classifyTurnWithPrism(
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "prism-test-key" },
+      {
+        topicTitle: "Tokens Explained",
+        activeNodeContext: "checkpoint: Subwords",
+        message: "Why is the sky blue?",
+      },
+      fetchMock,
+    );
+    expect(res.model).toBe("sarvam-prism");
+    expect(res.route).toBe("detour");
+    expect(res.confidence).toBeCloseTo(0.87);
+    expect(res.offTopicProb).toBeCloseTo(0.91);
+    expect(res.usage.inputTokens).toBe(38);
   });
 });
 

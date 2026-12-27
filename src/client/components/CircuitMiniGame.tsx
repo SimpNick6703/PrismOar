@@ -65,22 +65,35 @@ class MiniGameErrorBoundary extends Component<
   }
 }
 
+export interface CircuitMiniGameProps {
+  readonly defaultOpenOnDesktop?: boolean;
+}
+
 /**
  * Optional 100% client-side AI-only 3x3 adjacent alignment duel.
- * Renders the trigger inline inside the footer row and lazily loads the
- * popover panel opening above it on first click so it never overlaps content.
+ * Mounts inside the Overview right rail (auto-expanding on wide desktop
+ * viewports when `defaultOpenOnDesktop` is set) and lazily loads on open.
  *
  * Example:
  * ```tsx
- * <CircuitMiniGame />
+ * <CircuitMiniGame defaultOpenOnDesktop />
  * ```
  */
-export function CircuitMiniGame(): ReactElement {
+export function CircuitMiniGame({
+  defaultOpenOnDesktop = false,
+}: CircuitMiniGameProps = {}): ReactElement {
   const [open, setOpen] = useState(false);
   const [hasOpened, setHasOpened] = useState(false);
   const launcherRef = useRef<HTMLButtonElement | null>(null);
   const hasInteractedRef = useRef(false);
   const returnFocusRef = useRef(false);
+
+  useEffect(() => {
+    if (defaultOpenOnDesktop && typeof window !== "undefined" && window.innerWidth >= 1220) {
+      setHasOpened(true);
+      setOpen(true);
+    }
+  }, [defaultOpenOnDesktop]);
 
   useEffect(() => {
     if (!hasInteractedRef.current) {

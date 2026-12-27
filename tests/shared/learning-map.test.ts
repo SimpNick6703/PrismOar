@@ -135,6 +135,17 @@ describe("dynamic learning-map builder", () => {
     expect(detours[1]?.lane).toBe(detours[0]?.lane);
     expect(detours[1]?.depth).toBeGreaterThan(detours[0]?.depth ?? 0);
   });
+
+  it("respects explicit offTopic overrides from Sarvam Prism over token heuristics", () => {
+    const map = buildLearningMap("Tokens Explained", [
+      { role: "assistant", text: "## Tokenization\nSplitting text into tokens." },
+      { role: "user", text: "Wait tokens actually remind me of laundry coins", offTopic: true },
+      { role: "user", text: "Completely abstract question", offTopic: false },
+    ]);
+    const detours = map.nodes.filter((n) => n.kind === "detour");
+    expect(detours).toHaveLength(1);
+    expect(detours[0]?.label).toContain("Wait tokens");
+  });
 });
 
 describe("starter cartridge learning-map converter", () => {

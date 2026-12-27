@@ -34,13 +34,17 @@ import {
 
 export interface AdminConsoleProps {
   readonly providers?: readonly AuthProviderInfo[];
+  readonly onOpenDiffViewer?: () => void;
 }
 
 /**
  * Admin Console wired to server-protected /api/admin/* endpoints.
  * Automatically receives 403 when previewing in "View As User" mode.
  */
-export function AdminConsole({ providers = [] }: AdminConsoleProps = {}): ReactElement {
+export function AdminConsole({
+  providers = [],
+  onOpenDiffViewer,
+}: AdminConsoleProps = {}): ReactElement {
   const [tab, setTab] = useState<AdminTab>("prompts");
   const [status, setStatus] = useState<string | null>(null);
   const [prompts, setPrompts] = useState<readonly PromptRow[]>([]);
@@ -291,6 +295,7 @@ export function AdminConsole({ providers = [] }: AdminConsoleProps = {}): ReactE
           onDraftChange={setDraftMd}
           onChangeSummaryChange={setChangeSummary}
           onPublish={(e) => void handlePublishPrompt(e)}
+          {...(onOpenDiffViewer !== undefined ? { onOpenDiffViewer } : {})}
         />
       )}
 

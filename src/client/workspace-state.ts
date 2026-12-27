@@ -4,11 +4,20 @@ export interface WorkspaceModelItem {
   readonly contextLength?: number | undefined;
 }
 
+export interface PrismDecisionSummary {
+  readonly model: string;
+  readonly route: "on_topic" | "detour" | "clarify";
+  readonly confidence: number;
+  readonly offTopicProb: number;
+}
+
 export interface WorkspaceMessage {
   readonly id: string;
   readonly role: "user" | "system" | "assistant";
   readonly text: string;
   readonly createdAtMs: number;
+  readonly offTopic?: boolean | undefined;
+  readonly prismDecision?: PrismDecisionSummary | undefined;
 }
 
 export interface ModelSelectionResolution {

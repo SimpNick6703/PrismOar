@@ -23,6 +23,7 @@ import {
   type ActivePromptRow,
 } from "../../prompts.js";
 import { createChatCompletion } from "../../providers/ai/openai-compat.js";
+import { classifyTurnWithPrism, type PrismTurnDecision } from "../../providers/ai/sarvam-prism.js";
 import { DEFAULT_TITLE_PROMPT_MD, generateThreadTitle } from "../../titles.js";
 import {
   THIRTY_DAYS_MS,
@@ -286,14 +287,49 @@ export function registerWorkspaceTurnRoutes(
                 )
               : null;
 
-          const [completionSettled, titleSettled] = await Promise.allSettled([
+          const prismBaseUrl = c.env.PRISM_BASE_URL?.trim() ?? "";
+          const prismPromise =
+            prismBaseUrl.length > 0 && precheckCount >= 1
+              ? classifyTurnWithPrism(
+                  { baseUrl: prismBaseUrl, apiKey: creds.apiKey },
+                  {
+                    topicTitle: thread.title,
+                    activeNodeContext,
+                    message: messageText,
+                  },
+                )
+              : null;
+
+          const [completionSettled, titleSettled, prismSettled] = await Promise.allSettled([
             completionPromise,
             titlePromise ?? Promise.resolve(null),
+            prismPromise ?? Promise.resolve(null),
           ]);
           if (completionSettled.status === "rejected") {
             throw completionSettled.reason;
           }
           const completion = completionSettled.value;
+
+          let decision: PrismTurnDecision | null = null;
+          if (prismSettled.status === "fulfilled" && prismSettled.value !== null) {
+            const p = prismSettled.value;
+            decision = {
+              model: p.model,
+              route: p.route,
+              confidence: p.confidence,
+              probabilities: p.probabilities,
+              offTopicProb: p.offTopicProb,
+            };
+            if (Number.isFinite(p.usage.inputTokens)) {
+              auxiliaryTokensUsed += Math.max(0, p.usage.inputTokens);
+            }
+          } else if (prismSettled.status === "rejected") {
+            const pErr = prismSettled.reason;
+            setDebugInfo(c, {
+              prismFallback: true,
+              prismErrorName: pErr instanceof Error ? pErr.name : "UnknownError",
+            });
+          }
 
           const assistantMsgId = `msg_${crypto.randomUUID()}`;
           let updatedTitle = thread.title;
@@ -396,6 +432,7 @@ export function registerWorkspaceTurnRoutes(
               model: completion.model,
               usage: completion.usage,
               credentialSource: creds.source,
+              decision,
             },
             message: "Turn completed.",
           });

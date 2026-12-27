@@ -87,7 +87,17 @@ const MessageList = memo(function MessageList({
         return (
           <div key={msg.id} className={`msg-item ${msg.role}`}>
             <div className="msg-meta">
-              <span>{msg.role === "user" ? "you" : "prismoar"}</span>
+              <span>
+                {msg.role === "user" ? "you" : "prismoar"}
+                {msg.role === "assistant" && msg.prismDecision !== undefined && (
+                  <span
+                    className={`ws-prism-badge${msg.prismDecision.route === "detour" ? " is-detour" : ""}`}
+                    title={`Sarvam Prism (${msg.prismDecision.model}) · off-topic ${Math.round(msg.prismDecision.offTopicProb * 100)}%`}
+                  >
+                    Prism: {msg.prismDecision.route} {Math.round(msg.prismDecision.confidence * 100)}%
+                  </span>
+                )}
+              </span>
               <span className="ws-msg-actions">
                 {signedIn && msg.role === "assistant" && (
                   <button

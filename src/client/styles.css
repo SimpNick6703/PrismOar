@@ -2038,13 +2038,39 @@ a {
 .duel-trigger {
   border-color: var(--teal);
   color: var(--teal);
-  background: rgba(115, 154, 130, 0.09);
-  font-weight: 500;
+  background: rgba(115, 154, 130, 0.14);
+  font-weight: 600;
+  padding: 6px 14px;
+  box-shadow: 0 0 0 1px rgba(115, 154, 130, 0.2);
 }
 
 .duel-trigger:hover {
   border-color: var(--teal);
-  background: rgba(115, 154, 130, 0.17);
+  background: rgba(115, 154, 130, 0.24);
+}
+
+.overview-duel-rail .minigame-card {
+  border-color: var(--teal);
+  box-shadow: var(--shadow), 0 0 0 1px rgba(115, 154, 130, 0.22);
+}
+
+.ws-prism-badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--teal);
+  background: rgba(115, 154, 130, 0.12);
+  color: var(--teal);
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  font-weight: 500;
+}
+
+.ws-prism-badge.is-detour {
+  border-color: var(--amber);
+  background: var(--change-soft);
+  color: var(--amber);
 }
 
 .footer {

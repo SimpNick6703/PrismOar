@@ -417,7 +417,7 @@ export function App(): ReactElement {
               onSignInClick={() => setAuthMenuOpen(true)}
             />
             <aside className="overview-duel-rail" aria-label="Optional mini-game">
-              <CircuitMiniGame />
+              <CircuitMiniGame defaultOpenOnDesktop />
             </aside>
           </div>
         )}
@@ -490,7 +490,10 @@ export function App(): ReactElement {
                 </section>
               )}
               {route === "admin" && me?.effectiveRole === "admin" && (
-                <AdminConsole providers={providers} />
+                <AdminConsole
+                  providers={providers}
+                  onOpenDiffViewer={() => navigate("diff")}
+                />
               )}
               {route === "admin" && me?.effectiveRole !== "admin" && (
                 <section className="legal-card">
