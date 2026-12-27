@@ -102,9 +102,10 @@ export function CircuitMiniGame(): ReactElement {
       <button
         ref={launcherRef}
         type="button"
-        className="btn btn-sm"
+        className="btn btn-sm duel-trigger"
         aria-expanded={open}
         aria-controls="board-duel-panel"
+        title="Play a quick local 3x3 duel vs AI"
         onClick={() => {
           hasInteractedRef.current = true;
           setHasOpened(true);

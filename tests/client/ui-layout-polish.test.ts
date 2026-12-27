@@ -5,13 +5,16 @@ import { App } from "../../src/client/App.js";
 import { AppHeader } from "../../src/client/app/AppHeader.js";
 import { BlueprintLanding } from "../../src/client/components/BlueprintLanding.js";
 import { SettingsView } from "../../src/client/components/SettingsView.js";
+import { ChatPane } from "../../src/client/components/workspace/ChatPane.js";
 import { LearningMapSvgContent } from "../../src/client/components/workspace/LearningMapSvgContent.js";
 import {
   computeMapLayout,
   MAP_NODE_WIDTH,
   wrapNodeLabel,
 } from "../../src/client/components/workspace/parsers.js";
+import { ThreadSidebar } from "../../src/client/components/workspace/ThreadSidebar.js";
 import { WorkspaceToolbar } from "../../src/client/components/workspace/WorkspaceToolbar.js";
+import { WorkspaceView } from "../../src/client/components/WorkspaceView.js";
 import { buildStarterLearningMap } from "../../src/shared/learning-map.js";
 
 describe("learning map wrapping and edge-label collision prevention", () => {
@@ -181,9 +184,77 @@ describe("header, footer, settings, overview, and toolbar polish", () => {
     expect(footerHtml).toContain(">Privacy<");
     expect(footerHtml).toContain(">Terms<");
     expect(footerHtml).toContain("health-pill");
-    expect(footerHtml).toContain(">Board Duel<");
-    expect(footerHtml).not.toContain("minigame-dock");
+    expect(footerHtml).not.toContain(">Board Duel<");
+    expect(appHtml).toContain('class="overview-duel-rail"');
+    expect(appHtml).toContain(">Board Duel<");
+    expect(appHtml).not.toContain("minigame-dock");
     expect(appHtml).not.toContain("style=");
+  });
+
+  it("moves pane collapse buttons into ThreadSidebar/ChatPane headers, adds height cycling, and hides Starter Notes when signed in", () => {
+    const sidebarHtml = renderToStaticMarkup(
+      createElement(ThreadSidebar, {
+        signedIn: true,
+        threads: [],
+        activeThreadId: null,
+        starters: [],
+        activeTopicTitle: "Tokens",
+        searchNote: null,
+        exportStatus: null,
+        renaming: false,
+        renameError: null,
+        onNewThread: async () => {},
+        onOpenThread: async () => {},
+        onRenameThread: async () => true,
+        onSwitchStarter: () => {},
+        onSearchTranscript: async () => {},
+        onCollapse: () => {},
+      }),
+    );
+    expect(sidebarHtml).toContain('aria-label="Hide threads sidebar"');
+
+    const chatHtml = renderToStaticMarkup(
+      createElement(ChatPane, {
+        lastRequestId: null,
+        activeTopicTitle: "Tokens",
+        signedIn: true,
+        messages: [],
+        sending: false,
+        prefillRequest: null,
+        onSubmitMessage: async () => true,
+        onCollapse: () => {},
+      }),
+    );
+    expect(chatHtml).toContain("ws-chat-height-md");
+    expect(chatHtml).toContain("Cycle conversation height");
+    expect(chatHtml).toContain('aria-label="Hide conversation pane"');
+
+    const signedInWorkspace = renderToStaticMarkup(
+      createElement(WorkspaceView, {
+        starters: [
+          {
+            id: "s1",
+            title: "Outage Lab",
+            mode: "diagnose",
+            graph: { nodes: [{ id: "n1", label: "Start", kind: "start" }], edges: [] },
+            files: [{ path: "nodes/n1.md", content: "# Note" }],
+          },
+        ],
+        activeBundle: {
+          id: "s1",
+          title: "Outage Lab",
+          mode: "diagnose",
+          graph: { nodes: [{ id: "n1", label: "Start", kind: "start" }], edges: [] },
+          files: [{ path: "nodes/n1.md", content: "# Note" }],
+        },
+        onSelectBundle: () => {},
+        signedIn: true,
+      }),
+    );
+    expect(signedInWorkspace).not.toContain("Starter Notes &amp; Files");
+    expect(signedInWorkspace).not.toContain("Hide Threads");
+    expect(signedInWorkspace).not.toContain("Hide Chat");
+    expect(signedInWorkspace).not.toContain("style=");
   });
 
   it("groups Export JSON, Import JSON, and Git Snapshot inside Export / Sync menu with disabled hint", () => {

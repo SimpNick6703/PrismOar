@@ -867,6 +867,7 @@ export function WorkspaceView({
             onDeleteThread={handleDeleteThread}
             onSwitchStarter={handleSwitchStarter}
             onSearchTranscript={handleSearchTranscript}
+            onCollapse={() => setLeftCollapsed(true)}
           />
         )}
 
@@ -885,14 +886,16 @@ export function WorkspaceView({
               onSelectNode={handleSelectMapNode}
               viewResetKey={viewResetKey}
             />
-            <StarterNotesPanel
-              files={activeBundle.files}
-              open={starterFilesOpen}
-              selectedNodeId={selectedNodeId}
-              activeStarterFile={activeStarterFile}
-              onToggleOpen={() => setStarterFilesOpen((prev) => !prev)}
-              onSelectFilePath={setSelectedFilePath}
-            />
+            {!signedIn && usingStarterPreview && (
+              <StarterNotesPanel
+                files={activeBundle.files}
+                open={starterFilesOpen}
+                selectedNodeId={selectedNodeId}
+                activeStarterFile={activeStarterFile}
+                onToggleOpen={() => setStarterFilesOpen((prev) => !prev)}
+                onSelectFilePath={setSelectedFilePath}
+              />
+            )}
           </div>
 
           {!chatCollapsed && (
@@ -906,6 +909,7 @@ export function WorkspaceView({
               sending={sending}
               prefillRequest={prefillRequest}
               onSubmitMessage={handleSubmitMessage}
+              onCollapse={() => setChatCollapsed(true)}
             />
           )}
         </div>
