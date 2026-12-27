@@ -1,12 +1,12 @@
 import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope } from "../../../shared/api-envelope.js";
-import { asTrimmedString, parseRecord } from "../../../shared/runtime-guards.js";
+import { asTrimmedString } from "../../../shared/runtime-guards.js";
 import { writeAuditLog } from "../../audit.js";
 import { sha256Hex } from "../../crypto.js";
 import type { AppEnv } from "../../env.js";
 import {
   jsonResponse,
-  readBoundedJson,
+  readBoundedJsonRecord,
   requireAdmin,
   requireCsrf,
   type AppContext,
@@ -117,11 +117,11 @@ export function registerAdminPromptRoutes(
       return csrfErr;
     }
     const slug = c.req.param("slug") ?? "";
-    const parsed = await readBoundedJson(c, 128 * 1024);
+    const parsed = await readBoundedJsonRecord(c, 128 * 1024);
     if (!parsed.ok) {
       return parsed.response;
     }
-    const body = parseRecord(parsed.data);
+    const body = parsed.data;
     const contentMd = typeof body?.["contentMd"] === "string" ? body["contentMd"] : "";
     const changeSummary = asTrimmedString(body?.["changeSummary"]) || "Updated prompt version";
     const publish = body?.["publish"] !== false;
@@ -136,6 +136,22 @@ export function registerAdminPromptRoutes(
             contentMd.length > 64_000
               ? "contentMd must not exceed 64000 characters."
               : "contentMd is required.",
+          retryable: false,
+        }),
+      );
+    }
+    const existingPrompt = await auth.db
+      .prepare(`SELECT slug FROM prompts WHERE slug = ?1 LIMIT 1`)
+      .bind(slug)
+      .first<{ slug: string }>();
+    if (existingPrompt === null) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 404,
+          responseCode: "PROMPT_NOT_FOUND",
+          message: "Prompt not found.",
           retryable: false,
         }),
       );

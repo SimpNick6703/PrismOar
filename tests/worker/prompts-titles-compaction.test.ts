@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it, vi } from "vitest";
 import { fetchActivePrompts, renderPromptTemplate } from "../../src/worker/prompts.js";
 import {
@@ -8,6 +11,7 @@ import {
   sanitizeTitle,
 } from "../../src/worker/titles.js";
 import {
+  COMPACTION_PRECHECK_SQL,
   buildThreadScopedFtsQuery,
   computeCompactionThreshold,
   estimateTokens,
@@ -393,5 +397,141 @@ describe("compaction helpers", () => {
     const emptyHits = await searchTranscriptFts(mockDb, "thr_abc-123", "   ", 10);
     expect(emptyHits).toEqual([]);
     expect(recorded).toHaveLength(1);
+  });
+
+  it("skips COMPACTION_PRECHECK_SQL when valid precheck totals are supplied to runCompactionIfNeeded", async () => {
+    const executedSql: string[] = [];
+    const mockDb = {
+      prepare(sql: string) {
+        const stmt = {
+          bind() {
+            return stmt;
+          },
+          async first<T>() {
+            executedSql.push(sql);
+            return { cnt: 10, total_tokens: 120_000 } as T;
+          },
+          async all<T>() {
+            executedSql.push(sql);
+            return {
+              results: [
+                {
+                  id: "msg_1",
+                  role: "user",
+                  content_text: "hello",
+                  token_estimate: 50_000,
+                  created_at: 1_700_000_000_000,
+                },
+              ] as unknown as T[],
+            };
+          },
+        };
+        return stmt;
+      },
+      async batch(stmts: D1PreparedStatement[]) {
+        return stmts.map(() => ({ success: true, results: [], meta: {} }));
+      },
+    } as unknown as D1Database;
+
+    const mockFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          model: "sarvam-105b",
+          choices: [{ message: { content: "Summary." }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 50, completion_tokens: 10, total_tokens: 60 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const res = await runCompactionIfNeeded(
+      mockDb,
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "test-key" },
+      "sarvam-105b",
+      128_000,
+      "thr_precheck",
+      "Summarize:\n{{transcript_chunk}}",
+      1_700_000_000_000,
+      mockFetch,
+      { messageCount: 10, totalTokens: 120_000 },
+    );
+
+    expect(res.compacted).toBe(true);
+    expect(executedSql).toHaveLength(1);
+    expect(executedSql[0]).not.toContain("COUNT(*)");
+    expect(executedSql[0]).toContain("SELECT id, role, content_text, token_estimate, created_at");
+  });
+
+  it("uses idx_messages_thread_uncompacted with zero TEMP B-TREE on all uncompacted message queries", () => {
+    const sqlite = new DatabaseSync(":memory:");
+    try {
+      const migrations = [
+        "migrations/0001_init.sql",
+        "migrations/0002_seed_config.sql",
+        "migrations/0003_fts5_external_content_and_indexes.sql",
+        "migrations/0004_doc_intel_jobs.sql",
+        "migrations/0005_messages_uncompacted_partial_index.sql",
+      ];
+      for (const file of migrations) {
+        sqlite.exec(readFileSync(resolve(process.cwd(), file), "utf8"));
+      }
+
+      const explain = (sql: string, params: ReadonlyArray<string | number>): string => {
+        const rows = sqlite
+          .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+          .all(...params) as Array<{ detail: string }>;
+        return rows.map((r) => r.detail).join(" | ");
+      };
+
+      const queries: ReadonlyArray<{
+        readonly name: string;
+        readonly sql: string;
+        readonly params: ReadonlyArray<string | number>;
+      }> = [
+        { name: "precheck", sql: COMPACTION_PRECHECK_SQL, params: ["thr_1"] },
+        {
+          name: "recentMessages",
+          sql: `SELECT role, content_text FROM messages
+                WHERE thread_id = ?1 AND compaction_id IS NULL
+                ORDER BY created_at ASC, id ASC LIMIT 40`,
+          params: ["thr_1"],
+        },
+        {
+          name: "compactionSelect",
+          sql: `SELECT id, role, content_text, token_estimate, created_at
+                FROM messages
+                WHERE thread_id = ?1 AND compaction_id IS NULL
+                ORDER BY created_at ASC, id ASC LIMIT ?2`,
+          params: ["thr_1", 50],
+        },
+        {
+          name: "compactionUpdate",
+          sql: `UPDATE messages
+                SET compaction_id = ?1
+                WHERE thread_id = ?2
+                  AND compaction_id IS NULL
+                  AND (created_at < ?3 OR (created_at = ?3 AND id <= ?4))`,
+          params: ["cmp_1", "thr_1", 1_700_000_000_000, "msg_50"],
+        },
+      ];
+
+      for (const q of queries) {
+        const plan = explain(q.sql, q.params);
+        expect(plan, q.name).toContain("USING INDEX idx_messages_thread_uncompacted");
+        expect(plan, q.name).not.toContain("USE TEMP B-TREE");
+      }
+
+      // Regression check: dropping the partial index reintroduces a non-partial plan/temp sort.
+      sqlite.exec("DROP INDEX idx_messages_thread_uncompacted;");
+      const droppedPlan = explain(
+        `SELECT role, content_text FROM messages
+         WHERE thread_id = ?1 AND compaction_id IS NULL
+         ORDER BY created_at ASC, id ASC LIMIT 40`,
+        ["thr_1"],
+      );
+      expect(droppedPlan).not.toContain("idx_messages_thread_uncompacted");
+    } finally {
+      sqlite.close();
+    }
   });
 });

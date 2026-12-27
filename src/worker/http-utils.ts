@@ -1,5 +1,6 @@
 import type { Context } from "hono";
 import { errorEnvelope, type ApiEnvelope } from "../shared/api-envelope.js";
+import { parseRecord } from "../shared/runtime-guards.js";
 import { loadSession, verifyCsrfAndOrigin, type SessionInfo } from "./auth.js";
 import type { AppEnv } from "./env.js";
 export {
@@ -82,6 +83,15 @@ export function applySecurityHeaders(headers: Headers, requestId: string): void 
   headers.set("Content-Security-Policy", DEFAULT_CSP_HEADER);
 }
 
+const responseCodeMap = new WeakMap<Response, string>();
+
+/**
+ * Returns the tracked ApiEnvelope responseCode attached to a Response created by jsonResponse.
+ */
+export function getResponseCode(response: Response): string | undefined {
+  return responseCodeMap.get(response);
+}
+
 /**
  * Serializes an ApiEnvelope with JSON Content-Type and optional extra headers.
  * Baseline security headers are applied once by global middleware.
@@ -99,10 +109,14 @@ export function jsonResponse<TData>(
       headers.set(name, value);
     }
   }
-  return new Response(JSON.stringify(payload), {
+  const response = new Response(JSON.stringify(payload), {
     status: payload.statusCode,
     headers,
   });
+  if (payload.responseCode.length > 0) {
+    responseCodeMap.set(response, payload.responseCode);
+  }
+  return response;
 }
 
 /**
@@ -291,10 +305,10 @@ export async function readBoundedText(
  * Rejects with HTTP 413 PAYLOAD_TOO_LARGE when Content-Length or streamed bytes exceed maxBytes.
  * Returns { ok: true, data: null } for empty or malformed JSON so route validators keep 400 behavior.
  */
-export async function readBoundedJson<T = Record<string, unknown>>(
+export async function readBoundedJson(
   c: AppContext,
   maxBytes: number,
-): Promise<BoundedJsonResult<T>> {
+): Promise<BoundedJsonResult<unknown>> {
   const bounded = await readBoundedText(c, maxBytes);
   if (!bounded.ok) {
     return bounded;
@@ -303,10 +317,25 @@ export async function readBoundedJson<T = Record<string, unknown>>(
     return { ok: true, data: null };
   }
   try {
-    return { ok: true, data: JSON.parse(bounded.text) as T };
+    return { ok: true, data: JSON.parse(bounded.text) as unknown };
   } catch {
     return { ok: true, data: null };
   }
+}
+
+/**
+ * Reads and parses a JSON object request body while enforcing a strict byte limit.
+ * Returns { ok: true, data: null } for empty, malformed, array, or primitive JSON payloads.
+ */
+export async function readBoundedJsonRecord(
+  c: AppContext,
+  maxBytes: number,
+): Promise<BoundedJsonResult<Record<string, unknown>>> {
+  const parsed = await readBoundedJson(c, maxBytes);
+  if (!parsed.ok) {
+    return parsed;
+  }
+  return { ok: true, data: parseRecord(parsed.data) };
 }
 
 /**

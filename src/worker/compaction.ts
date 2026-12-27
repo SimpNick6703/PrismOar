@@ -162,6 +162,11 @@ export const COMPACTION_PRECHECK_SQL = `SELECT COUNT(*) AS cnt,
 FROM messages
 WHERE thread_id = ?1 AND compaction_id IS NULL`;
 
+export interface CompactionPrecheck {
+  readonly messageCount: number;
+  readonly totalTokens: number;
+}
+
 /**
  * Compacts older uncompacted messages using the currently selected model when triggered on send.
  */
@@ -174,14 +179,25 @@ export async function runCompactionIfNeeded(
   promptTemplateMd: string,
   nowMs = Date.now(),
   fetchImpl: typeof fetch = fetch,
+  precheck?: CompactionPrecheck,
 ): Promise<CompactionResult> {
-  const agg = await db
-    .prepare(COMPACTION_PRECHECK_SQL)
-    .bind(threadId)
-    .first<CompactionAggregateRow>();
-
-  const messageCount = Number(agg?.cnt ?? 0);
-  const totalTokens = Number(agg?.total_tokens ?? 0);
+  let messageCount: number;
+  let totalTokens: number;
+  if (
+    precheck !== undefined &&
+    Number.isFinite(precheck.messageCount) &&
+    Number.isFinite(precheck.totalTokens)
+  ) {
+    messageCount = precheck.messageCount;
+    totalTokens = precheck.totalTokens;
+  } else {
+    const agg = await db
+      .prepare(COMPACTION_PRECHECK_SQL)
+      .bind(threadId)
+      .first<CompactionAggregateRow>();
+    messageCount = Number(agg?.cnt ?? 0);
+    totalTokens = Number(agg?.total_tokens ?? 0);
+  }
 
   if (messageCount < 4 || !shouldCompactOnPromptSend(totalTokens, contextLength)) {
     return {

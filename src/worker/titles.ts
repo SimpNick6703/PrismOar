@@ -83,6 +83,23 @@ export function buildFallbackTitle(firstMessage: string): string {
 }
 
 /**
+ * Accumulates ChatUsage token counts across title generation attempts.
+ */
+export function mergeChatUsage(
+  existing: ChatUsage | undefined,
+  next: ChatUsage,
+): ChatUsage {
+  if (existing === undefined) {
+    return next;
+  }
+  return {
+    promptTokens: existing.promptTokens + next.promptTokens,
+    completionTokens: existing.completionTokens + next.completionTokens,
+    totalTokens: existing.totalTokens + next.totalTokens,
+  };
+}
+
+/**
  * Generates a one-shot thread title using low reasoning effort with deterministic fallback.
  *
  * Example:
@@ -125,7 +142,7 @@ export async function generateThreadTitle(
         },
         fetchImpl,
       );
-      usage = completion.usage;
+      usage = mergeChatUsage(usage, completion.usage);
       const title = sanitizeTitle(completion.content);
       if (title.length > 0) {
         return { title, source: "auto", usage };

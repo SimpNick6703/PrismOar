@@ -1,8 +1,29 @@
 import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope } from "../../shared/api-envelope.js";
+import { parseRecord, parseString } from "../../shared/runtime-guards.js";
 import { loadSession, verifyCsrfAndOrigin } from "../auth.js";
+import { readBatchRows } from "../d1-rows.js";
 import type { AppEnv } from "../env.js";
 import { jsonResponse, type AppContext, type AppVariables } from "../http-utils.js";
+
+function parseIdentityRow(
+  value: unknown,
+): { readonly provider: string; readonly provider_user_id: string } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const provider = parseString(rec["provider"]);
+  const providerUserId = parseString(rec["provider_user_id"]);
+  if (provider === null || providerUserId === null) return null;
+  return { provider, provider_user_id: providerUserId };
+}
+
+function parseSettingValueRow(value: unknown): { readonly value_json: string } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const valueJson = parseString(rec["value_json"]);
+  if (valueJson === null) return null;
+  return { value_json: valueJson };
+}
 
 async function requireActualAdminWithCsrf(
   c: AppContext,
@@ -120,13 +141,8 @@ export function registerSessionRoutes(
       ),
     ]);
 
-    const identityRows = (identitiesBatch?.results ?? []) as ReadonlyArray<{
-      provider: string;
-      provider_user_id: string;
-    }>;
-    const auditRows = (auditSettingBatch?.results ?? []) as ReadonlyArray<{
-      value_json: string;
-    }>;
+    const identityRows = readBatchRows(identitiesBatch, parseIdentityRow);
+    const auditRows = readBatchRows(auditSettingBatch, parseSettingValueRow);
     const auditSetting = auditRows[0] ?? null;
 
     return jsonResponse(

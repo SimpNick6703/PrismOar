@@ -134,8 +134,11 @@ function appendOpsAsRows(
 
     const paired = Math.min(removedIndices.length, addedIndices.length);
     for (let k = 0; k < paired; k += 1) {
-      const lIdx = removedIndices[k]!;
-      const rIdx = addedIndices[k]!;
+      const lIdx = removedIndices[k];
+      const rIdx = addedIndices[k];
+      if (lIdx === undefined || rIdx === undefined) {
+        continue;
+      }
       changedCount += 1;
       rows.push({
         kind: "change",
@@ -146,7 +149,10 @@ function appendOpsAsRows(
       });
     }
     for (let k = paired; k < removedIndices.length; k += 1) {
-      const lIdx = removedIndices[k]!;
+      const lIdx = removedIndices[k];
+      if (lIdx === undefined) {
+        continue;
+      }
       changedCount += 1;
       rows.push({
         kind: "remove",
@@ -157,7 +163,10 @@ function appendOpsAsRows(
       });
     }
     for (let k = paired; k < addedIndices.length; k += 1) {
-      const rIdx = addedIndices[k]!;
+      const rIdx = addedIndices[k];
+      if (rIdx === undefined) {
+        continue;
+      }
       changedCount += 1;
       rows.push({
         kind: "add",
@@ -213,7 +222,10 @@ function tryBoundedMyersDiff(
         let bx = midM;
         let by = midN;
         for (let step = d; step > 0; step -= 1) {
-          const prevSnap = trace[step - 1]!;
+          const prevSnap = trace[step - 1];
+          if (prevSnap === undefined) {
+            return null;
+          }
           const prevD = step - 1;
           const bk = bx - by;
           let prevK: number;

@@ -10,6 +10,40 @@ import {
 } from "../../http-utils.js";
 import { redactObject } from "../../security.js";
 
+const DEBUG_SELECT_PREFIX_SQL = `SELECT request_id, trace_id, route, method, user_id, actual_role, effective_role,
+                    status_code, response_code, latency_ms, debug_json, created_at
+             FROM request_logs
+             WHERE request_id >= ?1 AND request_id < ?2
+             ORDER BY request_id ASC
+             LIMIT 1`;
+
+/**
+ * Computes the exclusive upper bound for a non-empty ASCII prefix string
+ * so SQLite can execute a primary-key range seek (`>= prefix AND < upperBound`).
+ */
+function nextAsciiPrefixBound(prefix: string): string {
+  const lastCode = prefix.charCodeAt(prefix.length - 1);
+  return `${prefix.slice(0, -1)}${String.fromCharCode(lastCode + 1)}`;
+}
+
+async function findRequestLogByPrefix(
+  db: D1Database,
+  lookupId: string,
+): Promise<Record<string, unknown> | null> {
+  const lowerPrefix = lookupId.toLowerCase();
+  const lowerMatch = await db
+    .prepare(DEBUG_SELECT_PREFIX_SQL)
+    .bind(lowerPrefix, nextAsciiPrefixBound(lowerPrefix))
+    .first<Record<string, unknown>>();
+  if (lowerMatch !== null || lookupId === lowerPrefix) {
+    return lowerMatch;
+  }
+  return db
+    .prepare(DEBUG_SELECT_PREFIX_SQL)
+    .bind(lookupId, nextAsciiPrefixBound(lookupId))
+    .first<Record<string, unknown>>();
+}
+
 /**
  * Registers Admin Console audit log and requestId debug lookup routes.
  */
@@ -42,17 +76,7 @@ export function registerAdminAuditDebugRoutes(
     const lookupId = (c.req.param("requestId") ?? "").trim();
     const isPrefixLookup = /^[a-f0-9-]{8,35}$/i.test(lookupId);
     const row = isPrefixLookup
-      ? await auth.db
-          .prepare(
-            `SELECT request_id, trace_id, route, method, user_id, actual_role, effective_role,
-                    status_code, response_code, latency_ms, debug_json, created_at
-             FROM request_logs
-             WHERE request_id = ?1 OR request_id LIKE ?2
-             ORDER BY created_at DESC
-             LIMIT 1`,
-          )
-          .bind(lookupId, `${lookupId}%`)
-          .first<Record<string, unknown>>()
+      ? await findRequestLogByPrefix(auth.db, lookupId)
       : await auth.db
           .prepare(
             `SELECT request_id, trace_id, route, method, user_id, actual_role, effective_role,
