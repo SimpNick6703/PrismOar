@@ -281,6 +281,7 @@ describe("workspace SSR controls and zero inline styles", () => {
       createElement(GitSnapshotPanel, {
         state: {
           kind: "prepared",
+          threadId: "thr_1",
           repoName: "prismoar-thr_1-1000-abcd1234",
           branch: "main",
           contentSha256: "0123456789abcdef0123456789abcdef",
@@ -305,7 +306,7 @@ describe("workspace SSR controls and zero inline styles", () => {
 
     const unchangedHtml = renderToStaticMarkup(
       createElement(GitSnapshotPanel, {
-        state: { kind: "unchanged", contentSha256: "abcdef0123456789" },
+        state: { kind: "unchanged", threadId: "thr_1", contentSha256: "abcdef0123456789" },
         finalizing: false,
         finalizeError: null,
         onFinalizeHead: async () => true,
@@ -316,7 +317,12 @@ describe("workspace SSR controls and zero inline styles", () => {
 
     const limitedHtml = renderToStaticMarkup(
       createElement(GitSnapshotPanel, {
-        state: { kind: "error", responseCode: "EXPORT_RATE_LIMITED", message: "Daily Git export limit reached." },
+        state: {
+          kind: "error",
+          threadId: "thr_1",
+          responseCode: "EXPORT_RATE_LIMITED",
+          message: "Daily Git export limit reached.",
+        },
         finalizing: false,
         finalizeError: null,
         onFinalizeHead: async () => true,

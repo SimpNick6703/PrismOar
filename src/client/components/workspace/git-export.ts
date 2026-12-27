@@ -42,6 +42,7 @@ export interface GitExportHeadData {
 export type GitSnapshotState =
   | {
       readonly kind: "prepared";
+      readonly threadId: string;
       readonly repoName: string;
       readonly branch: string;
       readonly contentSha256: string;
@@ -52,10 +53,12 @@ export type GitSnapshotState =
     }
   | {
       readonly kind: "unchanged";
+      readonly threadId: string;
       readonly contentSha256: string;
     }
   | {
       readonly kind: "error";
+      readonly threadId: string;
       readonly responseCode: string | null;
       readonly message: string;
     };

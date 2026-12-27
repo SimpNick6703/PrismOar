@@ -104,6 +104,214 @@ export type DocIntelUiState =
     }
   | { readonly kind: "error"; readonly message: string };
 
+export interface DocIntelControllerDeps {
+  readonly apiFetchImpl?: typeof apiFetch;
+  readonly buildAzureHeaders?: () => Record<string, string>;
+  readonly setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  readonly clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+  readonly onStateChange: (next: DocIntelUiState) => void;
+}
+
+export interface DocIntelController {
+  readonly submitFile: (file: File, language: string, provider: DocIntelProviderId) => Promise<void>;
+  readonly reset: () => void;
+  readonly cleanup: () => void;
+}
+
+function sleepWithAbort(
+  delayMs: number,
+  signal: AbortSignal,
+  setTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>,
+  clearTimer: (id: ReturnType<typeof setTimeout>) => void,
+): Promise<void> {
+  if (signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    const onAbort = (): void => {
+      if (timerId !== null) {
+        clearTimer(timerId);
+        timerId = null;
+      }
+      resolve();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    timerId = setTimer(() => {
+      timerId = null;
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, delayMs);
+  });
+}
+
+/**
+ * Dependency-injected state-transition controller for Document AI extraction.
+ * Guards every async continuation and backoff timer with a monotonic generation
+ * token and AbortSignal so cancelled or superseded jobs never corrupt state.
+ */
+export function createDocIntelController(deps: DocIntelControllerDeps): DocIntelController {
+  const fetchApi = deps.apiFetchImpl ?? apiFetch;
+  const getAzureHeaders = deps.buildAzureHeaders ?? buildAzureDocHeaders;
+  const setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
+  const clearTimer = deps.clearTimer ?? ((id) => clearTimeout(id));
+
+  let abortController: AbortController | null = null;
+  let generation = 0;
+
+  const cleanup = (): void => {
+    generation += 1;
+    abortController?.abort();
+    abortController = null;
+  };
+
+  const reset = (): void => {
+    cleanup();
+    deps.onStateChange({ kind: "idle" });
+  };
+
+  const submitFile = async (
+    file: File,
+    language: string,
+    provider: DocIntelProviderId,
+  ): Promise<void> => {
+    cleanup();
+    const gen = ++generation;
+
+    if (!isSupportedDocIntelLanguage(language)) {
+      deps.onStateChange({ kind: "error", message: "Select a supported document language." });
+      return;
+    }
+    if (file.size > DOC_INTEL_LIMITS.maxWorkerPayloadBytes) {
+      deps.onStateChange({
+        kind: "error",
+        message: "File exceeds the 100 MB Cloudflare Workers upload limit.",
+      });
+      return;
+    }
+
+    deps.onStateChange({ kind: "validating" });
+    const controller = new AbortController();
+    abortController = controller;
+    const isStale = (): boolean => controller.signal.aborted || gen !== generation;
+
+    try {
+      const headerBytes = new Uint8Array(await file.slice(0, 8).arrayBuffer());
+      if (isStale()) {
+        return;
+      }
+      const validation = validateDocUpload({
+        filename: file.name,
+        declaredMime: file.type,
+        sizeBytes: file.size,
+        headerBytes,
+        provider,
+      });
+      if (!validation.ok) {
+        deps.onStateChange({ kind: "error", message: validation.message });
+        return;
+      }
+
+      const formData = new FormData();
+      formData.append("file", file, file.name);
+      formData.append("language", language);
+      formData.append("provider", provider);
+
+      const azureHeaders = provider === "azure" ? getAzureHeaders() : {};
+      const submitRes = await fetchApi("/api/doc-intel/jobs", parseDocIntelSubmitResult, {
+        method: "POST",
+        headers: azureHeaders,
+        body: formData,
+        signal: controller.signal,
+      });
+
+      if (isStale()) {
+        return;
+      }
+      if (!submitRes.ok || !submitRes.envelope?.data) {
+        deps.onStateChange({
+          kind: "error",
+          message: submitRes.envelope?.message ?? "Document upload failed.",
+        });
+        return;
+      }
+
+      const submitted = submitRes.envelope.data;
+      const pollLoop = async (attempt: number): Promise<void> => {
+        if (isStale()) {
+          return;
+        }
+        deps.onStateChange({
+          kind: "polling",
+          provider: submitted.provider,
+          jobId: submitted.jobId,
+          language: submitted.language,
+          attempt,
+        });
+        const pollRes = await fetchApi(
+          `/api/doc-intel/jobs/${encodeURIComponent(submitted.jobId)}?provider=${encodeURIComponent(submitted.provider)}`,
+          parseDocIntelPollResult,
+          {
+            headers: submitted.provider === "azure" ? getAzureHeaders() : {},
+            signal: controller.signal,
+          },
+        );
+        if (isStale()) {
+          return;
+        }
+        if (!pollRes.ok || !pollRes.envelope?.data) {
+          deps.onStateChange({
+            kind: "error",
+            message: pollRes.envelope?.message ?? "Could not check document extraction status.",
+          });
+          return;
+        }
+        const polled = pollRes.envelope.data;
+        if (polled.status === "succeeded") {
+          deps.onStateChange({
+            kind: "completed",
+            provider: polled.provider,
+            jobId: polled.jobId,
+            language: submitted.language,
+            markdown: polled.extractedMarkdown ?? "",
+            pageCount: polled.pageCount ?? 0,
+            truncated: polled.truncated ?? false,
+          });
+          return;
+        }
+        if (polled.status === "failed") {
+          deps.onStateChange({
+            kind: "error",
+            message: polled.errorMessage ?? "Document extraction failed.",
+          });
+          return;
+        }
+        if (attempt >= MAX_POLL_ATTEMPTS) {
+          deps.onStateChange({
+            kind: "error",
+            message: "Document extraction timed out while polling. Try a smaller file.",
+          });
+          return;
+        }
+        const delayMs = POLL_DELAYS_MS[Math.min(attempt - 1, POLL_DELAYS_MS.length - 1)] ?? 8_000;
+        await sleepWithAbort(delayMs, controller.signal, setTimer, clearTimer);
+        if (!isStale()) {
+          await pollLoop(attempt + 1);
+        }
+      };
+
+      await pollLoop(1);
+    } catch (err: unknown) {
+      if (isStale() || (err instanceof DOMException && err.name === "AbortError")) {
+        return;
+      }
+      deps.onStateChange({ kind: "error", message: "Network error while processing document." });
+    }
+  };
+
+  return { submitFile, reset, cleanup };
+}
+
 /**
  * Manages client-side Document AI pre-validation (magic bytes + size caps),
  * job submission, and bounded exponential-backoff polling with cleanup on unmount.
@@ -114,161 +322,30 @@ export function useDocIntel(): {
   readonly reset: () => void;
 } {
   const [state, setState] = useState<DocIntelUiState>({ kind: "idle" });
-  const abortRef = useRef<AbortController | null>(null);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const controllerRef = useRef<DocIntelController | null>(null);
+  if (controllerRef.current === null) {
+    controllerRef.current = createDocIntelController({
+      onStateChange: setState,
+    });
+  }
 
-  const cleanup = useCallback((): void => {
-    abortRef.current?.abort();
-    abortRef.current = null;
-    if (timerRef.current !== null) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
+  useEffect(() => {
+    const controller = controllerRef.current;
+    return () => {
+      controller?.cleanup();
+    };
   }, []);
-
-  const reset = useCallback((): void => {
-    cleanup();
-    setState({ kind: "idle" });
-  }, [cleanup]);
-
-  useEffect(() => cleanup, [cleanup]);
 
   const submitFile = useCallback(
     async (file: File, language: string, provider: DocIntelProviderId): Promise<void> => {
-      cleanup();
-      if (!isSupportedDocIntelLanguage(language)) {
-        setState({ kind: "error", message: "Select a supported document language." });
-        return;
-      }
-      if (file.size > DOC_INTEL_LIMITS.maxWorkerPayloadBytes) {
-        setState({
-          kind: "error",
-          message: "File exceeds the 100 MB Cloudflare Workers upload limit.",
-        });
-        return;
-      }
-
-      setState({ kind: "validating" });
-      const controller = new AbortController();
-      abortRef.current = controller;
-
-      try {
-        const headerBytes = new Uint8Array(await file.slice(0, 8).arrayBuffer());
-        if (controller.signal.aborted) {
-          return;
-        }
-        const validation = validateDocUpload({
-          filename: file.name,
-          declaredMime: file.type,
-          sizeBytes: file.size,
-          headerBytes,
-          provider,
-        });
-        if (!validation.ok) {
-          setState({ kind: "error", message: validation.message });
-          return;
-        }
-
-        const formData = new FormData();
-        formData.append("file", file, file.name);
-        formData.append("language", language);
-        formData.append("provider", provider);
-
-        const azureHeaders = provider === "azure" ? buildAzureDocHeaders() : {};
-        const submitRes = await apiFetch("/api/doc-intel/jobs", parseDocIntelSubmitResult, {
-          method: "POST",
-          headers: azureHeaders,
-          body: formData,
-          signal: controller.signal,
-        });
-
-        if (controller.signal.aborted) {
-          return;
-        }
-        if (!submitRes.ok || !submitRes.envelope?.data) {
-          setState({
-            kind: "error",
-            message: submitRes.envelope?.message ?? "Document upload failed.",
-          });
-          return;
-        }
-
-        const submitted = submitRes.envelope.data;
-        const pollLoop = async (attempt: number): Promise<void> => {
-          if (controller.signal.aborted) {
-            return;
-          }
-          setState({
-            kind: "polling",
-            provider: submitted.provider,
-            jobId: submitted.jobId,
-            language: submitted.language,
-            attempt,
-          });
-          const pollRes = await apiFetch(
-            `/api/doc-intel/jobs/${encodeURIComponent(submitted.jobId)}?provider=${encodeURIComponent(submitted.provider)}`,
-            parseDocIntelPollResult,
-            {
-              headers: submitted.provider === "azure" ? buildAzureDocHeaders() : {},
-              signal: controller.signal,
-            },
-          );
-          if (controller.signal.aborted) {
-            return;
-          }
-          if (!pollRes.ok || !pollRes.envelope?.data) {
-            setState({
-              kind: "error",
-              message: pollRes.envelope?.message ?? "Could not check document extraction status.",
-            });
-            return;
-          }
-          const polled = pollRes.envelope.data;
-          if (polled.status === "succeeded") {
-            setState({
-              kind: "completed",
-              provider: polled.provider,
-              jobId: polled.jobId,
-              language: submitted.language,
-              markdown: polled.extractedMarkdown ?? "",
-              pageCount: polled.pageCount ?? 0,
-              truncated: polled.truncated ?? false,
-            });
-            return;
-          }
-          if (polled.status === "failed") {
-            setState({
-              kind: "error",
-              message: polled.errorMessage ?? "Document extraction failed.",
-            });
-            return;
-          }
-          if (attempt >= MAX_POLL_ATTEMPTS) {
-            setState({
-              kind: "error",
-              message: "Document extraction timed out while polling. Try a smaller file.",
-            });
-            return;
-          }
-          const delayMs = POLL_DELAYS_MS[Math.min(attempt - 1, POLL_DELAYS_MS.length - 1)] ?? 8_000;
-          await new Promise<void>((resolve) => {
-            timerRef.current = setTimeout(resolve, delayMs);
-          });
-          if (!controller.signal.aborted) {
-            await pollLoop(attempt + 1);
-          }
-        };
-
-        await pollLoop(1);
-      } catch (err: unknown) {
-        if (err instanceof DOMException && err.name === "AbortError") {
-          return;
-        }
-        setState({ kind: "error", message: "Network error while processing document." });
-      }
+      await controllerRef.current?.submitFile(file, language, provider);
     },
-    [cleanup],
+    [],
   );
+
+  const reset = useCallback((): void => {
+    controllerRef.current?.reset();
+  }, []);
 
   return { state, submitFile, reset };
 }
