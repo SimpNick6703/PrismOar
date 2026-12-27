@@ -123,27 +123,27 @@ describe("center-line adjacent alignment duel (AI heuristic)", () => {
 
   it("describes cell ARIA labels and aria-pressed states accurately", () => {
     expect(describeDuelCell(0, null, false, false, false)).toEqual({
-      ariaLabel: "Cell 1 empty",
+      ariaLabel: "Cell 1, empty",
       ariaPressed: undefined,
     });
     expect(describeDuelCell(1, null, false, true, false)).toEqual({
-      ariaLabel: "Cell 2 valid move",
+      ariaLabel: "+, Cell 2, valid move",
       ariaPressed: undefined,
     });
     expect(describeDuelCell(2, "player", false, false, false)).toEqual({
-      ariaLabel: "Cell 3 player",
+      ariaLabel: "X, Cell 3, player",
       ariaPressed: false,
     });
     expect(describeDuelCell(4, "player", true, false, false)).toEqual({
-      ariaLabel: "Cell 5 player, selected",
+      ariaLabel: "X, Cell 5, player, selected",
       ariaPressed: true,
     });
     expect(describeDuelCell(6, "bot", false, false, true)).toEqual({
-      ariaLabel: "Cell 7 bot, winning line",
+      ariaLabel: "O, Cell 7, bot, winning line",
       ariaPressed: undefined,
     });
     expect(describeDuelCell(8, "player", false, false, true)).toEqual({
-      ariaLabel: "Cell 9 player, winning line",
+      ariaLabel: "X, Cell 9, player, winning line",
       ariaPressed: false,
     });
   });

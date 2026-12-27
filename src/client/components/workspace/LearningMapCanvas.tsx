@@ -10,6 +10,7 @@ import {
 } from "react";
 import type { LearningMap as LearningMapModel } from "../../../shared/learning-map.js";
 import { clampZoom, isMapNodeTarget } from "../../workspace-state.js";
+import { PanelHeader } from "../PanelHeader.js";
 import { LearningMapSvgContent } from "./LearningMapSvgContent.js";
 import { PAN_STEP_PX, type Orientation } from "./parsers.js";
 
@@ -180,10 +181,7 @@ export const LearningMapCanvas = memo(function LearningMapCanvas({
 
   return (
     <div className="panel ws-map-panel">
-      <div className="panel-head">
-        <strong>
-          LEARNING MAP ({orientation}) · {activeTopicTitle}
-        </strong>
+      <PanelHeader title={`LEARNING MAP (${orientation}) · ${activeTopicTitle}`}>
         <div className="ws-toolbar-right">
           <button
             type="button"
@@ -238,7 +236,7 @@ export const LearningMapCanvas = memo(function LearningMapCanvas({
             Reset
           </button>
         </div>
-      </div>
+      </PanelHeader>
 
       <div
         ref={panViewportRef}

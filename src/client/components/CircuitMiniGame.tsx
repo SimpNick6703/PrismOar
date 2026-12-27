@@ -10,6 +10,8 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
+import { useDisclosureFocus } from "../focus-management.js";
+import { LiveAnnouncer } from "./LiveAnnouncer.js";
 
 const LazyCircuitMiniGamePanel = lazy(() =>
   import("./CircuitMiniGamePanel.js").then((mod) => ({ default: mod.CircuitMiniGamePanel })),
@@ -56,7 +58,9 @@ class MiniGameErrorBoundary extends Component<
                 Close
               </button>
             </div>
-            <p className="starter-meta">Could not load Board Duel. Please retry.</p>
+            <p className="starter-meta">
+              <LiveAnnouncer tone="assertive" message="Could not load Board Duel. Please retry." />
+            </p>
           </div>
         </aside>
       );
@@ -72,7 +76,8 @@ export interface CircuitMiniGameProps {
 /**
  * Optional 100% client-side AI-only 3x3 adjacent alignment duel.
  * Mounts inside the Overview right rail (auto-expanding on wide desktop
- * viewports when `defaultOpenOnDesktop` is set) and lazily loads on open.
+ * viewports when `defaultOpenOnDesktop` is set without stealing initial focus)
+ * and lazily loads on open.
  *
  * Example:
  * ```tsx
@@ -84,31 +89,44 @@ export function CircuitMiniGame({
 }: CircuitMiniGameProps = {}): ReactElement {
   const [open, setOpen] = useState(false);
   const [hasOpened, setHasOpened] = useState(false);
+  const [autoFocusOnOpen, setAutoFocusOnOpen] = useState(false);
   const launcherRef = useRef<HTMLButtonElement | null>(null);
-  const hasInteractedRef = useRef(false);
-  const returnFocusRef = useRef(false);
+  const {
+    markOpenFromUser,
+    markCloseFromUser,
+    markProgrammatic,
+    consumePanelAutoFocus,
+  } = useDisclosureFocus({
+    open,
+    triggerRef: launcherRef,
+  });
 
   useEffect(() => {
     if (defaultOpenOnDesktop && typeof window !== "undefined" && window.innerWidth >= 1220) {
+      markProgrammatic();
+      setAutoFocusOnOpen(false);
       setHasOpened(true);
       setOpen(true);
     }
-  }, [defaultOpenOnDesktop]);
+  }, [defaultOpenOnDesktop, markProgrammatic]);
 
-  useEffect(() => {
-    if (!hasInteractedRef.current) {
-      return;
-    }
-    if (!open && returnFocusRef.current) {
-      returnFocusRef.current = false;
-      launcherRef.current?.focus();
-    }
-  }, [open]);
+  const handleHide = useCallback(
+    (returnFocus: boolean): void => {
+      setAutoFocusOnOpen(false);
+      if (returnFocus) {
+        markCloseFromUser();
+      } else {
+        markProgrammatic();
+      }
+      setOpen(false);
+    },
+    [markCloseFromUser, markProgrammatic],
+  );
 
-  const handleHide = useCallback((returnFocus: boolean): void => {
-    returnFocusRef.current = returnFocus;
-    setOpen(false);
-  }, []);
+  const handleOpenFocusConsumed = useCallback((): void => {
+    setAutoFocusOnOpen(false);
+    consumePanelAutoFocus();
+  }, [consumePanelAutoFocus]);
 
   return (
     <div className="minigame-anchor">
@@ -120,9 +138,18 @@ export function CircuitMiniGame({
         aria-controls="board-duel-panel"
         title="Play a quick local 3x3 duel vs AI"
         onClick={() => {
-          hasInteractedRef.current = true;
           setHasOpened(true);
-          setOpen((prev) => !prev);
+          setOpen((prev) => {
+            const nextOpen = !prev;
+            if (nextOpen) {
+              markOpenFromUser();
+              setAutoFocusOnOpen(true);
+            } else {
+              markProgrammatic();
+              setAutoFocusOnOpen(false);
+            }
+            return nextOpen;
+          });
         }}
       >
         Board Duel
@@ -146,7 +173,12 @@ export function CircuitMiniGame({
               ) : null
             }
           >
-            <LazyCircuitMiniGamePanel open={open} onHide={handleHide} />
+            <LazyCircuitMiniGamePanel
+              open={open}
+              autoFocusOnOpen={autoFocusOnOpen}
+              onOpenFocusConsumed={handleOpenFocusConsumed}
+              onHide={handleHide}
+            />
           </Suspense>
         </MiniGameErrorBoundary>
       )}
