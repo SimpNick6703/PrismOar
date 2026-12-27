@@ -758,6 +758,8 @@ a {
   border: 1px solid var(--border);
   background: var(--bg-inset);
   font-size: 0.86rem;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
 }
 
 .msg-item.user {
@@ -2000,6 +2002,11 @@ a {
   border-radius: var(--radius-sm);
   background: var(--bg-inset);
   font-size: 0.84rem;
+}
+
+.ws-doc-preview .md-prose > * {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 48px;
 }
 
 .settings-azure-form {

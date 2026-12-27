@@ -1,13 +1,23 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { SafeMarkdown } from "../../src/client/components/SafeMarkdown.js";
+import { preloadSafeMath, SafeMarkdown } from "../../src/client/components/SafeMarkdown.js";
 
 function renderMd(text: string): string {
   return renderToStaticMarkup(createElement(SafeMarkdown, { text }));
 }
 
 describe("SafeMarkdown stateful parser", () => {
+  it("renders a clean Suspense fallback for math before SafeMath is loaded and avoids math on plain text", () => {
+    const plainHtml = renderMd("Plain paragraph with **bold** text.");
+    expect(plainHtml).not.toContain("<math");
+    expect(plainHtml).toContain("<strong>bold</strong>");
+
+    const fallbackHtml = renderMd("Formula $x^2 + 1$ here.");
+    expect(fallbackHtml).toContain('<code class="md-code">x^2 + 1</code>');
+    expect(fallbackHtml).not.toContain("style=");
+  });
+
   it("preserves ordered list items before an unordered list transition", () => {
     const html = renderMd("1. First step\n2. Second step\n- Sub-item A\n- Sub-item B");
     expect(html).toContain("<ol class=\"md-list\">");
@@ -85,5 +95,68 @@ describe("SafeMarkdown stateful parser", () => {
     expect(html).not.toContain("<script>");
     expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
     expect(html).toContain("<strong>&lt;b&gt;safe&lt;/b&gt;</strong>");
+  });
+
+  it("renders inline $$...$$ without leaking stray $ characters", async () => {
+    await preloadSafeMath();
+    const html = renderMd("Compute $$x^2 + 1$$ now.");
+    expect(html).toContain('<math display="inline" class="md-math-inline">');
+    expect(html).toContain("<msup><mi>x</mi><mn>2</mn></msup>");
+    expect(html).not.toContain("Compute $<math");
+    expect(html).not.toContain("</math>$");
+
+    const multiInline = renderMd("$$a^2$$ and $$b^2$$");
+    const mathCount = (multiInline.match(/<math /g) ?? []).length;
+    expect(mathCount).toBe(2);
+    expect(multiInline).not.toContain("$$");
+  });
+
+  it("closes empty $$$$ and \\[\\] lines immediately without swallowing trailing paragraphs", async () => {
+    await preloadSafeMath();
+    const emptyDollar = renderMd("$$$$\n\nTrailing after empty dollar");
+    expect(emptyDollar).toContain('<p class="md-para">Trailing after empty dollar</p>');
+    expect(emptyDollar).not.toContain("<math");
+
+    const emptyBracket = renderMd("\\[\\]\n\nTrailing after empty bracket");
+    expect(emptyBracket).toContain('<p class="md-para">Trailing after empty bracket</p>');
+    expect(emptyBracket).not.toContain("<math");
+  });
+
+  it("falls back to plain paragraphs for unclosed multi-line $$ and \\[ blocks", async () => {
+    await preloadSafeMath();
+    const unclosedDollar = renderMd("$$\nx + 1\n\nParagraph that must survive");
+    expect(unclosedDollar).toContain('<p class="md-para">Paragraph that must survive</p>');
+    expect(unclosedDollar).not.toContain("<math");
+
+    const unclosedBracket = renderMd("\\[\ny + 2\n\nBracket paragraph that must survive");
+    expect(unclosedBracket).toContain('<p class="md-para">Bracket paragraph that must survive</p>');
+    expect(unclosedBracket).not.toContain("<math");
+  });
+
+  it("recurses inline parsing inside **bold** and *italic* with bounded depth", async () => {
+    await preloadSafeMath();
+    const html = renderMd(
+      "**Bold with $x^2$ and `code`** and *italic with `fn()` and $y$* plus **outer *inner* end**",
+    );
+    expect(html).toContain("<strong>Bold with <math");
+    expect(html).toContain('<code class="md-code">code</code></strong>');
+    expect(html).toContain('<em>italic with <code class="md-code">fn()</code> and <math');
+    expect(html).toContain("<strong>outer <em>inner</em> end</strong>");
+
+    const deeplyNested = "**".repeat(20) + "deep" + "**".repeat(20);
+    const deepHtml = renderMd(deeplyNested);
+    expect(deepHtml).toContain("deep");
+    expect(deepHtml).not.toContain("style=");
+  });
+
+  it("scans 9 KB unmatched inline asterisk lines in linear time without stalling", () => {
+    const line = "*a ".repeat(3_000);
+    const start = performance.now();
+    const html = renderMd(line);
+    const elapsedMs = performance.now() - start;
+
+    expect(html).toContain("*a *a *a");
+    expect(html).not.toContain("<em>");
+    expect(elapsedMs).toBeLessThan(50);
   });
 });
