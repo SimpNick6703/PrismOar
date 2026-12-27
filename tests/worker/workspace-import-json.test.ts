@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { ApiEnvelope } from "../../src/shared/api-envelope.js";
 import { sha256Hex } from "../../src/worker/crypto.js";
 import worker from "../../src/worker/index.js";
 import {
@@ -13,9 +14,13 @@ interface CapturedPrepared {
 
 function createImportMockDb(csrfHash: string) {
   const batchedStatements: CapturedPrepared[] = [];
+  const idempotencyQueries: string[] = [];
 
   const db = {
     prepare(sql: string) {
+      if (sql.includes("idempotency_keys")) {
+        idempotencyQueries.push(sql);
+      }
       let bound: readonly unknown[] = [];
       const stmt = {
         sql,
@@ -44,6 +49,9 @@ function createImportMockDb(csrfHash: string) {
           }
           return null;
         },
+        async run() {
+          return { success: true, results: [], meta: { changes: 1 } };
+        },
       };
       return stmt;
     },
@@ -57,7 +65,7 @@ function createImportMockDb(csrfHash: string) {
     },
   } as unknown as D1Database;
 
-  return { db, batchedStatements };
+  return { db, batchedStatements, idempotencyQueries };
 }
 
 describe("POST /api/threads/import-json chunked D1 inserts", () => {
@@ -157,5 +165,166 @@ describe("POST /api/threads/import-json chunked D1 inserts", () => {
     const { db } = createImportMockDb("unused");
     const emptyList: NormalizedImportMessage[] = [];
     expect(buildChunkedMessageInsertStatements(db, emptyList)).toEqual([]);
+  });
+});
+
+describe("POST /api/threads/import-json streaming byte limit", () => {
+  it("rejects oversized declared Content-Length with 413 PAYLOAD_TOO_LARGE before reading stream or writing idempotency_keys", async () => {
+    const csrfToken = "csrf-token-import-cl-413";
+    const csrfHash = await sha256Hex(csrfToken);
+    const { db, idempotencyQueries } = createImportMockDb(csrfHash);
+
+    const chunkSize = 64 * 1024;
+    const totalChunks = 10; // 655,360 bytes (> 512,000)
+    let chunksSent = 0;
+    let bytesDelivered = 0;
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          if (chunksSent >= totalChunks) {
+            controller.close();
+            return;
+          }
+          chunksSent += 1;
+          bytesDelivered += chunkSize;
+          controller.enqueue(new Uint8Array(chunkSize).fill(97));
+        },
+      },
+      { highWaterMark: 0 },
+    );
+
+    const req = new Request("https://prismoar.example.com/api/threads/import-json", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": String(chunkSize * totalChunks),
+        "Idempotency-Key": "idem-import-oversized-cl-1",
+        Origin: "https://prismoar.example.com",
+        Cookie: `__Host-session=session_token_import_0123456789abcdef; __Host-csrf=${csrfToken}`,
+        "X-CSRF-Token": csrfToken,
+      },
+      body: stream,
+      // @ts-expect-error duplex is required by Node/Undici for streaming request bodies
+      duplex: "half",
+    });
+
+    const res = await worker.fetch(req, {
+      APP_ORIGIN: "https://prismoar.example.com",
+      ENVIRONMENT: "production",
+      DB: db,
+    });
+
+    expect(res.status).toBe(413);
+    const body = (await res.json()) as ApiEnvelope<null>;
+    expect(body.responseCode).toBe("PAYLOAD_TOO_LARGE");
+    expect(req.bodyUsed).toBe(false);
+    expect(bytesDelivered).toBe(0);
+    expect(idempotencyQueries).toHaveLength(0);
+  });
+
+  it("cancels oversized chunked ReadableStream early with 413 PAYLOAD_TOO_LARGE and zero idempotency_keys writes", async () => {
+    const csrfToken = "csrf-token-import-chunked-413";
+    const csrfHash = await sha256Hex(csrfToken);
+    const { db, idempotencyQueries } = createImportMockDb(csrfHash);
+
+    const chunkSize = 64 * 1024;
+    const totalChunks = 16; // 1,048,576 bytes (> 512,000)
+    const totalPayloadBytes = chunkSize * totalChunks;
+    let chunksSent = 0;
+    let bytesDelivered = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (chunksSent >= totalChunks) {
+          controller.close();
+          return;
+        }
+        chunksSent += 1;
+        bytesDelivered += chunkSize;
+        controller.enqueue(new Uint8Array(chunkSize).fill(97));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    const res = await worker.fetch(
+      new Request("https://prismoar.example.com/api/threads/import-json", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": "idem-import-oversized-chunked-1",
+          Origin: "https://prismoar.example.com",
+          Cookie: `__Host-session=session_token_import_0123456789abcdef; __Host-csrf=${csrfToken}`,
+          "X-CSRF-Token": csrfToken,
+        },
+        body: stream,
+        // @ts-expect-error duplex is required by Node/Undici for streaming request bodies
+        duplex: "half",
+      }),
+      {
+        APP_ORIGIN: "https://prismoar.example.com",
+        ENVIRONMENT: "production",
+        DB: db,
+      },
+    );
+
+    expect(res.status).toBe(413);
+    const body = (await res.json()) as ApiEnvelope<null>;
+    expect(body.responseCode).toBe("PAYLOAD_TOO_LARGE");
+    expect(cancelled).toBe(true);
+    expect(bytesDelivered).toBeLessThan(totalPayloadBytes);
+    expect(idempotencyQueries).toHaveLength(0);
+  });
+
+  it("preserves HTTP 201 for valid imports up to 512000 bytes and HTTP 400 INVALID_IMPORT_SIZE for empty bodies", async () => {
+    const csrfToken = "csrf-token-import-valid-boundary";
+    const csrfHash = await sha256Hex(csrfToken);
+    const env = {
+      APP_ORIGIN: "https://prismoar.example.com",
+      ENVIRONMENT: "production",
+      DB: createImportMockDb(csrfHash).db,
+    };
+
+    // Exact 512,000-byte valid JSON payload.
+    const prefix = '{"title":"Boundary","mode":"guided_chat","messages":[{"role":"user","contentText":"';
+    const suffix = '"}]}';
+    const paddingLength = 512_000 - prefix.length - suffix.length;
+    const exactLimitPayload = `${prefix}${"x".repeat(paddingLength)}${suffix}`;
+    expect(new TextEncoder().encode(exactLimitPayload).byteLength).toBe(512_000);
+
+    const resValid = await worker.fetch(
+      new Request("https://prismoar.example.com/api/threads/import-json", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": "512000",
+          Origin: "https://prismoar.example.com",
+          Cookie: `__Host-session=session_token_import_0123456789abcdef; __Host-csrf=${csrfToken}`,
+          "X-CSRF-Token": csrfToken,
+        },
+        body: exactLimitPayload,
+      }),
+      env,
+    );
+    expect(resValid.status).toBe(201);
+
+    // Empty body preserves HTTP 400 INVALID_IMPORT_SIZE.
+    const resEmpty = await worker.fetch(
+      new Request("https://prismoar.example.com/api/threads/import-json", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://prismoar.example.com",
+          Cookie: `__Host-session=session_token_import_0123456789abcdef; __Host-csrf=${csrfToken}`,
+          "X-CSRF-Token": csrfToken,
+        },
+        body: "",
+      }),
+      env,
+    );
+    expect(resEmpty.status).toBe(400);
+    const emptyBody = (await resEmpty.json()) as ApiEnvelope<null>;
+    expect(emptyBody.responseCode).toBe("INVALID_IMPORT_SIZE");
   });
 });
