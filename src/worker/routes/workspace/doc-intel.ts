@@ -9,6 +9,7 @@ import {
 import type { AppEnv } from "../../env.js";
 import {
   jsonResponse,
+  readBoundedBytes,
   requireCsrf,
   requireSession,
   type AppContext,
@@ -22,8 +23,52 @@ import {
 } from "../../providers/doc-intel/sarvam.js";
 import { assertSafeHttpsUrl } from "../../security.js";
 import { resolveAiCredentials } from "./ai-credentials.js";
+import {
+  acquireHostedCreditReservation,
+  checkHostedCreditPolicy,
+  estimateDocIntelInr,
+  releaseHostedCreditReservation,
+  settleHostedCreditReservation,
+  type HostedCreditReservation,
+} from "./hosted-credits.js";
 
 const SAFE_JOB_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
+const DOC_INTEL_JOB_TTL_MS = 2 * 60 * 60 * 1000;
+const AZURE_CREDENTIAL_SOURCE = "azure_byok";
+
+async function recordDocIntelJobOwnership(
+  db: D1Database,
+  params: {
+    readonly jobId: string;
+    readonly provider: DocIntelProviderId;
+    readonly userId: string;
+    readonly credentialSource: string;
+    readonly nowMs: number;
+  },
+): Promise<boolean> {
+  const result = await db
+    .prepare(
+      `INSERT INTO doc_intel_jobs (job_id, provider, user_id, credential_source, created_at, expires_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+       ON CONFLICT(provider, job_id) DO UPDATE SET
+         user_id = excluded.user_id,
+         credential_source = excluded.credential_source,
+         created_at = excluded.created_at,
+         expires_at = excluded.expires_at
+       WHERE doc_intel_jobs.expires_at <= excluded.created_at
+          OR doc_intel_jobs.user_id = excluded.user_id`,
+    )
+    .bind(
+      params.jobId,
+      params.provider,
+      params.userId,
+      params.credentialSource,
+      params.nowMs,
+      params.nowMs + DOC_INTEL_JOB_TTL_MS,
+    )
+    .run();
+  return (result.meta.changes ?? 0) === 1;
+}
 
 async function readUserPreferredDocProvider(
   db: D1Database,
@@ -108,23 +153,19 @@ export function registerWorkspaceDocIntelRoutes(
       return csrfErr;
     }
 
-    const declaredLength = Number(c.req.header("Content-Length") ?? "");
-    if (Number.isFinite(declaredLength) && declaredLength > DOC_INTEL_LIMITS.maxWorkerPayloadBytes) {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 413,
-          responseCode: "PAYLOAD_TOO_LARGE",
-          message: "Upload exceeds the 100 MB Cloudflare Workers request body limit.",
-          retryable: false,
-        }),
-      );
+    const boundedBody = await readBoundedBytes(c, DOC_INTEL_LIMITS.maxMultipartPayloadBytes);
+    if (!boundedBody.ok) {
+      return boundedBody.response;
     }
 
+    const contentType = c.req.header("Content-Type") ?? "";
     let formData: FormData;
     try {
-      formData = await c.req.raw.formData();
+      const boundedResponse =
+        contentType.length > 0
+          ? new Response(boundedBody.bytes, { headers: { "Content-Type": contentType } })
+          : new Response(boundedBody.bytes);
+      formData = await boundedResponse.formData();
     } catch {
       return jsonResponse<null>(
         requestId,
@@ -215,6 +256,7 @@ export function registerWorkspaceDocIntelRoutes(
     const safeFilename = `doc-${crypto.randomUUID()}.${validation.extension}`;
     const fileBytes = new Uint8Array(await file.arrayBuffer());
 
+    let reservation: HostedCreditReservation | null = null;
     try {
       if (provider === "azure") {
         const azureHeaders = readAzureSessionHeaders(c);
@@ -225,6 +267,25 @@ export function registerWorkspaceDocIntelRoutes(
           { endpoint: azureHeaders.endpoint, apiKey: azureHeaders.apiKey },
           { fileBytes, safeFilename, mimeType: validation.mime, language },
         );
+        const recorded = await recordDocIntelJobOwnership(auth.db, {
+          jobId: result.jobId,
+          provider: result.provider,
+          userId: auth.session.userId,
+          credentialSource: AZURE_CREDENTIAL_SOURCE,
+          nowMs: Date.now(),
+        });
+        if (!recorded) {
+          return jsonResponse<null>(
+            requestId,
+            errorEnvelope({
+              requestId,
+              statusCode: 409,
+              responseCode: "JOB_OWNERSHIP_CONFLICT",
+              message: "Document job identifier collision detected.",
+              retryable: true,
+            }),
+          );
+        }
         return jsonResponse(
           requestId,
           okEnvelope({
@@ -243,13 +304,14 @@ export function registerWorkspaceDocIntelRoutes(
         );
       }
 
+      const now = Date.now();
       const sessionKey = c.req.header("X-Sarvam-Key") ?? null;
       const creds = await resolveAiCredentials(
         auth.db,
         c.env,
         auth.session.userId,
         sessionKey,
-        Date.now(),
+        now,
       );
       if (creds === null) {
         return jsonResponse<null>(
@@ -264,6 +326,20 @@ export function registerWorkspaceDocIntelRoutes(
         );
       }
 
+      if (creds.source === "hosted") {
+        const estimatedInr = estimateDocIntelInr(file.size);
+        const reserveRes = await acquireHostedCreditReservation(auth.db, {
+          requestId,
+          userId: auth.session.userId,
+          estimatedInr,
+          nowMs: now,
+        });
+        if (!reserveRes.ok) {
+          return reserveRes.response;
+        }
+        reservation = reserveRes.reservation;
+      }
+
       const result = await submitSarvamDocJob(
         {
           baseUrl: c.env.DOC_AI_BASE_URL ?? DEFAULT_SARVAM_DOC_AI_BASE_URL,
@@ -271,6 +347,38 @@ export function registerWorkspaceDocIntelRoutes(
         },
         { fileBytes, safeFilename, mimeType: validation.mime, language },
       );
+
+      const recorded = await recordDocIntelJobOwnership(auth.db, {
+        jobId: result.jobId,
+        provider: result.provider,
+        userId: auth.session.userId,
+        credentialSource: creds.source,
+        nowMs: Date.now(),
+      });
+      if (!recorded) {
+        if (reservation !== null) {
+          try {
+            await releaseHostedCreditReservation(auth.db, reservation, Date.now());
+          } catch {
+            // Best-effort release; cron also reclaims stale reservations after TTL.
+          }
+        }
+        return jsonResponse<null>(
+          requestId,
+          errorEnvelope({
+            requestId,
+            statusCode: 409,
+            responseCode: "JOB_OWNERSHIP_CONFLICT",
+            message: "Document job identifier collision detected.",
+            retryable: true,
+          }),
+        );
+      }
+
+      if (reservation !== null) {
+        await settleHostedCreditReservation(auth.db, reservation, reservation.estimatedInr, Date.now());
+      }
+
       return jsonResponse(
         requestId,
         okEnvelope({
@@ -288,6 +396,13 @@ export function registerWorkspaceDocIntelRoutes(
         }),
       );
     } catch {
+      if (reservation !== null) {
+        try {
+          await releaseHostedCreditReservation(auth.db, reservation, Date.now());
+        } catch {
+          // Best-effort release; cron also reclaims stale reservations after TTL.
+        }
+      }
       return jsonResponse<null>(
         requestId,
         errorEnvelope({
@@ -328,8 +443,43 @@ export function registerWorkspaceDocIntelRoutes(
       preferredProvider,
     );
 
+    const now = Date.now();
+    const ownedJob = await auth.db
+      .prepare(
+        `SELECT credential_source
+         FROM doc_intel_jobs
+         WHERE provider = ?1 AND job_id = ?2 AND user_id = ?3 AND expires_at > ?4`,
+      )
+      .bind(provider, jobId, auth.session.userId, now)
+      .first<{ credential_source: string }>();
+
+    if (ownedJob === null) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 404,
+          responseCode: "JOB_NOT_FOUND",
+          message: "Document extraction job was not found or has expired.",
+          retryable: false,
+        }),
+      );
+    }
+
     try {
       if (provider === "azure") {
+        if (ownedJob.credential_source !== AZURE_CREDENTIAL_SOURCE) {
+          return jsonResponse<null>(
+            requestId,
+            errorEnvelope({
+              requestId,
+              statusCode: 404,
+              responseCode: "JOB_NOT_FOUND",
+              message: "Document extraction job was not found or has expired.",
+              retryable: false,
+            }),
+          );
+        }
         const azureHeaders = readAzureSessionHeaders(c);
         if (!azureHeaders.ok) {
           return azureHeaders.response;
@@ -354,7 +504,7 @@ export function registerWorkspaceDocIntelRoutes(
         c.env,
         auth.session.userId,
         sessionKey,
-        Date.now(),
+        now,
       );
       if (creds === null) {
         return jsonResponse<null>(
@@ -367,6 +517,26 @@ export function registerWorkspaceDocIntelRoutes(
             retryable: false,
           }),
         );
+      }
+
+      if (creds.source !== ownedJob.credential_source) {
+        return jsonResponse<null>(
+          requestId,
+          errorEnvelope({
+            requestId,
+            statusCode: 404,
+            responseCode: "JOB_NOT_FOUND",
+            message: "Document extraction job was not found or has expired.",
+            retryable: false,
+          }),
+        );
+      }
+
+      if (creds.source === "hosted") {
+        const policyRes = await checkHostedCreditPolicy(auth.db, requestId, now);
+        if (!policyRes.ok) {
+          return policyRes.response;
+        }
       }
 
       const poll = await pollSarvamDocJob(

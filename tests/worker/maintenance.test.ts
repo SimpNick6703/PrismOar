@@ -648,7 +648,7 @@ describe("bounded maintenance queries", () => {
 
     expect(mock.batches).toHaveLength(1);
     const statements = mock.batches[0] ?? [];
-    expect(statements).toHaveLength(4);
+    expect(statements).toHaveLength(5);
 
     for (const stmt of statements) {
       expect(stmt.sql).toContain("LIMIT ?2");
@@ -657,7 +657,10 @@ describe("bounded maintenance queries", () => {
     expect(statements[0]?.sql).toContain("DELETE FROM oauth_states");
     expect(statements[1]?.sql).toContain("DELETE FROM sessions");
     expect(statements[2]?.sql).toContain("DELETE FROM byok_credentials");
+    expect(statements[3]?.sql).toContain("DELETE FROM idempotency_keys");
     expect(statements[3]?.sql).toContain("WHERE rowid IN");
+    expect(statements[4]?.sql).toContain("DELETE FROM doc_intel_jobs");
+    expect(statements[4]?.sql).toContain("WHERE rowid IN");
   });
 
   it("bounds all 4 aged flush deletes and caps threads separately for cascade safety", async () => {
