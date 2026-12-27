@@ -308,7 +308,11 @@ export function WorkspaceView({
     }
     return buildLearningMap(
       activeTopicTitle,
-      messages.map((m) => ({ role: m.role, text: m.text })),
+      messages.map((m) => ({
+        role: m.role,
+        text: m.text,
+        ...(m.offTopic !== undefined ? { offTopic: m.offTopic } : {}),
+      })),
     );
   }, [usingStarterPreview, hasAssistantMessages, activeBundle.graph, activeTopicTitle, messages]);
 
@@ -454,13 +458,23 @@ export function WorkspaceView({
         let succeeded = false;
         if (turnRes.ok && turnRes.envelope?.data) {
           const assistant = turnRes.envelope.data.assistantMessage;
+          const decision = turnRes.envelope.data.decision ?? null;
+          const classifiedOffTopic =
+            decision !== null
+              ? decision.route === "detour" || decision.offTopicProb >= 0.65
+              : undefined;
           setMessages((prev) => [
-            ...prev,
+            ...prev.map((m) =>
+              m.id === currentOptimisticId && classifiedOffTopic !== undefined
+                ? { ...m, offTopic: classifiedOffTopic }
+                : m,
+            ),
             {
               id: assistant.id,
               role: "assistant",
               text: assistant.contentText,
               createdAtMs: assistant.createdAt,
+              ...(decision !== null ? { prismDecision: decision } : {}),
             },
           ]);
           const nextTitle = turnRes.envelope.data.title;

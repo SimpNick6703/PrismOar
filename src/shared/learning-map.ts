@@ -27,6 +27,7 @@ export interface LearningMap {
 export interface MapMessageInput {
   readonly role: "user" | "assistant" | "system";
   readonly text: string;
+  readonly offTopic?: boolean | undefined;
 }
 
 const STOP_WORDS = new Set<string>([
@@ -230,13 +231,13 @@ export function buildLearningMap(
       }
     } else if (msg.role === "user") {
       const msgTokens = significantTokens(msg.text);
-      if (
-        nodeCounter > 0 &&
-        anchorTokens.size > 0 &&
-        msgTokens.size >= 2 &&
-        !hasOverlap(msgTokens, anchorTokens) &&
-        detourCounter < 4
-      ) {
+      const isOffTopic =
+        msg.offTopic !== undefined
+          ? msg.offTopic
+          : anchorTokens.size > 0 &&
+            msgTokens.size >= 2 &&
+            !hasOverlap(msgTokens, anchorTokens);
+      if (nodeCounter > 0 && isOffTopic && detourCounter < 4) {
         detourCounter += 1;
         const detourId = `node-detour-${detourCounter}`;
         const parentId = openFrontier[0] ?? "node-start";

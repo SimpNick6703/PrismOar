@@ -81,7 +81,6 @@ export function AppHeader({
             [
               "overview",
               "workspace",
-              "diff",
               ...(me !== null ? (["settings"] as const) : []),
               ...(me?.effectiveRole === "admin" ? (["admin"] as const) : []),
             ] as const

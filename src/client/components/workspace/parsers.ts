@@ -7,7 +7,7 @@ import {
   parseRecord,
   parseString,
 } from "../../../shared/runtime-guards.js";
-import type { WorkspaceModelItem } from "../../workspace-state.js";
+import type { PrismDecisionSummary, WorkspaceModelItem } from "../../workspace-state.js";
 
 export interface ThreadSummary {
   readonly id: string;
@@ -63,6 +63,7 @@ export interface TurnResponseData {
     readonly contentText: string;
     readonly createdAt: number;
   };
+  readonly decision?: PrismDecisionSummary | null;
 }
 
 export interface TranscriptSearchHit {
@@ -158,6 +159,24 @@ export function parseThreadDetail(value: unknown): ThreadDetailData | null {
   return { thread: { id, title }, messages };
 }
 
+function parsePrismDecision(value: unknown): PrismDecisionSummary | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const model = parseString(rec["model"]);
+  const route = parseString(rec["route"]);
+  const confidence = parseFiniteNumber(rec["confidence"]);
+  const offTopicProb = parseFiniteNumber(rec["offTopicProb"]);
+  if (
+    model === null ||
+    (route !== "on_topic" && route !== "detour" && route !== "clarify") ||
+    confidence === null ||
+    offTopicProb === null
+  ) {
+    return null;
+  }
+  return { model, route, confidence, offTopicProb };
+}
+
 export function parseTurnResponse(value: unknown): TurnResponseData | null {
   const rec = parseRecord(value);
   if (rec === null) return null;
@@ -168,7 +187,12 @@ export function parseTurnResponse(value: unknown): TurnResponseData | null {
   const contentText = parseString(msgRec["contentText"]);
   const createdAt = parseFiniteNumber(msgRec["createdAt"]);
   if (id === null || contentText === null || createdAt === null) return null;
-  return { title, assistantMessage: { id, contentText, createdAt } };
+  const decision = rec["decision"] === undefined ? undefined : parsePrismDecision(rec["decision"]);
+  return {
+    title,
+    assistantMessage: { id, contentText, createdAt },
+    ...(decision !== undefined ? { decision } : {}),
+  };
 }
 
 function parseTranscriptSearchHit(value: unknown): TranscriptSearchHit | null {

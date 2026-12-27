@@ -13,6 +13,7 @@ interface PromptsTabProps {
   readonly onDraftChange: (value: string) => void;
   readonly onChangeSummaryChange: (value: string) => void;
   readonly onPublish: (e: FormEvent) => void;
+  readonly onOpenDiffViewer?: () => void;
 }
 
 export function PromptsTab({
@@ -25,6 +26,7 @@ export function PromptsTab({
   onDraftChange,
   onChangeSummaryChange,
   onPublish,
+  onOpenDiffViewer,
 }: PromptsTabProps): ReactElement {
   const latestContent = versions[0]?.content_md ?? "";
   const diffResult = computeSplitDiff(latestContent, draftMd, {
@@ -37,6 +39,25 @@ export function PromptsTab({
       <div className="panel">
         <div className="panel-head">
           <strong>Prompts</strong>
+          <a
+            href="/diff"
+            className="btn btn-sm"
+            onClick={(e) => {
+              if (
+                onOpenDiffViewer !== undefined &&
+                e.button === 0 &&
+                !e.metaKey &&
+                !e.ctrlKey &&
+                !e.shiftKey &&
+                !e.altKey
+              ) {
+                e.preventDefault();
+                onOpenDiffViewer();
+              }
+            }}
+          >
+            Split Diff Viewer
+          </a>
         </div>
         <div className="panel-body">
           {prompts.map((p) => (

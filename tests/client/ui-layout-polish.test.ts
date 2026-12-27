@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { App } from "../../src/client/App.js";
 import { AppHeader } from "../../src/client/app/AppHeader.js";
+import { AdminConsole } from "../../src/client/components/AdminConsole.js";
 import { BlueprintLanding } from "../../src/client/components/BlueprintLanding.js";
 import { SettingsView } from "../../src/client/components/SettingsView.js";
 import { ChatPane } from "../../src/client/components/workspace/ChatPane.js";
@@ -10,6 +11,7 @@ import { LearningMapSvgContent } from "../../src/client/components/workspace/Lea
 import {
   computeMapLayout,
   MAP_NODE_WIDTH,
+  parseTurnResponse,
   wrapNodeLabel,
 } from "../../src/client/components/workspace/parsers.js";
 import { ThreadSidebar } from "../../src/client/components/workspace/ThreadSidebar.js";
@@ -154,8 +156,13 @@ describe("header, footer, settings, overview, and toolbar polish", () => {
     );
     expect(healthyHeaderHtml).not.toContain(">Privacy<");
     expect(healthyHeaderHtml).not.toContain(">Terms<");
+    expect(healthyHeaderHtml).not.toContain(">Diff Viewer<");
     expect(healthyHeaderHtml).not.toContain("api: ok");
     expect(healthyHeaderHtml).not.toContain("health-error-banner");
+
+    const adminHtml = renderToStaticMarkup(createElement(AdminConsole));
+    expect(adminHtml).toContain("Split Diff Viewer");
+    expect(adminHtml).toContain('href="/diff"');
 
     const errorHeaderHtml = renderToStaticMarkup(
       createElement(AppHeader, {
@@ -228,6 +235,46 @@ describe("header, footer, settings, overview, and toolbar polish", () => {
     expect(chatHtml).toContain("ws-chat-height-md");
     expect(chatHtml).toContain("Cycle conversation height");
     expect(chatHtml).toContain('aria-label="Hide conversation pane"');
+
+    const parsedTurn = parseTurnResponse({
+      title: "Tokens",
+      assistantMessage: { id: "a1", contentText: "Off topic reply", createdAt: 1_700_000_000_000 },
+      decision: { model: "sarvam-prism", route: "detour", confidence: 0.88, offTopicProb: 0.91 },
+    });
+    expect(parsedTurn?.decision).toEqual({
+      model: "sarvam-prism",
+      route: "detour",
+      confidence: 0.88,
+      offTopicProb: 0.91,
+    });
+
+    const prismChatHtml = renderToStaticMarkup(
+      createElement(ChatPane, {
+        lastRequestId: null,
+        activeTopicTitle: "Tokens",
+        signedIn: true,
+        messages: [
+          {
+            id: "a1",
+            role: "assistant",
+            text: "Noted detour.",
+            createdAtMs: 1_700_000_000_000,
+            prismDecision: {
+              model: "sarvam-prism",
+              route: "detour",
+              confidence: 0.88,
+              offTopicProb: 0.91,
+            },
+          },
+        ],
+        sending: false,
+        prefillRequest: null,
+        onSubmitMessage: async () => true,
+      }),
+    );
+    expect(prismChatHtml).toContain("Prism: detour 88%");
+    expect(prismChatHtml).toContain("is-detour");
+    expect(prismChatHtml).not.toContain("style=");
 
     const signedInWorkspace = renderToStaticMarkup(
       createElement(WorkspaceView, {
