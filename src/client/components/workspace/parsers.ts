@@ -1,13 +1,16 @@
 import type { CartridgeBundle } from "../../../shared/cartridge-schema.js";
+import type { DocIntelProviderId } from "../../../shared/doc-intel.js";
 import type { LearningMap as LearningMapModel, LearningNode } from "../../../shared/learning-map.js";
 import {
   parseArray,
   parseBoolean,
   parseFiniteNumber,
+  parseLiteral,
   parseRecord,
   parseString,
 } from "../../../shared/runtime-guards.js";
 import type { PrismDecisionSummary, WorkspaceModelItem } from "../../workspace-state.js";
+import type { WorkspacePrefetch } from "./workspace-prefetch.js";
 
 export interface ThreadSummary {
   readonly id: string;
@@ -18,7 +21,7 @@ export interface ThreadSummary {
 
 export interface WorkspaceViewProps {
   readonly starters: readonly CartridgeBundle[];
-  readonly activeBundle: CartridgeBundle;
+  readonly activeBundle: CartridgeBundle | null;
   readonly onSelectBundle: (bundle: CartridgeBundle) => void;
   readonly signedIn?: boolean;
   readonly initialThreadId?: string | null;
@@ -28,6 +31,10 @@ export interface WorkspaceViewProps {
   readonly initialThreads?: readonly ThreadSummary[];
   readonly threadsLoaded?: boolean;
   readonly onThreadsLoaded?: (threads: readonly ThreadSummary[]) => void;
+  readonly startersLoading?: boolean;
+  readonly starterError?: string | null;
+  readonly onRetryStarters?: () => void;
+  readonly workspacePrefetch?: WorkspacePrefetch | null;
 }
 
 export type Orientation = "LR" | "TD";
@@ -46,14 +53,29 @@ export interface PrefillRequest {
   readonly version: number;
 }
 
+export interface ThreadCompactionSummary {
+  readonly id: string;
+  readonly summaryMarkdown: string;
+  readonly coveredMessageCount: number;
+  readonly modelUsed: string;
+  readonly createdAt: number;
+}
+
+export interface ThreadPagination {
+  readonly hasMore: boolean;
+  readonly nextBefore: string | null;
+}
+
 export interface ThreadDetailData {
   readonly thread: { readonly id: string; readonly title: string };
+  readonly compaction?: ThreadCompactionSummary | null;
   readonly messages: ReadonlyArray<{
     readonly id: string;
     readonly role: string;
     readonly contentText: string;
     readonly createdAt: number;
   }>;
+  readonly pagination?: ThreadPagination;
 }
 
 export interface TurnResponseData {
@@ -147,6 +169,51 @@ function parseThreadMessage(
 
 const parseThreadMessages = parseArray(parseThreadMessage);
 
+const parseDocProviderLiteral = parseLiteral<DocIntelProviderId>("sarvam", "azure");
+
+export function parsePreferredDocProvider(value: unknown): DocIntelProviderId | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  return parseDocProviderLiteral(rec["docIntelProvider"]);
+}
+
+function parseThreadCompaction(value: unknown): ThreadCompactionSummary | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const summaryMarkdown =
+    parseString(rec["summary_markdown"]) ?? parseString(rec["summaryMarkdown"]);
+  const coveredMessageCount =
+    parseFiniteNumber(rec["covered_message_count"]) ??
+    parseFiniteNumber(rec["coveredMessageCount"]);
+  const modelUsed = parseString(rec["model_used"]) ?? parseString(rec["modelUsed"]);
+  const createdAt = parseFiniteNumber(rec["created_at"]) ?? parseFiniteNumber(rec["createdAt"]);
+  if (
+    id === null ||
+    summaryMarkdown === null ||
+    coveredMessageCount === null ||
+    modelUsed === null ||
+    createdAt === null
+  ) {
+    return null;
+  }
+  return { id, summaryMarkdown, coveredMessageCount, modelUsed, createdAt };
+}
+
+function parseThreadPagination(value: unknown): ThreadPagination | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const hasMore = parseBoolean(rec["hasMore"]);
+  if (hasMore === null) return null;
+  const rawNext = rec["nextBefore"];
+  if (rawNext === null || rawNext === undefined) {
+    return { hasMore, nextBefore: null };
+  }
+  const nextBefore = parseString(rawNext);
+  if (nextBefore === null) return null;
+  return { hasMore, nextBefore };
+}
+
 export function parseThreadDetail(value: unknown): ThreadDetailData | null {
   const rec = parseRecord(value);
   if (rec === null) return null;
@@ -156,7 +223,32 @@ export function parseThreadDetail(value: unknown): ThreadDetailData | null {
   const title = parseString(threadRec["title"]);
   const messages = parseThreadMessages(rec["messages"]);
   if (id === null || title === null || messages === null) return null;
-  return { thread: { id, title }, messages };
+
+  let compaction: ThreadCompactionSummary | null | undefined;
+  const rawCompaction = rec["compaction"];
+  if (rawCompaction === null) {
+    compaction = null;
+  } else if (rawCompaction !== undefined) {
+    const parsedCompaction = parseThreadCompaction(rawCompaction);
+    if (parsedCompaction !== null) {
+      compaction = parsedCompaction;
+    }
+  }
+
+  let pagination: ThreadPagination | undefined;
+  if (rec["pagination"] !== undefined) {
+    const parsedPagination = parseThreadPagination(rec["pagination"]);
+    if (parsedPagination !== null) {
+      pagination = parsedPagination;
+    }
+  }
+
+  return {
+    thread: { id, title },
+    messages,
+    ...(compaction !== undefined ? { compaction } : {}),
+    ...(pagination !== undefined ? { pagination } : {}),
+  };
 }
 
 function parsePrismDecision(value: unknown): PrismDecisionSummary | null {

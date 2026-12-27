@@ -168,6 +168,7 @@ describe("GitSnapshotPanel, ThreadSidebar, ChatPane, WorkspaceToolbar, and Admin
       createElement(GitSnapshotPanel, {
         state: {
           kind: "prepared",
+          threadId: "thr_1",
           repoName: "prismoar-snap-1",
           branch: "main",
           contentSha256: "abcdef0123456789abcdef0123456789",

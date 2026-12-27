@@ -137,26 +137,117 @@ export function registerWorkspaceThreadRoutes(
       return auth.response;
     }
     const threadId = c.req.param("id") ?? "";
+    const rawLimit = c.req.query("limit");
+    const parsedLimit = rawLimit !== undefined && rawLimit.trim().length > 0 ? Number(rawLimit) : 50;
+    const safeLimit = Number.isFinite(parsedLimit)
+      ? Math.max(1, Math.min(100, Math.floor(parsedLimit)))
+      : 50;
+    const includeCompacted = c.req.query("includeCompacted") === "true";
+
+    const rawBefore = c.req.query("before");
+    let beforeCreatedAt: number | null = null;
+    let beforeId: string | null = null;
+    if (rawBefore !== undefined && rawBefore.length > 0) {
+      const sepIndex = rawBefore.indexOf(":");
+      const tsPart = sepIndex > 0 ? rawBefore.slice(0, sepIndex) : "";
+      const idPart = sepIndex > 0 ? rawBefore.slice(sepIndex + 1) : "";
+      const tsNum = Number(tsPart);
+      if (
+        sepIndex <= 0 ||
+        !/^\d+$/.test(tsPart) ||
+        !Number.isSafeInteger(tsNum) ||
+        tsNum <= 0 ||
+        idPart.length === 0 ||
+        idPart.length > 128
+      ) {
+        return jsonResponse<null>(
+          requestId,
+          errorEnvelope({
+            requestId,
+            statusCode: 400,
+            responseCode: "INVALID_CURSOR",
+            message: "Invalid pagination cursor.",
+            retryable: false,
+          }),
+        );
+      }
+      beforeCreatedAt = tsNum;
+      beforeId = idPart;
+    }
+
     const now = Date.now();
-    const thread = await auth.db
+    const threadStmt = auth.db
       .prepare(
-        `SELECT id, title, title_source, mode, starter_id, graph_state_json, active_compaction_id, last_export_hash, last_activity_at, expires_at, created_at
-         FROM threads WHERE id = ?1 AND user_id = ?2 AND expires_at > ?3`,
+        `SELECT
+           t.id, t.title, t.title_source, t.mode, t.starter_id, t.graph_state_json,
+           t.active_compaction_id, t.last_export_hash, t.last_activity_at, t.expires_at, t.created_at,
+           c.id AS compaction_id,
+           c.summary_markdown AS compaction_summary_markdown,
+           c.covered_message_count AS compaction_covered_message_count,
+           c.model_used AS compaction_model_used,
+           c.created_at AS compaction_created_at
+         FROM threads t
+         LEFT JOIN compactions c ON c.id = t.active_compaction_id
+         WHERE t.id = ?1 AND t.user_id = ?2 AND t.expires_at > ?3
+         LIMIT 1`,
       )
-      .bind(threadId, auth.session.userId, now)
-      .first<{
-        id: string;
-        title: string;
-        title_source: string;
-        mode: string;
-        starter_id: string | null;
-        graph_state_json: string | null;
-        active_compaction_id: string | null;
-        last_export_hash: string | null;
-        last_activity_at: number;
-        expires_at: number;
-        created_at: number;
-      }>();
+      .bind(threadId, auth.session.userId, now);
+
+    const compactionFilter = includeCompacted ? "" : " AND compaction_id IS NULL";
+    const messagesStmt =
+      beforeCreatedAt !== null && beforeId !== null
+        ? auth.db
+            .prepare(
+              `SELECT id, role, content_text, token_estimate, compaction_id, created_at
+               FROM messages
+               WHERE thread_id = ?1${compactionFilter}
+                 AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
+               ORDER BY created_at DESC, id DESC
+               LIMIT ?4`,
+            )
+            .bind(threadId, beforeCreatedAt, beforeId, safeLimit + 1)
+        : auth.db
+            .prepare(
+              `SELECT id, role, content_text, token_estimate, compaction_id, created_at
+               FROM messages
+               WHERE thread_id = ?1${compactionFilter}
+               ORDER BY created_at DESC, id DESC
+               LIMIT ?2`,
+            )
+            .bind(threadId, safeLimit + 1);
+
+    const batchResults = await auth.db.batch([threadStmt, messagesStmt]);
+
+    interface JoinedThreadRow {
+      id: string;
+      title: string;
+      title_source: string;
+      mode: string;
+      starter_id: string | null;
+      graph_state_json: string | null;
+      active_compaction_id: string | null;
+      last_export_hash: string | null;
+      last_activity_at: number;
+      expires_at: number;
+      created_at: number;
+      compaction_id: string | null;
+      compaction_summary_markdown: string | null;
+      compaction_covered_message_count: number | null;
+      compaction_model_used: string | null;
+      compaction_created_at: number | null;
+    }
+
+    interface MessageRow {
+      id: string;
+      role: string;
+      content_text: string;
+      token_estimate: number;
+      compaction_id: string | null;
+      created_at: number;
+    }
+
+    const threadRows = (batchResults[0]?.results ?? []) as JoinedThreadRow[];
+    const thread = threadRows[0] ?? null;
 
     if (thread === null) {
       return jsonResponse<null>(
@@ -171,33 +262,28 @@ export function registerWorkspaceThreadRoutes(
       );
     }
 
-    const messagesRes = await auth.db
-      .prepare(
-        `SELECT id, role, content_text, token_estimate, compaction_id, created_at
-         FROM messages WHERE thread_id = ?1 ORDER BY created_at ASC LIMIT 200`,
-      )
-      .bind(threadId)
-      .all<{
-        id: string;
-        role: string;
-        content_text: string;
-        token_estimate: number;
-        compaction_id: string | null;
-        created_at: number;
-      }>();
+    const rawMessages = (batchResults[1]?.results ?? []) as MessageRow[];
+    const hasMore = rawMessages.length > safeLimit;
+    const pageDesc = hasMore ? rawMessages.slice(0, safeLimit) : rawMessages;
+    const pageAsc = [...pageDesc].reverse();
+    const oldest = pageAsc[0];
+    const nextBefore =
+      hasMore && oldest !== undefined ? `${oldest.created_at}:${oldest.id}` : null;
 
     const compaction =
-      thread.active_compaction_id !== null
-        ? await auth.db
-            .prepare(`SELECT id, summary_markdown, covered_message_count, model_used, created_at FROM compactions WHERE id = ?1`)
-            .bind(thread.active_compaction_id)
-            .first<{
-              id: string;
-              summary_markdown: string;
-              covered_message_count: number;
-              model_used: string;
-              created_at: number;
-            }>()
+      thread.active_compaction_id !== null &&
+      thread.compaction_id !== null &&
+      thread.compaction_summary_markdown !== null &&
+      thread.compaction_covered_message_count !== null &&
+      thread.compaction_model_used !== null &&
+      thread.compaction_created_at !== null
+        ? {
+            id: thread.compaction_id,
+            summary_markdown: thread.compaction_summary_markdown,
+            covered_message_count: thread.compaction_covered_message_count,
+            model_used: thread.compaction_model_used,
+            created_at: thread.compaction_created_at,
+          }
         : null;
 
     return jsonResponse(
@@ -218,7 +304,7 @@ export function registerWorkspaceThreadRoutes(
             createdAt: thread.created_at,
           },
           compaction,
-          messages: (messagesRes.results ?? []).map((m) => ({
+          messages: pageAsc.map((m) => ({
             id: m.id,
             role: m.role,
             contentText: m.content_text,
@@ -226,6 +312,10 @@ export function registerWorkspaceThreadRoutes(
             compactionId: m.compaction_id,
             createdAt: m.created_at,
           })),
+          pagination: {
+            hasMore,
+            nextBefore,
+          },
         },
         message: "Thread loaded.",
       }),

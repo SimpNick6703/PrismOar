@@ -25,6 +25,10 @@ import type { AuthProviderInfo } from "./components/AuthPopover.js";
 import { BlueprintLanding, type RecentPathSummary } from "./components/BlueprintLanding.js";
 import { CircuitMiniGame } from "./components/CircuitMiniGame.js";
 import {
+  createWorkspacePrefetch,
+  type WorkspacePrefetch,
+} from "./components/workspace/workspace-prefetch.js";
+import {
   isUnmodifiedPrimaryClick,
   pathToRoute,
   routeToPath,
@@ -33,6 +37,15 @@ import {
 import { fetchStarterBundles, formatStarterLoadError } from "./starters.js";
 
 export { ROUTE_META, type RouteMetaEntry, type RouteTab };
+
+let workspaceChunkPromise: Promise<typeof import("./components/WorkspaceView.js")> | null = null;
+
+function loadWorkspaceViewModule(): Promise<typeof import("./components/WorkspaceView.js")> {
+  if (workspaceChunkPromise === null) {
+    workspaceChunkPromise = import("./components/WorkspaceView.js");
+  }
+  return workspaceChunkPromise;
+}
 
 const AdminConsole = lazy(() =>
   import("./components/AdminConsole.js").then((mod) => ({ default: mod.AdminConsole })),
@@ -47,7 +60,7 @@ const SplitDiffDemo = lazy(() =>
   import("./components/SplitDiffDemo.js").then((mod) => ({ default: mod.SplitDiffDemo })),
 );
 const WorkspaceView = lazy(() =>
-  import("./components/WorkspaceView.js").then((mod) => ({ default: mod.WorkspaceView })),
+  loadWorkspaceViewModule().then((mod) => ({ default: mod.WorkspaceView })),
 );
 
 /**
@@ -97,6 +110,8 @@ export function App(): ReactElement {
   const [threadsLoaded, setThreadsLoaded] = useState(false);
   const [pendingTopic, setPendingTopic] = useState<string | null>(null);
   const [launchThreadId, setLaunchThreadId] = useState<string | null>(null);
+  const [workspacePrefetch, setWorkspacePrefetch] = useState<WorkspacePrefetch | null>(null);
+  const workspacePrefetchRef = useRef<WorkspacePrefetch | null>(null);
   const [providers, setProviders] = useState<readonly AuthProviderInfo[]>([]);
   const [me, setMe] = useState<MePayload | null>(null);
   const [authMenuOpen, setAuthMenuOpen] = useState(false);
@@ -167,6 +182,9 @@ export function App(): ReactElement {
       setRecentPaths([]);
       setThreadsLoaded(false);
       recentThreadsRequestedRef.current = false;
+      workspacePrefetchRef.current?.cancel();
+      workspacePrefetchRef.current = null;
+      setWorkspacePrefetch(null);
       return null;
     } catch {
       setMe(null);
@@ -218,7 +236,7 @@ export function App(): ReactElement {
     let active = true;
     async function loadRecentPaths(): Promise<void> {
       try {
-        const thrRes = await apiFetch("/api/threads?limit=6", parseRecentPaths);
+        const thrRes = await apiFetch("/api/threads?limit=8", parseRecentPaths);
         if (
           active &&
           thrRes.ok &&
@@ -285,13 +303,49 @@ export function App(): ReactElement {
     }
   }, []);
 
+  const beginWorkspacePrefetch = useCallback(
+    (isSignedIn: boolean, threadId: string | null): void => {
+      void loadWorkspaceViewModule();
+      if (!startersRequestedRef.current) {
+        startersRequestedRef.current = true;
+        void loadStarters();
+      }
+      if (isSignedIn) {
+        workspacePrefetchRef.current?.cancel();
+        const nextPrefetch = createWorkspacePrefetch({
+          includeThreads: !threadsLoaded,
+          threadId,
+        });
+        workspacePrefetchRef.current = nextPrefetch;
+        setWorkspacePrefetch(nextPrefetch);
+      }
+    },
+    [loadStarters, threadsLoaded],
+  );
+
   useEffect(() => {
-    if (route !== "workspace" || startersRequestedRef.current) {
+    if (route !== "workspace") {
+      if (workspacePrefetchRef.current !== null) {
+        workspacePrefetchRef.current.cancel();
+        workspacePrefetchRef.current = null;
+        setWorkspacePrefetch(null);
+      }
       return;
     }
-    startersRequestedRef.current = true;
-    void loadStarters();
-  }, [route, loadStarters]);
+    void loadWorkspaceViewModule();
+    if (!startersRequestedRef.current) {
+      startersRequestedRef.current = true;
+      void loadStarters();
+    }
+    if (me !== null && workspacePrefetchRef.current === null) {
+      const nextPrefetch = createWorkspacePrefetch({
+        includeThreads: !threadsLoaded,
+        threadId: launchThreadId,
+      });
+      workspacePrefetchRef.current = nextPrefetch;
+      setWorkspacePrefetch(nextPrefetch);
+    }
+  }, [route, me, threadsLoaded, launchThreadId, loadStarters]);
 
   async function handleLogout(): Promise<void> {
     const csrf = readCookie("__Host-csrf");
@@ -299,6 +353,9 @@ export function App(): ReactElement {
       method: "POST",
       headers: { "X-CSRF-Token": csrf },
     });
+    workspacePrefetchRef.current?.cancel();
+    workspacePrefetchRef.current = null;
+    setWorkspacePrefetch(null);
     setMe(null);
     setRecentPaths([]);
     setThreadsLoaded(false);
@@ -346,17 +403,19 @@ export function App(): ReactElement {
     }
     setLaunchThreadId(null);
     setPendingTopic(topic);
+    beginWorkspacePrefetch(me !== null, null);
     navigate("workspace");
   }
 
   function handleOpenRecentPath(threadId: string): void {
     setPendingTopic(null);
     setLaunchThreadId(threadId);
+    beginWorkspacePrefetch(me !== null, threadId);
     navigate("workspace");
   }
 
   const handleWorkspaceThreadsLoaded = useCallback((loaded: readonly RecentPathSummary[]): void => {
-    setRecentPaths(loaded.slice(0, 6));
+    setRecentPaths(loaded.slice(0, 8));
     setThreadsLoaded(true);
     recentThreadsRequestedRef.current = true;
   }, []);
@@ -374,9 +433,10 @@ export function App(): ReactElement {
       }
       setLaunchThreadId(null);
       setPendingTopic(null);
+      beginWorkspacePrefetch(me !== null, null);
       navigate("workspace");
     },
-    [navigate, starters],
+    [beginWorkspacePrefetch, me, navigate, starters],
   );
 
   const handleClearLaunchState = useCallback((): void => {
@@ -445,7 +505,7 @@ export function App(): ReactElement {
                 </p>
               }
             >
-              {route === "workspace" && activeBundle !== null && (
+              {route === "workspace" && (
                 <WorkspaceView
                   starters={starters}
                   activeBundle={activeBundle}
@@ -458,31 +518,11 @@ export function App(): ReactElement {
                   initialThreads={recentPaths}
                   threadsLoaded={threadsLoaded}
                   onThreadsLoaded={handleWorkspaceThreadsLoaded}
+                  startersLoading={startersLoading}
+                  starterError={starterError}
+                  onRetryStarters={() => void loadStarters()}
+                  workspacePrefetch={workspacePrefetch}
                 />
-              )}
-              {route === "workspace" && activeBundle === null && starterError !== null && (
-                <section className="starter-error-card" role="alert" aria-live="assertive">
-                  <h1>Unable to load starter bundles</h1>
-                  <p className="starter-error-detail">{starterError}</p>
-                  <div>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      onClick={() => void loadStarters()}
-                      disabled={startersLoading}
-                    >
-                      {startersLoading ? "Retrying..." : "Retry"}
-                    </button>
-                  </div>
-                </section>
-              )}
-              {route === "workspace" && activeBundle === null && starterError === null && (
-                <section className="legal-card">
-                  <h1>Workspace</h1>
-                  <p className="starter-meta" role="status" aria-live="polite">
-                    Loading starter bundles...
-                  </p>
-                </section>
               )}
               {route === "diff" && <SplitDiffDemo />}
               {route === "settings" && me !== null && (

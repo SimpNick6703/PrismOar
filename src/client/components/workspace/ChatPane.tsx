@@ -14,8 +14,37 @@ import { FormField } from "../FormField.js";
 import { PanelHeader } from "../PanelHeader.js";
 import { SafeMarkdown } from "../SafeMarkdown.js";
 import { ScrollableRegion } from "../ScrollableRegion.js";
-import type { PrefillRequest } from "./parsers.js";
+import type { PrefillRequest, ThreadCompactionSummary } from "./parsers.js";
 import { useTtsPlayer, type TtsStatus } from "./useTtsPlayer.js";
+
+export const DEFAULT_VISIBLE_MESSAGES = 30;
+
+export interface MessageWindow {
+  readonly startIndex: number;
+  readonly hiddenCount: number;
+  readonly nextVisibleCount: number;
+}
+
+/**
+ * Computes the client-side render window for long loaded transcripts (>30 messages).
+ */
+export function computeVisibleMessageWindow(
+  totalCount: number,
+  visibleCount: number,
+  chunkSize = DEFAULT_VISIBLE_MESSAGES,
+): MessageWindow {
+  const safeChunk = Math.max(1, Math.floor(chunkSize));
+  const safeVisible = Math.max(safeChunk, Math.floor(visibleCount));
+  if (totalCount <= safeVisible) {
+    return { startIndex: 0, hiddenCount: 0, nextVisibleCount: safeVisible };
+  }
+  const startIndex = totalCount - safeVisible;
+  return {
+    startIndex,
+    hiddenCount: startIndex,
+    nextVisibleCount: Math.min(totalCount, safeVisible + safeChunk),
+  };
+}
 
 interface ChatComposerProps {
   readonly sending: boolean;
@@ -81,6 +110,12 @@ interface MessageListProps {
   readonly ttsStatus: TtsStatus;
   readonly ttsErrorMessage: string | null;
   readonly onToggleSpeak: (messageId: string, text: string) => Promise<void>;
+  readonly compaction?: ThreadCompactionSummary | null;
+  readonly hasMoreMessages?: boolean;
+  readonly loadingEarlier?: boolean;
+  readonly onLoadEarlier?: (() => Promise<void>) | undefined;
+  readonly visibleCount: number;
+  readonly onRevealEarlierLocal: () => void;
 }
 
 const MessageList = memo(function MessageList({
@@ -90,7 +125,17 @@ const MessageList = memo(function MessageList({
   ttsStatus,
   ttsErrorMessage,
   onToggleSpeak,
+  compaction = null,
+  hasMoreMessages = false,
+  loadingEarlier = false,
+  onLoadEarlier,
+  visibleCount,
+  onRevealEarlierLocal,
 }: MessageListProps): ReactElement {
+  const windowInfo = computeVisibleMessageWindow(messages.length, visibleCount);
+  const visibleMessages =
+    windowInfo.startIndex > 0 ? messages.slice(windowInfo.startIndex) : messages;
+
   return (
     <ScrollableRegion
       className="msg-list ws-msg-scroll"
@@ -98,7 +143,35 @@ const MessageList = memo(function MessageList({
       ariaLive="polite"
       label="Conversation history"
     >
-      {messages.map((msg) => {
+      {compaction !== null && (
+        <div className="msg-item system" role="note" aria-label="Earlier conversation summary">
+          <div className="msg-meta">
+            <span>compaction summary</span>
+            <span>{compaction.coveredMessageCount} earlier message(s)</span>
+          </div>
+          <SafeMarkdown text={compaction.summaryMarkdown} />
+        </div>
+      )}
+      {hasMoreMessages && onLoadEarlier !== undefined && (
+        <div className="ws-msg-actions">
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={loadingEarlier}
+            onClick={() => void onLoadEarlier()}
+          >
+            {loadingEarlier ? "Loading earlier messages..." : "Load earlier messages"}
+          </button>
+        </div>
+      )}
+      {windowInfo.hiddenCount > 0 && (
+        <div className="ws-msg-actions">
+          <button type="button" className="btn btn-sm" onClick={onRevealEarlierLocal}>
+            Show earlier loaded messages ({windowInfo.hiddenCount} hidden)
+          </button>
+        </div>
+      )}
+      {visibleMessages.map((msg) => {
         const isActive = activeTtsMessageId === msg.id;
         const isLoading = isActive && ttsStatus === "loading";
         const isPlaying = isActive && ttsStatus === "playing";
@@ -188,6 +261,10 @@ export interface ChatPaneProps {
   readonly onSubmitMessage: (trimmedText: string) => Promise<boolean>;
   readonly onCollapse?: () => void;
   readonly hideButtonRef?: RefObject<HTMLButtonElement | null>;
+  readonly compaction?: ThreadCompactionSummary | null;
+  readonly hasMoreMessages?: boolean;
+  readonly loadingEarlier?: boolean;
+  readonly onLoadEarlier?: (() => Promise<void>) | undefined;
 }
 
 export function ChatPane({
@@ -202,15 +279,21 @@ export function ChatPane({
   onSubmitMessage,
   onCollapse,
   hideButtonRef,
+  compaction = null,
+  hasMoreMessages = false,
+  loadingEarlier = false,
+  onLoadEarlier,
 }: ChatPaneProps): ReactElement {
   const { activeMessageId, status, errorMessage, toggleSpeak, stop } = useTtsPlayer();
   const [speechLanguage, setSpeechLanguage] = useState<string>(
     () => getTtsPreferences().language,
   );
   const [chatHeight, setChatHeight] = useState<ChatHeightPreset>(readInitialChatHeight);
+  const [visibleCount, setVisibleCount] = useState<number>(DEFAULT_VISIBLE_MESSAGES);
 
   useEffect(() => {
     stop();
+    setVisibleCount(DEFAULT_VISIBLE_MESSAGES);
   }, [activeThreadId, signedIn, stop]);
 
   function cycleChatHeight(): void {
@@ -294,6 +377,16 @@ export function ChatPane({
           ttsErrorMessage={errorMessage}
           onToggleSpeak={(messageId, text) =>
             toggleSpeak(messageId, text, speechLanguage || undefined)
+          }
+          compaction={compaction}
+          hasMoreMessages={hasMoreMessages}
+          loadingEarlier={loadingEarlier}
+          onLoadEarlier={onLoadEarlier}
+          visibleCount={visibleCount}
+          onRevealEarlierLocal={() =>
+            setVisibleCount((prev) =>
+              computeVisibleMessageWindow(messages.length, prev).nextVisibleCount,
+            )
           }
         />
         <ChatComposer
