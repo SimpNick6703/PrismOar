@@ -1,7 +1,7 @@
 /**
  * Shared Document Intelligence constants, Indian + English BCP-47 languages,
- * upload limits (aligned with Cloudflare Workers Free 100 MB body cap, 28 MB
- * inline base64 RAM guard, and 20 MB per-file cap), and magic-byte validation.
+ * upload limits (aligned with Cloudflare Workers Free 100 MB body cap, 21 MiB
+ * streaming multipart cap, and 10-20 MB per-file caps), and magic-byte validation.
  */
 
 export interface DocIntelLanguage {
@@ -42,9 +42,14 @@ export const TTS_LANGUAGES: readonly DocIntelLanguage[] = DOC_INTEL_LANGUAGES.fi
 );
 
 const DOC_INTEL_LANGUAGE_SET = new Set<string>(DOC_INTEL_LANGUAGES.map((lang) => lang.code));
+const TTS_LANGUAGE_SET = new Set<string>(TTS_LANGUAGES.map((lang) => lang.code));
 
 export function isSupportedDocIntelLanguage(code: string): boolean {
   return DOC_INTEL_LANGUAGE_SET.has(code);
+}
+
+export function isSupportedTtsLanguage(code: string): boolean {
+  return TTS_LANGUAGE_SET.has(code);
 }
 
 export type DocIntelProviderId = "sarvam" | "azure";
@@ -58,12 +63,9 @@ export const DOC_INTEL_LIMITS = {
   maxFilesPerRequest: 1,
   /** Per-file cap for Sarvam multipart upload (20 MB). */
   maxFileBytesSarvam: 20 * 1024 * 1024,
-  /**
-   * Per-file cap for Azure base64Source JSON body (10 MB raw -> ~13.3 MB base64,
-   * keeping UTF-16 JS string + JSON envelope within the 28 MB inline RAM guard).
-   */
+  /** Per-file cap for Azure Document Intelligence binary upload (10 MB). */
   maxFileBytesAzure: 10 * 1024 * 1024,
-  /** Inline base64 / image isolate memory guard protecting 128 MB Workers Free RAM. */
+  /** Inline isolate memory guard protecting 128 MB Workers Free RAM. */
   maxInlineRamBytes: 28 * 1024 * 1024,
   /** Maximum characters returned from extracted document Markdown. */
   maxExtractedChars: 64_000,
@@ -176,7 +178,7 @@ export function validateDocUpload(params: {
       status: 413,
       message:
         params.provider === "azure"
-          ? `File exceeds the ${maxMb} MB Azure inline-RAM limit (28 MB base64 guard).`
+          ? `File exceeds the ${maxMb} MB Azure per-file limit.`
           : `File exceeds the ${maxMb} MB per-file limit.`,
     };
   }

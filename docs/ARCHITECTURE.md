@@ -585,7 +585,7 @@ All checks execute client-side for UX **and** server-side before parsing, forwar
 | **TTS Input (`Bulbul`)** | UTF-8 text | `2,500` chars |
 | **Prompt Version (`prompts`)** | UTF-8 Markdown + XML role tags | `64 KB`/version |
 | **JSON Import (`import-json`)** | `.json` (strict schema + nested path/extension checks) | `5 MB` HTTP body |
-| **Doc Intelligence Upload (transient only)** | `.pdf` (`%PDF-`), `.png` (`89 50 4E 47 0D 0A 1A 0A`), `.jpg`/`.jpeg` (`FF D8 FF`) — **magic bytes mandatory**, raw binary discarded immediately after extraction; 23 BCP-47 languages (`en-IN` + 22 scheduled Indian languages) | `100 MB` Worker body cap · `20 MB`/file Sarvam multipart · `10 MB`/file Azure `base64Source` (`28 MB` inline RAM guard) · `1` file/job · `64K` extracted chars |
+| **Doc Intelligence Upload (transient only)** | `.pdf` (`%PDF-`), `.png` (`89 50 4E 47 0D 0A 1A 0A`), `.jpg`/`.jpeg` (`FF D8 FF`) — **magic bytes mandatory**, raw binary discarded immediately after extraction; 23 BCP-47 languages (`en-IN` + 22 scheduled Indian languages) | `21 MiB` streaming multipart cap · `20 MB`/file Sarvam multipart · `10 MB`/file Azure raw binary upload · `1` file/job · `64K` extracted chars |
 | **Audio Upload (Slice 2 `Saaras`, transient only)** | `.wav`/`.webm`/`.ogg`/`.mp3` (magic bytes checked, discarded after STT) | `5 MB`, `<= 30s` |
 
 **Explicitly blocked everywhere:** `.svg` (XSS vector), `.html`/`.htm`, `.js`/`.ts`/`.py`/`.rs`/`.yaml`/`.yml`/`.toml`, `.sh`/`.bat`/`.ps1`/`.exe`, `.zip`/`.tar`/`.gz`, and Office XML formats (`.docx`/`.xlsx`/`.pptx`) unless an XML-hardened parser is added later.

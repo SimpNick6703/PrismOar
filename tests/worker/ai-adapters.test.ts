@@ -11,7 +11,11 @@ import {
   classifyTurnWithPrism,
   routeDecision,
 } from "../../src/worker/providers/ai/sarvam-prism.js";
-import { synthesizeSpeech } from "../../src/worker/providers/ai/bulbul.js";
+import {
+  decodeBase64Audio,
+  decodeBase64WithLookupTable,
+  synthesizeSpeech,
+} from "../../src/worker/providers/ai/bulbul.js";
 
 describe("openai-compat adapter", () => {
   it("builds base-URL-clean endpoints without forcing /v2", () => {
@@ -236,16 +240,76 @@ describe("sarvam-prism adapter", () => {
     expect(res.offTopicProb).toBeCloseTo(0.91);
     expect(res.usage.inputTokens).toBe(38);
   });
+
+  it("caps parseProbMap entries and rejects oversized Prism responses", async () => {
+    const manyProbs: Record<string, number> = { on_topic: 0.9 };
+    for (let i = 0; i < 40; i += 1) {
+      manyProbs[`extra_${i}`] = 0.001;
+    }
+    const cappedFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          model: "sarvam-prism",
+          answers: {
+            route: {
+              choice: "on_topic",
+              probabilities: manyProbs,
+              confidence: 0.9,
+            },
+            off_topic: { noul: 0.05 },
+          },
+          usage: { input_tokens: 10, output_tokens: 0 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const capped = await classifyTurnWithPrism(
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "prism-test-key" },
+      { topicTitle: "Topic", activeNodeContext: "Node", message: "Question" },
+      cappedFetch,
+    );
+    expect(Object.keys(capped.probabilities).length).toBeLessThanOrEqual(16);
+
+    const oversizedFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response("{}", {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": String(128 * 1024),
+        },
+      }),
+    );
+    await expect(
+      classifyTurnWithPrism(
+        { baseUrl: "https://api.sarvam.ai/v2", apiKey: "prism-test-key" },
+        { topicTitle: "Topic", activeNodeContext: "Node", message: "Question" },
+        oversizedFetch,
+      ),
+    ).rejects.toThrow(/exceeds/i);
+
+    await expect(
+      routeDecision(
+        { baseUrl: "https://api.sarvam.ai/v2", apiKey: "prism-test-key" },
+        { input: "help", candidates: ["a", "b"] },
+        oversizedFetch,
+      ),
+    ).rejects.toThrow(/exceeds/i);
+  });
 });
 
 describe("bulbul TTS adapter", () => {
-  it("defaults to bulbul:v4-flash (language_code), supports bulbul:v3 (target_language_code), and blocks non-audio types", async () => {
-    const wavBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00]);
+  it("defaults to bulbul:v4-flash (language_code), prefers binary Accept, supports bulbul:v3, and blocks non-audio types", async () => {
+    const wavBytes = new Uint8Array([
+      0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45,
+    ]);
     const b64 = Buffer.from(wavBytes).toString("base64");
     const v4Fetch = vi.fn<typeof fetch>(async (url, init) => {
       expect(String(url)).toBe("https://api.sarvam.ai/text-to-speech");
       const headers = new Headers(init?.headers);
       expect(headers.get("api-subscription-key")).toBe("test-key");
+      const accept = headers.get("Accept") ?? "";
+      expect(accept.indexOf("audio/mpeg")).toBeGreaterThanOrEqual(0);
+      expect(accept.indexOf("audio/mpeg")).toBeLessThan(accept.indexOf("application/json"));
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
       expect(body["language_code"]).toBe("hi-IN");
       expect(body["target_language_code"]).toBeUndefined();
@@ -299,5 +363,74 @@ describe("bulbul TTS adapter", () => {
         badFetch,
       ),
     ).rejects.toThrow("Unsupported audio content type");
+  });
+
+  it("validates audio magic bytes in decodeBase64Audio, matches lookup-table fallback, and rejects oversized Bulbul responses", async () => {
+    const wavBytes = new Uint8Array([
+      0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74,
+    ]);
+    const mp3Id3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x01]);
+    const mp3SyncBytes = new Uint8Array([0xff, 0xfb, 0x90, 0x64]);
+    const oggBytes = new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02]);
+
+    const samples: Array<{ readonly bytes: Uint8Array; readonly mime: string }> = [
+      { bytes: wavBytes, mime: "audio/wav" },
+      { bytes: mp3Id3Bytes, mime: "audio/mpeg" },
+      { bytes: mp3SyncBytes, mime: "audio/mpeg" },
+      { bytes: oggBytes, mime: "audio/ogg" },
+    ];
+
+    for (const sample of samples) {
+      const b64 = Buffer.from(sample.bytes).toString("base64");
+      const decoded = decodeBase64Audio(b64);
+      expect(decoded.contentType).toBe(sample.mime);
+      expect(new Uint8Array(decoded.bytes)).toEqual(sample.bytes);
+      expect(decodeBase64WithLookupTable(b64)).toEqual(sample.bytes);
+    }
+
+    // Truncated 8-byte RIFF header without WAVE must be rejected
+    const truncatedRiff = Buffer.from(
+      new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00]),
+    ).toString("base64");
+    expect(() => decodeBase64Audio(truncatedRiff)).toThrow(/unrecognized audio/i);
+
+    // Arbitrary non-audio payload must be rejected
+    const htmlPayload = Buffer.from("<html>not audio</html>", "utf8").toString("base64");
+    expect(() => decodeBase64Audio(htmlPayload)).toThrow(/unrecognized audio/i);
+
+    // Oversized JSON and binary responses must be rejected
+    const oversizedJsonFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response("{}", {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": String(4 * 1024 * 1024),
+        },
+      }),
+    );
+    await expect(
+      synthesizeSpeech(
+        { baseUrl: "https://api.sarvam.ai", apiKey: "test-key" },
+        { text: "Hello" },
+        oversizedJsonFetch,
+      ),
+    ).rejects.toThrow(/exceeds/i);
+
+    const oversizedBinaryFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(new Uint8Array([0x49, 0x44, 0x33]), {
+        status: 200,
+        headers: {
+          "Content-Type": "audio/mpeg",
+          "Content-Length": String(3 * 1024 * 1024),
+        },
+      }),
+    );
+    await expect(
+      synthesizeSpeech(
+        { baseUrl: "https://api.sarvam.ai", apiKey: "test-key" },
+        { text: "Hello" },
+        oversizedBinaryFetch,
+      ),
+    ).rejects.toThrow(/exceeds/i);
   });
 });

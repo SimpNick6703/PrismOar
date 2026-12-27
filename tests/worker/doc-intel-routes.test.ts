@@ -761,4 +761,132 @@ describe("Document AI Worker routes", () => {
       harness.close();
     }
   });
+
+  it("rejects invalid provider with HTTP 400, sends raw binary to Azure, and records debugInfo on upstream 502", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      await seedUserSession(harness);
+      const env: AppEnv = {
+        DB: harness.db,
+        APP_ORIGIN: ORIGIN,
+        SARVAM_API_KEY: "sk_hosted_secret_9876",
+      };
+      const baseHeaders = {
+        Cookie: `__Host-session=${SESSION_TOKEN}; __Host-csrf=${CSRF_TOKEN}`,
+        Origin: ORIGIN,
+        "X-CSRF-Token": CSRF_TOKEN,
+      };
+
+      // 1. Invalid provider on POST -> 400 INVALID_PROVIDER
+      const badPostForm = new FormData();
+      badPostForm.append("file", new File([PDF_BYTES], "doc.pdf", { type: "application/pdf" }));
+      badPostForm.append("provider", "bogus-provider");
+      const badPost = await callWorker(
+        "/api/doc-intel/jobs",
+        { method: "POST", headers: baseHeaders, body: badPostForm },
+        env,
+      );
+      expect(badPost.status).toBe(400);
+      expect(((await badPost.json()) as { responseCode: string }).responseCode).toBe(
+        "INVALID_PROVIDER",
+      );
+
+      // 2. Invalid provider on GET -> 400 INVALID_PROVIDER
+      const badGet = await callWorker(
+        "/api/doc-intel/jobs/sarvam_job_0001?provider=bogus-provider",
+        { method: "GET", headers: { Cookie: `__Host-session=${SESSION_TOKEN}` } },
+        env,
+      );
+      expect(badGet.status).toBe(400);
+      expect(((await badGet.json()) as { responseCode: string }).responseCode).toBe(
+        "INVALID_PROVIDER",
+      );
+
+      // 3. Valid Azure upload forwards raw binary Blob with Content-Type: application/pdf (no base64 JSON)
+      let seenAzureContentType = "";
+      let seenAzureBodyBytes: Uint8Array | null = null;
+      globalThis.fetch = vi.fn<typeof fetch>(async (_url, init) => {
+        seenAzureContentType = new Headers(init?.headers).get("Content-Type") ?? "";
+        expect(init?.body).toBeInstanceOf(Blob);
+        seenAzureBodyBytes = new Uint8Array(await (init?.body as Blob).arrayBuffer());
+        return new Response(null, {
+          status: 202,
+          headers: {
+            "Operation-Location":
+              "https://contoso.cognitiveservices.azure.com/documentintelligence/documentModels/prebuilt-layout/analyzeResults/res_bin1234567?api-version=2024-11-30",
+          },
+        });
+      });
+      const azureForm = new FormData();
+      azureForm.append("file", new File([PDF_BYTES], "binary.pdf", { type: "application/pdf" }));
+      azureForm.append("provider", "azure");
+      const azureSubmit = await callWorker(
+        "/api/doc-intel/jobs",
+        {
+          method: "POST",
+          headers: {
+            ...baseHeaders,
+            "X-Azure-Doc-Endpoint": "https://contoso.cognitiveservices.azure.com",
+            "X-Azure-Doc-Key": "azure_secret_key_12345",
+          },
+          body: azureForm,
+        },
+        env,
+      );
+      expect(azureSubmit.status).toBe(202);
+      expect(seenAzureContentType).toBe("application/pdf");
+      expect(seenAzureBodyBytes).toEqual(PDF_BYTES);
+
+      // 4. Upstream 502 on submit and poll records debug_json in request_logs
+      const pendingLogs: Array<Promise<unknown>> = [];
+      const mockCtx = {
+        waitUntil(promise: Promise<unknown>): void {
+          pendingLogs.push(promise);
+        },
+        passThroughOnException(): void {},
+        props: {},
+      } as ExecutionContext;
+      globalThis.fetch = vi.fn<typeof fetch>(async () => new Response("upstream fail", { status: 503 }));
+      const failPostForm = new FormData();
+      failPostForm.append("file", new File([PDF_BYTES], "fail.pdf", { type: "application/pdf" }));
+      const failPost = await worker.fetch(
+        new Request(`${ORIGIN}/api/doc-intel/jobs`, {
+          method: "POST",
+          headers: baseHeaders,
+          body: failPostForm,
+        }),
+        env,
+        mockCtx,
+      );
+      expect(failPost.status).toBe(502);
+
+      const failPoll = await worker.fetch(
+        new Request(`${ORIGIN}/api/doc-intel/jobs/res_bin1234567?provider=azure`, {
+          method: "GET",
+          headers: {
+            Cookie: `__Host-session=${SESSION_TOKEN}`,
+            "X-Azure-Doc-Endpoint": "https://contoso.cognitiveservices.azure.com",
+            "X-Azure-Doc-Key": "azure_secret_key_12345",
+          },
+        }),
+        env,
+        mockCtx,
+      );
+      expect(failPoll.status).toBe(502);
+      await Promise.all(pendingLogs);
+
+      const logRows = harness.sqlite
+        .prepare(`SELECT route, status_code, debug_json FROM request_logs WHERE status_code = 502 ORDER BY created_at ASC`)
+        .all() as Array<{ route: string; status_code: number; debug_json: string | null }>;
+      expect(logRows.length).toBeGreaterThanOrEqual(2);
+      const submitDebug = JSON.parse(logRows[0]?.debug_json ?? "{}") as Record<string, unknown>;
+      const pollDebug = JSON.parse(logRows[1]?.debug_json ?? "{}") as Record<string, unknown>;
+      expect(submitDebug["stage"]).toBe("doc_intel_submit");
+      expect(submitDebug["upstreamStatus"]).toBe(503);
+      expect(pollDebug["stage"]).toBe("doc_intel_poll");
+      expect(pollDebug["upstreamStatus"]).toBe(503);
+    } finally {
+      harness.close();
+    }
+  });
 });
