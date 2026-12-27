@@ -123,7 +123,7 @@ describe("Route metadata, landmarks, and single h1 per view", () => {
 });
 
 describe("WorkspaceView Learning Map and composer accessibility", () => {
-  it("uses role=group on SVG, aria-pressed and aria-labelledby on nodes, pan buttons, and labeled composer", () => {
+  it("uses role=group on SVG, role=button and full aria-label on node rects, pan buttons, and labeled composer", () => {
     const html = renderToStaticMarkup(
       createElement(WorkspaceView, {
         starters: [SAMPLE_BUNDLE],
@@ -143,8 +143,10 @@ describe("WorkspaceView Learning Map and composer accessibility", () => {
     expect(html).toContain('aria-label="Pan up"');
     expect(html).toContain('aria-label="Pan down"');
     expect(html).toContain('aria-label="Pan right"');
-    expect(html).toContain('aria-pressed="true"');
-    expect(html).toContain('aria-labelledby="');
+    expect(html).toContain('<rect role="button" tabindex="0" aria-pressed="true" aria-label="Observe 502 spike, start"');
+    expect(html).toContain('<rect role="button" tabindex="0" aria-pressed="false" aria-label="Verify rollback, goal"');
+    expect(html).toContain('<text aria-hidden="true"');
+    expect(html).not.toContain('aria-labelledby="');
     expect(html).toContain('aria-expanded="true"');
     expect(html).toContain('role="status" aria-live="polite"');
 

@@ -531,14 +531,17 @@ export const SafeMath = memo(function SafeMath({ tex, display }: SafeMathProps):
   const trimmed = tex.trim().slice(0, MAX_MATH_CHARS);
   const cursor: Cursor = { src: trimmed, pos: 0, seq: 0, display };
   const children = parseSequence(cursor, 0, false);
+  const semanticTree = mNode("semantics", nextKey(cursor, "sem"), [
+    wrapRow(cursor, children),
+    mNode("annotation", nextKey(cursor, "ann"), trimmed, { encoding: "application/x-tex" }),
+  ]);
   const mathEl = createElement(
     "math",
     {
       display: display ? "block" : "inline",
       className: display ? "md-math-display" : "md-math-inline",
-      "aria-label": trimmed,
     },
-    children,
+    semanticTree,
   );
   if (!display) {
     return mathEl;
