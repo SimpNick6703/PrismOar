@@ -38,6 +38,7 @@ export function SettingsSecretsTab({
               <button
                 type="button"
                 className="btn btn-sm"
+                aria-label={`Edit ${s.key} (current value ${s.value_json})`}
                 onClick={() => {
                   const nextVal = window.prompt(`JSON value for ${s.key}`, s.value_json);
                   if (nextVal !== null) onUpdateSetting(s.key, nextVal);

@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactElement } from "react";
+import { useEffect, useRef, type ReactElement, type RefObject } from "react";
 import { getSessionByokKey } from "../../api.js";
 import type { WorkspaceModelItem } from "../../workspace-state.js";
 import { LAST_MODEL_STORAGE_KEY, type CreditsSummary, type Orientation } from "./parsers.js";
@@ -25,6 +25,10 @@ export interface WorkspaceToolbarProps {
   readonly onExportJson: () => void;
   readonly workspaceError: string | null;
   readonly onDismissError: () => void;
+  readonly showThreadsButtonRef?: RefObject<HTMLButtonElement | null>;
+  readonly showChatButtonRef?: RefObject<HTMLButtonElement | null>;
+  readonly docIntelButtonRef?: RefObject<HTMLButtonElement | null>;
+  readonly exportSummaryRef?: RefObject<HTMLElement | null>;
 }
 
 export function WorkspaceToolbar({
@@ -49,9 +53,14 @@ export function WorkspaceToolbar({
   onExportJson,
   workspaceError,
   onDismissError,
+  showThreadsButtonRef,
+  showChatButtonRef,
+  docIntelButtonRef,
+  exportSummaryRef: externalExportSummaryRef,
 }: WorkspaceToolbarProps): ReactElement {
   const exportMenuRef = useRef<HTMLDetailsElement | null>(null);
-  const exportSummaryRef = useRef<HTMLElement | null>(null);
+  const internalExportSummaryRef = useRef<HTMLElement | null>(null);
+  const exportSummaryRef = externalExportSummaryRef ?? internalExportSummaryRef;
 
   useEffect(() => {
     function onPointerDown(event: PointerEvent): void {
@@ -87,6 +96,7 @@ export function WorkspaceToolbar({
         <div className="ws-toolbar-right">
           {leftCollapsed && (
             <button
+              ref={showThreadsButtonRef}
               type="button"
               className="btn btn-sm"
               aria-expanded={false}
@@ -115,6 +125,7 @@ export function WorkspaceToolbar({
           </div>
           {chatCollapsed && (
             <button
+              ref={showChatButtonRef}
               type="button"
               className="btn btn-sm"
               aria-expanded={false}
@@ -157,6 +168,7 @@ export function WorkspaceToolbar({
           )}
           {signedIn && (
             <button
+              ref={docIntelButtonRef}
               type="button"
               className="btn btn-sm"
               aria-expanded={docIntelOpen}
@@ -191,7 +203,9 @@ export function WorkspaceToolbar({
                       className="sr-only"
                       accept=".json,application/json"
                       disabled={importing}
-                      aria-label="Import thread JSON file"
+                      aria-label={
+                        importing ? "Importing..., thread file" : "Import JSON, thread file"
+                      }
                       onChange={(e) => {
                         const file = e.target.files?.[0];
                         e.target.value = "";

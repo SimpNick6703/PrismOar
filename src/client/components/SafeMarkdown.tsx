@@ -1,5 +1,6 @@
 import { memo, type ReactElement, type ReactNode } from "react";
 import { SafeMath } from "./SafeMath.js";
+import { ScrollableRegion } from "./ScrollableRegion.js";
 
 interface SafeMarkdownProps {
   readonly text: string;
@@ -249,9 +250,14 @@ export const SafeMarkdown = memo(function SafeMarkdown({ text }: SafeMarkdownPro
         c += 1;
       }
       blocks.push(
-        <pre key={`code-${i}`} className="md-code-block">
+        <ScrollableRegion
+          key={`code-${i}`}
+          as="pre"
+          className="md-code-block"
+          label="Code snippet"
+        >
           <code>{codeLines.join("\n")}</code>
-        </pre>,
+        </ScrollableRegion>,
       );
       i = c;
       continue;
@@ -351,12 +357,18 @@ export const SafeMarkdown = memo(function SafeMarkdown({ text }: SafeMarkdownPro
           r += 1;
         }
         blocks.push(
-          <div key={`tbl-wrap-${i}`} className="md-table-wrap">
+          <ScrollableRegion
+            key={`tbl-wrap-${i}`}
+            className="md-table-wrap"
+            label="Markdown table"
+          >
             <table className="md-table">
               <thead>
                 <tr>
                   {headers.map((h, hi) => (
-                    <th key={`th-${i}-${hi}`}>{renderInline(h, `th-${i}-${hi}`)}</th>
+                    <th key={`th-${i}-${hi}`} scope="col">
+                      {renderInline(h, `th-${i}-${hi}`)}
+                    </th>
                   ))}
                 </tr>
               </thead>
@@ -372,7 +384,7 @@ export const SafeMarkdown = memo(function SafeMarkdown({ text }: SafeMarkdownPro
                 ))}
               </tbody>
             </table>
-          </div>,
+          </ScrollableRegion>,
         );
         i = r;
         continue;

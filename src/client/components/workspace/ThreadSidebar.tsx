@@ -1,6 +1,18 @@
-import { memo, useEffect, useState, type FormEvent, type ReactElement } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactElement,
+  type RefObject,
+} from "react";
 import type { CartridgeBundle } from "../../../shared/cartridge-schema.js";
 import { formatLocalDateTime } from "../../../shared/format-time.js";
+import { useAlertDialogFocus, useListRemovalFocus } from "../../focus-management.js";
 import { FormField } from "../FormField.js";
 import type { ThreadSummary } from "./parsers.js";
 
@@ -54,6 +66,7 @@ export interface ThreadSidebarProps {
   readonly onSwitchStarter: (bundle: CartridgeBundle) => void;
   readonly onSearchTranscript: (query: string) => Promise<void>;
   readonly onCollapse?: () => void;
+  readonly hideButtonRef?: RefObject<HTMLButtonElement | null>;
 }
 
 export function ThreadSidebar({
@@ -75,10 +88,45 @@ export function ThreadSidebar({
   onSwitchStarter,
   onSearchTranscript,
   onCollapse,
+  hideButtonRef,
 }: ThreadSidebarProps): ReactElement {
   const [renameOpen, setRenameOpen] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [draftTitle, setDraftTitle] = useState(activeTopicTitle);
+  const deleteWarningId = useId();
+  const newThreadButtonRef = useRef<HTMLButtonElement | null>(null);
+  const deleteButtonRef = useRef<HTMLButtonElement | null>(null);
+  const cancelDeleteButtonRef = useRef<HTMLButtonElement | null>(null);
+  const threadButtonRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
+
+  const visibleThreads = useMemo(() => threads.slice(0, 8), [threads]);
+  const visibleThreadIds = useMemo(() => visibleThreads.map((t) => t.id), [visibleThreads]);
+
+  const dismissDeleteDialog = useCallback((): void => {
+    setConfirmDeleteOpen(false);
+  }, []);
+
+  useAlertDialogFocus({
+    open: signedIn && activeThreadId !== null && confirmDeleteOpen,
+    cancelButtonRef: cancelDeleteButtonRef,
+    triggerRef: deleteButtonRef,
+    onDismiss: dismissDeleteDialog,
+  });
+
+  const focusThreadById = useCallback((threadId: string): void => {
+    threadButtonRefs.current.get(threadId)?.focus();
+  }, []);
+
+  const focusNewThreadButton = useCallback((): void => {
+    newThreadButtonRef.current?.focus();
+  }, []);
+
+  const { recordRemoval, clearPendingRemoval } = useListRemovalFocus({
+    itemKeys: visibleThreadIds,
+    minFocusableCount: 1,
+    focusItemByKey: focusThreadById,
+    focusFallback: focusNewThreadButton,
+  });
 
   useEffect(() => {
     setRenameOpen(false);
@@ -92,13 +140,27 @@ export function ThreadSidebar({
     setRenameOpen(true);
   }
 
+  function handleCancelDelete(): void {
+    setConfirmDeleteOpen(false);
+    queueMicrotask(() => {
+      deleteButtonRef.current?.focus();
+    });
+  }
+
   async function handleConfirmDelete(): Promise<void> {
     if (deleting || onDeleteThread === undefined) {
       return;
     }
+    const deletedId = activeThreadId;
+    const deletedIndex = deletedId !== null ? visibleThreadIds.indexOf(deletedId) : -1;
+    if (deletedId !== null) {
+      recordRemoval(deletedId, deletedIndex >= 0 ? deletedIndex : 0);
+    }
     const ok = await onDeleteThread();
     if (ok) {
       setConfirmDeleteOpen(false);
+    } else {
+      clearPendingRemoval();
     }
   }
 
@@ -115,13 +177,14 @@ export function ThreadSidebar({
   }
 
   return (
-    <aside className="ws-col ws-sidebar">
+    <aside className="ws-col ws-sidebar" aria-label="Workspace threads">
       <div className="panel">
         <div className="panel-body">
           <div className="ws-pane-head-row">
-            <div className="starter-meta">THREADS</div>
+            <h2 className="starter-meta">THREADS</h2>
             {onCollapse !== undefined && (
               <button
+                ref={hideButtonRef}
                 type="button"
                 className="btn btn-sm ws-pane-toggle-btn"
                 aria-expanded={true}
@@ -135,6 +198,7 @@ export function ThreadSidebar({
           </div>
           <div className="ws-sidebar-actions">
             <button
+              ref={newThreadButtonRef}
               type="button"
               className="btn btn-sm btn-primary"
               onClick={() => void onNewThread()}
@@ -153,6 +217,7 @@ export function ThreadSidebar({
                 </button>
                 {onDeleteThread !== undefined && (
                   <button
+                    ref={deleteButtonRef}
                     type="button"
                     className="btn btn-sm btn-danger"
                     aria-expanded={confirmDeleteOpen}
@@ -169,8 +234,15 @@ export function ThreadSidebar({
             )}
           </div>
           {signedIn && activeThreadId !== null && confirmDeleteOpen && (
-            <div className="ws-rename-form" role="alertdialog" aria-label="Confirm thread deletion">
-              <span className="starter-meta">Delete this thread permanently?</span>
+            <div
+              className="ws-rename-form"
+              role="alertdialog"
+              aria-label="Confirm thread deletion"
+              aria-describedby={deleteWarningId}
+            >
+              <span id={deleteWarningId} className="starter-meta">
+                Delete this thread permanently?
+              </span>
               <div className="ws-rename-actions">
                 <button
                   type="button"
@@ -181,10 +253,11 @@ export function ThreadSidebar({
                   {deleting ? "Deleting..." : "Confirm Delete"}
                 </button>
                 <button
+                  ref={cancelDeleteButtonRef}
                   type="button"
                   className="btn btn-sm"
                   disabled={deleting}
-                  onClick={() => setConfirmDeleteOpen(false)}
+                  onClick={handleCancelDelete}
                 >
                   Cancel
                 </button>
@@ -247,10 +320,17 @@ export function ThreadSidebar({
             </span>
           )}
           <div className="ws-list">
-            {signedIn && threads.length > 0
-              ? threads.slice(0, 8).map((t) => (
+            {signedIn && visibleThreads.length > 0
+              ? visibleThreads.map((t) => (
                   <button
                     key={t.id}
+                    ref={(el) => {
+                      if (el !== null) {
+                        threadButtonRefs.current.set(t.id, el);
+                      } else {
+                        threadButtonRefs.current.delete(t.id);
+                      }
+                    }}
                     type="button"
                     className={`ws-thread-item${activeThreadId === t.id ? " active" : ""}`}
                     aria-current={activeThreadId === t.id ? "true" : undefined}
@@ -278,18 +358,12 @@ export function ThreadSidebar({
 
       <div className="panel">
         <div className="panel-body">
-          <div className="starter-meta">SEARCH (FTS5)</div>
+          <h2 className="starter-meta">SEARCH (FTS5)</h2>
           <TranscriptSearchForm onSearch={onSearchTranscript} />
           <span className="starter-meta" role="status" aria-live="polite">
             {searchNote ?? ""}
           </span>
-          <span
-            className={exportStatus !== null ? "tile-tag" : "sr-only"}
-            role="status"
-            aria-live="polite"
-          >
-            {exportStatus ?? ""}
-          </span>
+          {exportStatus !== null && <span className="tile-tag">{exportStatus}</span>}
         </div>
       </div>
     </aside>
