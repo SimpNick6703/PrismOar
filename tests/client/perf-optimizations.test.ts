@@ -1,11 +1,13 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { isStaticLegalRoute } from "../../src/client/App.js";
+import { PromptsTab } from "../../src/client/components/admin/PromptsTab.js";
 import { CircuitMiniGame } from "../../src/client/components/CircuitMiniGame.js";
 import { CircuitMiniGamePanel } from "../../src/client/components/CircuitMiniGamePanel.js";
 import { SafeMarkdown } from "../../src/client/components/SafeMarkdown.js";
 import { computeDiffWindow, SplitDiffDemo } from "../../src/client/components/SplitDiffDemo.js";
+import * as lineDiff from "../../src/shared/line-diff.js";
 
 describe("client performance optimizations", () => {
   it("identifies static legal routes that skip Worker API and starter fetches", () => {
@@ -85,5 +87,116 @@ describe("client performance optimizations", () => {
     expect(html).toContain("diff-table-scroll");
     expect(html).toContain("diff-table");
     expect(html).toContain("Prompt Split Diff Viewer");
+  });
+
+  it("skips computeSplitDiff in PromptsTab when draftMd equals latestContent and renders preview when changed", () => {
+    const diffSpy = vi.spyOn(lineDiff, "computeSplitDiff");
+    const versions = [
+      {
+        id: "v1",
+        version_number: 1,
+        content_md: "Line one\nLine two",
+        status: "published",
+        created_at: 1_700_000_000_000,
+      },
+    ];
+    const baseProps = {
+      prompts: [{ slug: "tutor_system", title: "Tutor System", active_version_id: "v1" }],
+      selectedSlug: "tutor_system",
+      versions,
+      changeSummary: "",
+      onSelectPrompt: () => {},
+      onDraftChange: () => {},
+      onChangeSummaryChange: () => {},
+      onPublish: () => {},
+    };
+
+    const unchangedHtml = renderToStaticMarkup(
+      createElement(PromptsTab, { ...baseProps, draftMd: "Line one\nLine two" }),
+    );
+    expect(diffSpy).not.toHaveBeenCalled();
+    expect(unchangedHtml).not.toContain("file-preview");
+
+    const changedHtml = renderToStaticMarkup(
+      createElement(PromptsTab, { ...baseProps, draftMd: "Line one\nLine two updated\nLine three" }),
+    );
+    expect(diffSpy).toHaveBeenCalledTimes(1);
+    expect(changedHtml).toContain("file-preview");
+    expect(changedHtml).toContain("~ Line two -&gt; Line two updated");
+    expect(changedHtml).toContain("+ Line three");
+  });
+
+  it("reuses memoized PromptsTab diff preview across changeSummary updates without calling computeSplitDiff again", async () => {
+    const memoSlots: Array<{ value: unknown; deps: readonly unknown[] }> = [];
+    let hookIndex = 0;
+
+    vi.resetModules();
+    vi.doMock("react", async () => {
+      const actual = await vi.importActual<typeof import("react")>("react");
+      return {
+        ...actual,
+        useDeferredValue: <T,>(value: T): T => value,
+        useMemo: <T,>(factory: () => T, deps: readonly unknown[]): T => {
+          const idx = hookIndex;
+          hookIndex += 1;
+          const prev = memoSlots[idx];
+          if (
+            prev !== undefined &&
+            prev.deps.length === deps.length &&
+            prev.deps.every((dep, i) => Object.is(dep, deps[i]))
+          ) {
+            return prev.value as T;
+          }
+          const nextValue = factory();
+          memoSlots[idx] = { value: nextValue, deps: [...deps] };
+          return nextValue;
+        },
+      };
+    });
+
+    try {
+      const freshLineDiff = await import("../../src/shared/line-diff.js");
+      const diffSpy = vi.spyOn(freshLineDiff, "computeSplitDiff");
+      const { PromptsTab: FreshPromptsTab } = await import(
+        "../../src/client/components/admin/PromptsTab.js"
+      );
+
+      const versions = [
+        {
+          id: "v1",
+          version_number: 1,
+          content_md: "Alpha\nBeta",
+          status: "published",
+          created_at: 1_700_000_000_000,
+        },
+      ];
+      const baseProps = {
+        prompts: [{ slug: "tutor_system", title: "Tutor System", active_version_id: "v1" }],
+        selectedSlug: "tutor_system",
+        versions,
+        draftMd: "Alpha\nBeta edited",
+        onSelectPrompt: () => {},
+        onDraftChange: () => {},
+        onChangeSummaryChange: () => {},
+        onPublish: () => {},
+      };
+
+      hookIndex = 0;
+      FreshPromptsTab({ ...baseProps, changeSummary: "" });
+      expect(diffSpy).toHaveBeenCalledTimes(1);
+
+      for (let i = 1; i <= 30; i += 1) {
+        hookIndex = 0;
+        FreshPromptsTab({ ...baseProps, changeSummary: `Update summary ${i}` });
+      }
+      expect(diffSpy).toHaveBeenCalledTimes(1);
+
+      hookIndex = 0;
+      FreshPromptsTab({ ...baseProps, draftMd: "Alpha\nBeta edited again", changeSummary: "Final" });
+      expect(diffSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.doUnmock("react");
+      vi.resetModules();
+    }
   });
 });

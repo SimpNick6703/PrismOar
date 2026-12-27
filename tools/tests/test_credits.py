@@ -59,11 +59,17 @@ def test_credit_policy_fail_closed_and_percent_used() -> None:
     assert evaluate_credit_policy(100.0, "2025-01-01T00:00:00Z", now) is False
     assert evaluate_credit_policy(100.0, "2026-12-31T23:59:00+05:30", now) is True
 
-    # Python booleans must not coerce to 1 / 0.
+    # Python booleans and non-finite totals must fail closed rather than coercing to 1 / 0.
     assert evaluate_credit_policy(True, "2026-12-31T23:59:00+05:30", now) is False
     assert evaluate_credit_policy(False, "2026-12-31T23:59:00+05:30", now) is False
-    assert percent_used(True, 100.0) == 0.0
+    assert percent_used(True, 100.0) == 100.0
+    assert percent_used(False, 100.0) == 100.0
+    assert percent_used(float("nan"), 100.0) == 100.0
+    assert percent_used(float("inf"), 100.0) == 100.0
+    assert percent_used(float("-inf"), 100.0) == 100.0
     assert percent_used(25.0, True) == 100.0
+    assert percent_used(0.0, 100.0) == 0.0
+    assert percent_used(-5.0, 100.0) == 0.0
 
     assert percent_used(25.0, 100.0) == 25.0
     assert percent_used(150.0, 100.0) == 100.0
@@ -113,3 +119,58 @@ def test_in_memory_credit_ledger_lifecycle() -> None:
     assert ledger.settle(reservation_id, 45.0) is False
     assert ledger.release(reservation_id) is False
     assert abs(ledger.get_percent_used("usr_1", policy)["percent_used"] - 45.0) < 1e-6
+
+
+def test_in_memory_credit_ledger_invalid_amounts_and_balance_isolation() -> None:
+    ledger = InMemoryCreditLedger()
+    policy: CreditPolicy = {
+        "daily_limit_inr": 100.0,
+        "expires_at_iso": "2026-12-31T23:59:00Z",
+        "now": datetime(2026, 12, 26, 10, 0, tzinfo=UTC),
+    }
+
+    bad_amounts: list[float] = [
+        -5.0,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+    ]
+    for bad_amount in bad_amounts:
+        res = ledger.reserve(
+            {"user_id": "u_invalid", "estimated_inr": bad_amount, "policy": policy}
+        )
+        assert res["ok"] is False
+        assert res.get("status_code") == 400
+        assert res.get("response_code") == "INVALID_CREDIT_AMOUNT"
+
+    # Rejected invalid reservations must not create _balances entries.
+    assert "u_invalid:2026-12-26" not in ledger._balances
+
+    # Over-limit reservations must return 429 without inserting an empty _BalanceRecord.
+    over_limit = ledger.reserve({"user_id": "u_over", "estimated_inr": 10_000.0, "policy": policy})
+    assert over_limit["ok"] is False
+    assert over_limit.get("status_code") == 429
+    assert over_limit.get("response_code") == "DAILY_CREDIT_LIMIT_REACHED"
+    assert "u_over:2026-12-26" not in ledger._balances
+
+    # Invalid settle attempts must leave the reservation retryable.
+    valid = ledger.reserve({"user_id": "u_settle", "estimated_inr": 10.0, "policy": policy})
+    assert valid["ok"] is True
+    reservation_id = valid.get("reservation_id")
+    assert reservation_id is not None
+
+    for bad_actual in bad_amounts:
+        assert ledger.settle(reservation_id, bad_actual) is False
+
+    assert ledger.settle(reservation_id, 12.0) is True
+    assert abs(ledger.get_percent_used("u_settle", policy)["percent_used"] - 12.0) < 1e-6
+
+    # Non-finite stored balance fails closed on both reserve and get_percent_used.
+    ledger._balances["u_settle:2026-12-26"].spent_inr = float("nan")
+    assert ledger.get_percent_used("u_settle", policy)["percent_used"] == 100.0
+    blocked = ledger.reserve({"user_id": "u_settle", "estimated_inr": 1.0, "policy": policy})
+    assert blocked["ok"] is False
+    assert blocked.get("status_code") == 429
+    assert blocked.get("response_code") == "DAILY_CREDIT_LIMIT_REACHED"
