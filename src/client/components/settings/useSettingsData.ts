@@ -60,7 +60,7 @@ export interface UseSettingsDataResult {
   readonly handleSavePrefs: (next: PreferencesData) => Promise<void>;
   readonly handleSaveByok: (e: FormEvent) => Promise<void>;
   readonly handleDeleteSavedByok: () => Promise<void>;
-  readonly handleUnlink: (provider: string) => Promise<void>;
+  readonly handleUnlink: (provider: string) => Promise<boolean>;
 }
 
 /**
@@ -265,14 +265,14 @@ export async function deleteSavedByok(options: DeleteByokOptions): Promise<void>
 export async function unlinkIdentity(
   provider: string,
   options: UnlinkIdentityOptions,
-): Promise<void> {
+): Promise<boolean> {
   try {
     const res = await apiFetch(
       `/api/me/identities/${encodeURIComponent(provider)}`,
       parseUnlinkedFlag,
       buildRequestInit(options.signal, { method: "DELETE" }),
     );
-    if (options.signal?.aborted) return;
+    if (options.signal?.aborted) return false;
     if (res.ok) {
       options.setStatusMsg(`Unlinked ${provider}.`);
       await Promise.all([
@@ -281,12 +281,14 @@ export async function unlinkIdentity(
           ? refreshAuditLogs(options.setAuditLogs, options.signal)
           : Promise.resolve(),
       ]);
-    } else {
-      options.setStatusMsg(res.envelope?.message ?? "Cannot unlink last identity.");
+      return true;
     }
+    options.setStatusMsg(res.envelope?.message ?? "Cannot unlink last identity.");
+    return false;
   } catch (err: unknown) {
-    if (isAbortError(err) || options.signal?.aborted) return;
+    if (isAbortError(err) || options.signal?.aborted) return false;
     options.setStatusMsg("Cannot unlink last identity.");
+    return false;
   }
 }
 
@@ -389,8 +391,8 @@ export function useSettingsData(userAuditLogEnabled: boolean): UseSettingsDataRe
   }, [userAuditLogEnabled]);
 
   const handleUnlink = useCallback(
-    async (provider: string): Promise<void> => {
-      await unlinkIdentity(provider, {
+    async (provider: string): Promise<boolean> => {
+      return unlinkIdentity(provider, {
         userAuditLogEnabled,
         setIdentities,
         setAuditLogs,

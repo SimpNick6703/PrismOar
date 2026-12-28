@@ -60,6 +60,128 @@ export function handleEscapeKey(
   return true;
 }
 
+/**
+ * Pure resolver choosing the initial focus target inside an opened popover
+ * panel: prefers the first focusable interactive child, falling back to the
+ * `tabIndex={-1}` panel container while content is loading or empty.
+ */
+export function resolvePopoverInitialFocusTarget<T>(
+  firstFocusable: T | null | undefined,
+  panelContainer: T | null | undefined,
+): T | null {
+  return firstFocusable ?? panelContainer ?? null;
+}
+
+/**
+ * Pure resolver choosing where to restore keyboard focus when a popover closes:
+ * prefers the captured invoking element while it remains connected in the DOM,
+ * falling back to the header trigger button.
+ */
+export function resolvePopoverReturnFocusTarget<
+  T extends { readonly isConnected: boolean },
+>(invoker: T | null | undefined, fallback: T | null | undefined): T | null {
+  if (invoker !== null && invoker !== undefined && invoker.isConnected) {
+    return invoker;
+  }
+  if (fallback !== null && fallback !== undefined && fallback.isConnected) {
+    return fallback;
+  }
+  return null;
+}
+
+/**
+ * Captures the currently focused element when an external trigger opens a
+ * popover, ignoring `document.body` and non-HTML elements.
+ */
+export function captureActiveInvokerElement(): HTMLElement | null {
+  if (typeof document === "undefined") {
+    return null;
+  }
+  const active = document.activeElement;
+  if (active instanceof HTMLElement && active !== document.body) {
+    return active;
+  }
+  return null;
+}
+
+const POPOVER_FOCUSABLE_SELECTOR =
+  "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
+
+export interface UsePopoverFocusOptions {
+  readonly open: boolean;
+  readonly panelRef: RefObject<HTMLElement | null>;
+  readonly triggerRef: RefObject<HTMLElement | null>;
+  readonly returnFocusRef?: RefObject<HTMLElement | null> | undefined;
+  readonly contentKey?: string | number | undefined;
+}
+
+export interface UsePopoverFocusResult {
+  readonly restoreFocus: () => void;
+}
+
+/**
+ * Coordinates invoker-aware focus handoff into a popover panel on open (and
+ * when async panel actions finish mounting) and restores focus to the connected
+ * invoker (or fallback trigger) on Escape / keyboard dismissal.
+ */
+export function usePopoverFocus({
+  open,
+  panelRef,
+  triggerRef,
+  returnFocusRef,
+  contentKey,
+}: UsePopoverFocusOptions): UsePopoverFocusResult {
+  const wasOpenRef = useRef(false);
+  const capturedInvokerRef = useRef<HTMLElement | null>(null);
+  const focusedPanelFallbackRef = useRef(false);
+
+  useEffect(() => {
+    if (!open) {
+      wasOpenRef.current = false;
+      capturedInvokerRef.current = null;
+      focusedPanelFallbackRef.current = false;
+      return;
+    }
+
+    const panel = panelRef.current;
+    const firstFocusable =
+      panel?.querySelector<HTMLElement>(POPOVER_FOCUSABLE_SELECTOR) ?? null;
+
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      const invoker = returnFocusRef?.current ?? null;
+      capturedInvokerRef.current =
+        invoker !== null && invoker.isConnected ? invoker : null;
+
+      const target = resolvePopoverInitialFocusTarget(firstFocusable, panel);
+      focusedPanelFallbackRef.current = firstFocusable === null && target !== null;
+      target?.focus();
+      return;
+    }
+
+    if (
+      focusedPanelFallbackRef.current &&
+      firstFocusable !== null &&
+      typeof document !== "undefined" &&
+      (document.activeElement === panel || document.activeElement === document.body)
+    ) {
+      focusedPanelFallbackRef.current = false;
+      firstFocusable.focus();
+    }
+  }, [open, contentKey, panelRef, returnFocusRef]);
+
+  const restoreFocus = useCallback((): void => {
+    const target = resolvePopoverReturnFocusTarget(
+      capturedInvokerRef.current ?? returnFocusRef?.current ?? null,
+      triggerRef.current,
+    );
+    capturedInvokerRef.current = null;
+    target?.focus();
+  }, [returnFocusRef, triggerRef]);
+
+  return { restoreFocus };
+}
+
 export interface UseDisclosureFocusOptions {
   readonly open: boolean;
   readonly triggerRef: RefObject<HTMLElement | null>;

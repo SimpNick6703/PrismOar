@@ -1,4 +1,4 @@
-import type { MouseEvent, ReactElement } from "react";
+import type { MouseEvent, ReactElement, RefObject } from "react";
 import { AuthPopover, type AuthProviderInfo } from "../components/AuthPopover.js";
 import { routeToPath, type RouteTab } from "../routes.js";
 import type { HealthState, MePayload } from "./parsers.js";
@@ -25,6 +25,7 @@ interface AppHeaderProps {
   readonly me: MePayload | null;
   readonly providers: readonly AuthProviderInfo[];
   readonly authMenuOpen: boolean;
+  readonly authReturnFocusRef?: RefObject<HTMLElement | null> | undefined;
   readonly onNavClick: (event: MouseEvent<HTMLAnchorElement>, next: RouteTab) => void;
   readonly onCheckHealth: () => void;
   readonly onToggleTheme: () => void;
@@ -44,6 +45,7 @@ export function AppHeader({
   me,
   providers,
   authMenuOpen,
+  authReturnFocusRef,
   onNavClick,
   onCheckHealth,
   onToggleTheme,
@@ -122,6 +124,7 @@ export function AppHeader({
             providers={providers}
             onToggleViewAs={onToggleViewAs}
             onLogout={onLogout}
+            returnFocusRef={authReturnFocusRef}
           />
         </div>
       </header>

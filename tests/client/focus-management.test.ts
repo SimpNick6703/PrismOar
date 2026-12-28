@@ -1,15 +1,21 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { errorEnvelope, okEnvelope } from "../../src/shared/api-envelope.js";
 import type { CartridgeBundle } from "../../src/shared/cartridge-schema.js";
 import {
   handleEscapeKey,
   resolveDisclosureFocusTarget,
   resolveListRemovalFocusIndex,
+  resolvePopoverInitialFocusTarget,
+  resolvePopoverReturnFocusTarget,
 } from "../../src/client/focus-management.js";
+import { AuthPopover } from "../../src/client/components/AuthPopover.js";
 import { LiveAnnouncer } from "../../src/client/components/LiveAnnouncer.js";
 import { PanelHeader } from "../../src/client/components/PanelHeader.js";
 import { ScrollableRegion } from "../../src/client/components/ScrollableRegion.js";
+import { SettingsView } from "../../src/client/components/SettingsView.js";
+import { unlinkIdentity } from "../../src/client/components/settings/useSettingsData.js";
 import { StatusBanner } from "../../src/client/components/StatusBanner.js";
 import { resolveNextTabIndex } from "../../src/client/components/useAccessibleTabs.js";
 import { ChatPane } from "../../src/client/components/workspace/ChatPane.js";
@@ -53,6 +59,152 @@ describe("focus-management pure resolvers", () => {
     expect(handleEscapeKey("Escape", onDismiss, focusTarget)).toBe(true);
     expect(onDismiss).toHaveBeenCalledTimes(1);
     expect(focusTarget).toHaveBeenCalledTimes(1);
+  });
+
+  it("resolves popover initial focus target preferring first focusable child over panel container", () => {
+    const firstLink = { id: "oauth-github" };
+    const panel = { id: "auth-popover-panel" };
+
+    expect(resolvePopoverInitialFocusTarget(firstLink, panel)).toBe(firstLink);
+    expect(resolvePopoverInitialFocusTarget(null, panel)).toBe(panel);
+    expect(resolvePopoverInitialFocusTarget(undefined, panel)).toBe(panel);
+    expect(resolvePopoverInitialFocusTarget(null, null)).toBeNull();
+  });
+
+  it("resolves popover return focus target preferring connected invoker over header trigger fallback", () => {
+    const connectedInvoker = { id: "mid-page-signin", isConnected: true };
+    const disconnectedInvoker = { id: "unmounted-signin", isConnected: false };
+    const headerTrigger = { id: "header-signin", isConnected: true };
+    const disconnectedTrigger = { id: "header-signin", isConnected: false };
+
+    expect(resolvePopoverReturnFocusTarget(connectedInvoker, headerTrigger)).toBe(connectedInvoker);
+    expect(resolvePopoverReturnFocusTarget(disconnectedInvoker, headerTrigger)).toBe(headerTrigger);
+    expect(resolvePopoverReturnFocusTarget(null, headerTrigger)).toBe(headerTrigger);
+    expect(resolvePopoverReturnFocusTarget(disconnectedInvoker, disconnectedTrigger)).toBeNull();
+  });
+
+  it("coordinates ThreadSidebar rename open, Escape/Cancel/Save close, and programmatic thread-switch reset", () => {
+    // User activates Rename -> focus title input
+    expect(resolveDisclosureFocusTarget(true, "open-user")).toBe("panel");
+    // User presses Escape, clicks Cancel, or saves -> focus returns to Rename button
+    const onDismiss = vi.fn();
+    expect(handleEscapeKey("Escape", onDismiss)).toBe(true);
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(resolveDisclosureFocusTarget(false, "close-user")).toBe("trigger");
+    // Switching activeThreadId resets rename programmatically without stealing focus
+    expect(resolveDisclosureFocusTarget(false, "programmatic")).toBeNull();
+  });
+});
+
+describe("AuthPopover and SettingsView focus landmarks and unlink result", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("renders #auth-popover-panel with tabindex=-1 and region semantics for loading/empty and loaded states", () => {
+    const emptyHtml = renderToStaticMarkup(
+      createElement(AuthPopover, {
+        open: true,
+        onOpenChange: () => {},
+        me: null,
+        providers: [],
+        onToggleViewAs: () => {},
+        onLogout: () => {},
+      }),
+    );
+    expect(emptyHtml).toContain(
+      'id="auth-popover-panel" class="auth-popover" tabindex="-1" role="region" aria-label="Sign in options"',
+    );
+
+    const loadedHtml = renderToStaticMarkup(
+      createElement(AuthPopover, {
+        open: true,
+        onOpenChange: () => {},
+        me: null,
+        providers: [{ id: "github", displayName: "GitHub", iconKey: "github" }],
+        onToggleViewAs: () => {},
+        onLogout: () => {},
+      }),
+    );
+    expect(loadedHtml).toContain(
+      'id="auth-popover-panel" class="auth-popover" tabindex="-1" role="region" aria-label="Sign in options"',
+    );
+    expect(loadedHtml).toContain('href="/auth/github/login"');
+  });
+
+  it("renders SettingsView Connected Accounts panel with tabindex=-1 fallback and resolves OAuth unlink focus", async () => {
+    const html = renderToStaticMarkup(
+      createElement(SettingsView, { userAuditLogEnabled: false }),
+    );
+    expect(html).toContain('<div class="panel settings-card-wide" tabindex="-1">');
+    expect(html).toContain("<h2>Connected Accounts</h2>");
+
+    // 3 identities -> 2 remaining: focus adjacent Unlink button
+    expect(resolveListRemovalFocusIndex(0, 2, 2)).toBe(0);
+    expect(resolveListRemovalFocusIndex(2, 2, 2)).toBe(1);
+    // 2 identities -> 1 remaining (disabled Unlink): focus Connected Accounts fallback
+    expect(resolveListRemovalFocusIndex(0, 1, 2)).toBeNull();
+    expect(resolveListRemovalFocusIndex(1, 1, 2)).toBeNull();
+
+    vi.stubGlobal("document", { cookie: "__Host-csrf=test-csrf" });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (method === "DELETE" && url === "/api/me/identities/discord") {
+          return new Response(
+            JSON.stringify(okEnvelope({ requestId: "req-1", data: { unlinked: true }, message: "OK" })),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (method === "GET" && url === "/api/me/identities") {
+          return new Response(
+            JSON.stringify(
+              okEnvelope({
+                requestId: "req-2",
+                data: [{ provider: "github", providerUserId: "gh_1", createdAt: 1_700_000_000_000 }],
+                message: "OK",
+              }),
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify(
+            errorEnvelope({
+              requestId: "req-err",
+              statusCode: 400,
+              responseCode: "LAST_IDENTITY",
+              message: "Cannot unlink last identity.",
+              retryable: false,
+            }),
+          ),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        );
+      }),
+    );
+
+    const setIdentities = vi.fn();
+    const setAuditLogs = vi.fn();
+    const setStatusMsg = vi.fn();
+
+    const okResult = await unlinkIdentity("discord", {
+      userAuditLogEnabled: false,
+      setIdentities,
+      setAuditLogs,
+      setStatusMsg,
+    });
+    expect(okResult).toBe(true);
+
+    const failResult = await unlinkIdentity("github", {
+      userAuditLogEnabled: false,
+      setIdentities,
+      setAuditLogs,
+      setStatusMsg,
+    });
+    expect(failResult).toBe(false);
   });
 });
 
@@ -322,7 +474,7 @@ describe("GitSnapshotPanel, ThreadSidebar, ChatPane, WorkspaceToolbar, and Admin
         onUpsertSecret: () => {},
       }),
     );
-    expect(settingsHtml).toContain('aria-label="Edit moderation_enabled (current value true)"');
+    expect(settingsHtml).toContain('aria-label="Edit (true) for moderation_enabled"');
 
     const debugHtml = renderToStaticMarkup(
       createElement(AuditDebugTab, {
