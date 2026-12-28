@@ -10,8 +10,7 @@ import {
 import { filterChatModels } from "../../providers/ai/openai-compat.js";
 import {
   fetchModelsCached,
-  getHostedAllowedModels,
-  resolveAiCredentials,
+  resolveAiCredentialsWithAllowlist,
   setCachedHostedModelIds,
 } from "./ai-credentials.js";
 
@@ -29,7 +28,13 @@ export function registerWorkspaceModelRoutes(
     }
     const sessionKey = c.req.header("X-Sarvam-Key") ?? null;
     const now = Date.now();
-    const creds = await resolveAiCredentials(auth.db, c.env, auth.session.userId, sessionKey, now);
+    const { creds, hostedAllowedModels } = await resolveAiCredentialsWithAllowlist(
+      auth.db,
+      c.env,
+      auth.session.userId,
+      sessionKey,
+      now,
+    );
     if (creds === null) {
       return jsonResponse<null>(
         requestId,
@@ -53,9 +58,8 @@ export function registerWorkspaceModelRoutes(
           models.map((model) => model.id),
           now,
         );
-        const hostedAllowed = await getHostedAllowedModels(auth.db);
-        if (hostedAllowed !== null) {
-          const allowSet = new Set<string>(hostedAllowed);
+        if (hostedAllowedModels !== null) {
+          const allowSet = new Set<string>(hostedAllowedModels);
           models = models.filter((model) => allowSet.has(model.id));
         }
       }

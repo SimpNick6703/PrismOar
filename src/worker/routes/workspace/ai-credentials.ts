@@ -1,6 +1,7 @@
 import { type ApiEnvelope } from "../../../shared/api-envelope.js";
-import { parseRecord } from "../../../shared/runtime-guards.js";
+import { isNullableString, parseRecord, parseString } from "../../../shared/runtime-guards.js";
 import { decryptWithAad, sha256Hex } from "../../crypto.js";
+import { readBatchRows } from "../../d1-rows.js";
 import type { AppEnv } from "../../env.js";
 import { jsonResponse, type AppContext } from "../../http-utils.js";
 import { D1IdempotencyStore, withIdempotency } from "../../idempotency.js";
@@ -232,4 +233,147 @@ export async function resolveAiCredentials(
     };
   }
   return null;
+}
+
+interface SavedByokRow {
+  readonly ciphertext: string;
+  readonly iv: string;
+  readonly preferred_model: string | null;
+}
+
+function parseSavedByokRow(value: unknown): SavedByokRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const ciphertext = parseString(rec["ciphertext"]);
+  const iv = parseString(rec["iv"]);
+  const preferredModel = rec["preferred_model"];
+  if (ciphertext === null || iv === null || !isNullableString(preferredModel)) return null;
+  return { ciphertext, iv, preferred_model: preferredModel };
+}
+
+function parseAppSettingRow(value: unknown): AppSettingRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const key = parseString(rec["key"]);
+  const valueJson = parseString(rec["value_json"]);
+  if (key === null || valueJson === null) return null;
+  return { key, value_json: valueJson };
+}
+
+export interface ResolvedAiCredsWithAllowlist {
+  readonly creds: ResolvedAiCreds | null;
+  readonly hostedAllowedModels: readonly string[] | null;
+}
+
+/**
+ * Resolves AI credentials and (when hosted credentials are configured) the hosted model allowlist
+ * in at most a single D1 db.batch() round-trip.
+ */
+export async function resolveAiCredentialsWithAllowlist(
+  db: D1Database,
+  env: AppEnv,
+  userId: string,
+  sessionApiKey: string | null,
+  nowMs: number,
+): Promise<ResolvedAiCredsWithAllowlist> {
+  const hostedBase = (env.HOSTED_AI_BASE_URL ?? "https://api.sarvam.ai/v2").trim();
+  if (sessionApiKey !== null && sessionApiKey.length > 0) {
+    return {
+      creds: {
+        baseUrl: hostedBase,
+        apiKey: sessionApiKey,
+        source: "byok_session",
+        preferredModel: "sarvam-105b",
+      },
+      hostedAllowedModels: null,
+    };
+  }
+
+  const encryptionKey = env.CREDENTIAL_ENCRYPTION_KEY;
+  const hasEncryptionKey = encryptionKey !== undefined && encryptionKey.length > 0;
+  const sarvamApiKey = env.SARVAM_API_KEY;
+  const hasHostedKey = sarvamApiKey !== undefined && sarvamApiKey.length > 0;
+
+  if (!hasEncryptionKey && !hasHostedKey) {
+    return { creds: null, hostedAllowedModels: null };
+  }
+
+  const batchStmts: D1PreparedStatement[] = [];
+  let byokBatchIndex = -1;
+  let allowlistBatchIndex = -1;
+
+  if (hasEncryptionKey) {
+    byokBatchIndex = batchStmts.length;
+    batchStmts.push(
+      db
+        .prepare(
+          `SELECT ciphertext, iv, preferred_model
+           FROM byok_credentials
+           WHERE user_id = ?1 AND expires_at > ?2
+           LIMIT 1`,
+        )
+        .bind(userId, nowMs),
+    );
+  }
+
+  if (hasHostedKey) {
+    allowlistBatchIndex = batchStmts.length;
+    batchStmts.push(
+      db
+        .prepare(
+          `SELECT key, value_json
+           FROM app_settings
+           WHERE key = ?1
+           LIMIT 1`,
+        )
+        .bind("ai.hosted_allowed_models"),
+    );
+  }
+
+  const batchResults = await db.batch(batchStmts);
+
+  if (byokBatchIndex >= 0 && hasEncryptionKey) {
+    const savedRows = readBatchRows(batchResults[byokBatchIndex], parseSavedByokRow);
+    const saved = savedRows[0] ?? null;
+    if (saved !== null) {
+      try {
+        const apiKey = await decryptWithAad(
+          { ciphertext: saved.ciphertext, iv: saved.iv },
+          encryptionKey,
+          userId,
+        );
+        return {
+          creds: {
+            baseUrl: hostedBase,
+            apiKey,
+            source: "byok_saved",
+            preferredModel: saved.preferred_model ?? "sarvam-105b",
+          },
+          hostedAllowedModels: null,
+        };
+      } catch {
+        // Fall through to hosted key if decryption key rotated.
+      }
+    }
+  }
+
+  if (hasHostedKey) {
+    const allowlistRows =
+      allowlistBatchIndex >= 0
+        ? readBatchRows(batchResults[allowlistBatchIndex], parseAppSettingRow)
+        : [];
+    const hostedAllowedModels =
+      allowlistBatchIndex >= 0 ? parseHostedAllowedModelsRows(allowlistRows) : null;
+    return {
+      creds: {
+        baseUrl: hostedBase,
+        apiKey: sarvamApiKey,
+        source: "hosted",
+        preferredModel: "sarvam-105b",
+      },
+      hostedAllowedModels,
+    };
+  }
+
+  return { creds: null, hostedAllowedModels: null };
 }
