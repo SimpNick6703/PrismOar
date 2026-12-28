@@ -1,3 +1,5 @@
+import { parseRecord, parseString } from "../shared/runtime-guards.js";
+import { readBatchRows } from "./d1-rows.js";
 import {
   createChatCompletion,
   type ChatUsage,
@@ -34,6 +36,11 @@ export interface TranscriptSearchHit {
   readonly rank: number;
 }
 
+export interface CompactionRefreshedMessage {
+  readonly role: string;
+  readonly content_text: string;
+}
+
 export interface CompactionResult {
   readonly compacted: boolean;
   readonly compactionId?: string | undefined;
@@ -41,6 +48,16 @@ export interface CompactionResult {
   readonly coveredMessageCount: number;
   readonly sourceTokenEstimate: number;
   readonly usage?: ChatUsage | undefined;
+  readonly refreshedMessages?: readonly CompactionRefreshedMessage[] | undefined;
+}
+
+function parseRefreshedMessageRow(value: unknown): CompactionRefreshedMessage | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const role = parseString(rec["role"]);
+  const contentText = parseString(rec["content_text"]);
+  if (role === null || contentText === null) return null;
+  return { role, content_text: contentText };
 }
 
 /**
@@ -165,6 +182,7 @@ WHERE thread_id = ?1 AND compaction_id IS NULL`;
 export interface CompactionPrecheck {
   readonly messageCount: number;
   readonly totalTokens: number;
+  readonly includeRefreshedMessages?: boolean | undefined;
 }
 
 /**
@@ -275,7 +293,8 @@ export async function runCompactionIfNeeded(
     0,
   );
 
-  await db.batch([
+  const includeRefreshedMessages = precheck?.includeRefreshedMessages === true;
+  const commitStmts: D1PreparedStatement[] = [
     db
       .prepare(
         `INSERT INTO compactions (id, thread_id, summary_markdown, covered_message_count, source_token_estimate, model_used, created_at)
@@ -294,7 +313,23 @@ export async function runCompactionIfNeeded(
            AND (created_at < ?3 OR (created_at = ?3 AND id <= ?4))`,
       )
       .bind(compactionId, threadId, lastCompacted.created_at, lastCompacted.id),
-  ]);
+  ];
+  if (includeRefreshedMessages) {
+    commitStmts.push(
+      db
+        .prepare(
+          `SELECT role, content_text FROM messages
+           WHERE thread_id = ?1 AND compaction_id IS NULL
+           ORDER BY created_at ASC, id ASC LIMIT 40`,
+        )
+        .bind(threadId),
+    );
+  }
+
+  const batchResults = await db.batch(commitStmts);
+  const refreshedMessages = includeRefreshedMessages
+    ? readBatchRows(batchResults[3], parseRefreshedMessageRow)
+    : undefined;
 
   return {
     compacted: true,
@@ -303,5 +338,6 @@ export async function runCompactionIfNeeded(
     coveredMessageCount: toCompact.length,
     sourceTokenEstimate,
     usage: completion.usage,
+    ...(refreshedMessages !== undefined ? { refreshedMessages } : {}),
   };
 }

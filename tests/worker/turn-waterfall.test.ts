@@ -658,4 +658,261 @@ describe("getCreditPolicy and POST /api/threads/:id/turn D1 waterfall", () => {
       byokExpiresAt: null,
     });
   });
+
+  it("folds post-compaction refresh and title-race read into db.batch on both JSON and SSE paths", async () => {
+    const csrfToken = "csrf-turn-fold-batch-123";
+    const csrfHash = await sha256Hex(csrfToken);
+
+    for (const wantsStream of [false, true]) {
+      let postSessionWaves = 0;
+      let standaloneRefreshQueries = 0;
+      let standaloneTitleFallbackQueries = 0;
+      let compactionBatchHasRefresh = false;
+      let finalBatchHasTitleRead = false;
+
+      const db = {
+        prepare(sql: string) {
+          let bound: readonly unknown[] = [];
+          const stmt = {
+            sql,
+            get params() {
+              return bound;
+            },
+            bind(...args: unknown[]) {
+              bound = args;
+              return stmt;
+            },
+            async first<T>() {
+              if (sql.includes("FROM sessions s")) {
+                return {
+                  token_hash: "tok_fold_1",
+                  user_id: "usr_fold_1",
+                  csrf_hash: csrfHash,
+                  preview_role: null,
+                  expires_at: Date.now() + 60_000,
+                  display_name: "Learner",
+                  avatar_url: null,
+                  is_admin: 0,
+                } as unknown as T;
+              }
+              postSessionWaves += 1;
+              if (sql.includes("SELECT title, title_source FROM threads")) {
+                standaloneTitleFallbackQueries += 1;
+                return { title: "Manual Renamed Title", title_source: "manual" } as unknown as T;
+              }
+              return null;
+            },
+            async all<T>() {
+              postSessionWaves += 1;
+              if (sql.includes("SELECT id, role, content_text, token_estimate, created_at")) {
+                return {
+                  results: Array.from({ length: 4 }, (_, idx) => ({
+                    id: `msg_cmp_${idx}`,
+                    role: idx % 2 === 0 ? "user" : "assistant",
+                    content_text: `Historical message ${idx}`,
+                    token_estimate: 2_500,
+                    created_at: 1_700_000_000_000 + idx,
+                  })) as unknown as T[],
+                };
+              }
+              if (sql.includes("SELECT role, content_text FROM messages")) {
+                standaloneRefreshQueries += 1;
+                return {
+                  results: [{ role: "user", content_text: "Standalone refresh" }] as unknown as T[],
+                };
+              }
+              return { results: [] as T[] };
+            },
+            async run() {
+              if (!sql.includes("INTO request_logs")) {
+                postSessionWaves += 1;
+              }
+              return { meta: { changes: 1 } };
+            },
+          };
+          return stmt;
+        },
+        async batch(stmts: D1PreparedStatement[]) {
+          postSessionWaves += 1;
+          const sqls = stmts.map((s) => (s as unknown as { sql: string }).sql);
+          if (
+            sqls.some((s) => s.includes("INSERT INTO compactions")) &&
+            sqls.some((s) => s.includes("SELECT role, content_text FROM messages"))
+          ) {
+            compactionBatchHasRefresh = true;
+          }
+          if (
+            sqls.some((s) => s.includes("UPDATE threads") && s.includes("SET title = ?1")) &&
+            sqls.some((s) => s.includes("SELECT title, title_source FROM threads"))
+          ) {
+            finalBatchHasTitleRead = true;
+          }
+
+          return stmts.map((rawStmt) => {
+            const s = rawStmt as unknown as { sql: string };
+            if (s.sql.includes("FROM threads t")) {
+              return {
+                success: true,
+                results: [
+                  {
+                    id: "thr_1",
+                    title: "New learning thread",
+                    title_source: "pending",
+                    mode: "guided_chat",
+                    active_compaction_id: null,
+                    active_compaction_summary: null,
+                  },
+                ],
+                meta: {},
+              };
+            }
+            if (s.sql.includes("FROM user_preferences")) {
+              return { success: true, results: [{ moderation_opt_out: 1 }], meta: {} };
+            }
+            if (s.sql.includes("FROM app_settings")) {
+              return {
+                success: true,
+                results: [
+                  { key: "credits.daily_limit_inr", value_json: "25" },
+                  { key: "credits.expires_at", value_json: '"2099-01-01T00:00:00Z"' },
+                ],
+                meta: {},
+              };
+            }
+            if (s.sql.includes("UPDATE credit_balances") && s.sql.includes("SET reserved_inr = ROUND(reserved_inr + ?1, 4)")) {
+              return { success: true, results: [], meta: { changes: 1 } };
+            }
+            if (s.sql.includes("FROM prompts p")) {
+              return {
+                success: true,
+                results: [
+                  {
+                    slug: "mode.guided_chat",
+                    allowed_vars_json: '["active_node_context","compaction_summary"]',
+                    version_id: "pv_mode",
+                    content_md: "You are a mentor. {{compaction_summary}}",
+                  },
+                  {
+                    slug: "compaction.summarize",
+                    allowed_vars_json: '["transcript_chunk"]',
+                    version_id: "pv_cmp",
+                    content_md: "Summarize {{transcript_chunk}}",
+                  },
+                  {
+                    slug: "title.generate",
+                    allowed_vars_json: '["first_message"]',
+                    version_id: "pv_title",
+                    content_md: "Short title for: {{first_message}}",
+                  },
+                ],
+                meta: {},
+              };
+            }
+            if (s.sql.includes("COUNT(*) AS cnt")) {
+              return { success: true, results: [{ cnt: 6, total_tokens: 10_000 }], meta: {} };
+            }
+            if (s.sql.includes("SELECT role, content_text FROM messages")) {
+              return {
+                success: true,
+                results: [{ role: "user", content_text: "Batched refreshed message" }],
+                meta: {},
+              };
+            }
+            if (s.sql.includes("UPDATE threads") && s.sql.includes("SET title = ?1")) {
+              // Simulate a concurrent manual rename race (0 rows updated).
+              return { success: true, results: [], meta: { changes: 0 } };
+            }
+            if (s.sql.includes("SELECT title, title_source FROM threads")) {
+              return {
+                success: true,
+                results: [{ title: "Manual Renamed Title", title_source: "manual" }],
+                meta: {},
+              };
+            }
+            return { success: true, results: [], meta: { changes: 1 } };
+          });
+        },
+      } as unknown as D1Database;
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+        const reqBody = JSON.parse(String(init?.body ?? "{}")) as { stream?: boolean; max_tokens?: number };
+        if (reqBody.stream) {
+          const sse = [
+            'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"Streamed reply"}}]}',
+            'data: {"model":"sarvam-105b","choices":[],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}}',
+            "data: [DONE]",
+            "",
+          ].join("\n\n");
+          return new Response(sse, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            model: "sarvam-105b",
+            choices: [
+              {
+                message: { content: reqBody.max_tokens === 256 ? "Auto Title" : "Compacted or JSON reply" },
+                finish_reason: "stop",
+              },
+            ],
+            usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      });
+
+      const pending: Promise<unknown>[] = [];
+      const ctx = {
+        waitUntil(promise: Promise<unknown>) {
+          pending.push(promise);
+        },
+        passThroughOnException() {},
+      } as unknown as ExecutionContext;
+
+      const res = await worker.fetch(
+        new Request("https://prismoar.example.com/api/threads/thr_1/turn", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(wantsStream ? { Accept: "text/event-stream" } : {}),
+            Origin: "https://prismoar.example.com",
+            Cookie: `__Host-session=session_token_turn_0123456789abcdef; __Host-csrf=${csrfToken}`,
+            "X-CSRF-Token": csrfToken,
+          },
+          body: JSON.stringify({
+            message: "Trigger compaction and title race",
+            contextLength: 8_192,
+            ...(wantsStream ? { stream: true } : {}),
+          }),
+        }),
+        {
+          APP_ORIGIN: "https://prismoar.example.com",
+          ENVIRONMENT: "production",
+          SARVAM_API_KEY: "hosted-key-test",
+          DB: db,
+        },
+        ctx,
+      );
+
+      expect(res.status).toBe(200);
+      if (wantsStream) {
+        const text = await res.text();
+        await Promise.allSettled(pending);
+        expect(text).toContain("Manual Renamed Title");
+      } else {
+        const body = (await res.json()) as ApiEnvelope<{ title: string; titleSource: string }>;
+        expect(body.data?.title).toBe("Manual Renamed Title");
+        expect(body.data?.titleSource).toBe("manual");
+      }
+
+      expect(compactionBatchHasRefresh).toBe(true);
+      expect(finalBatchHasTitleRead).toBe(true);
+      expect(standaloneRefreshQueries).toBe(0);
+      expect(standaloneTitleFallbackQueries).toBe(0);
+      // Worst-case: Wave 1 (preflight) + Reserve + Wave 2 + Compaction read + Compaction commit batch + Final batch = 6
+      expect(postSessionWaves).toBeLessThanOrEqual(6);
+    }
+  });
 });
