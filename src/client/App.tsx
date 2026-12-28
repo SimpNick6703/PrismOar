@@ -34,6 +34,7 @@ import {
   routeToPath,
   type RouteTab,
 } from "./routes.js";
+import { captureActiveInvokerElement } from "./focus-management.js";
 import { fetchStarterBundles, formatStarterLoadError } from "./starters.js";
 
 export { ROUTE_META, type RouteMetaEntry, type RouteTab };
@@ -115,6 +116,7 @@ export function App(): ReactElement {
   const [providers, setProviders] = useState<readonly AuthProviderInfo[]>([]);
   const [me, setMe] = useState<MePayload | null>(null);
   const [authMenuOpen, setAuthMenuOpen] = useState(false);
+  const authReturnFocusRef = useRef<HTMLElement | null>(null);
   const [health, setHealth] = useState<HealthState>(() => ({
     status: isStaticLegalRoute(initialRoute()) ? "idle" : "loading",
     requestId: null,
@@ -445,7 +447,8 @@ export function App(): ReactElement {
   }, []);
 
   const handleAuthMenuOpenChange = useCallback(
-    (nextOpen: boolean): void => {
+    (nextOpen: boolean, invoker?: HTMLElement | null): void => {
+      authReturnFocusRef.current = nextOpen ? (invoker ?? null) : null;
       setAuthMenuOpen(nextOpen);
       if (nextOpen && !providersLoadedRef.current) {
         void loadAuth();
@@ -453,6 +456,10 @@ export function App(): ReactElement {
     },
     [loadAuth],
   );
+
+  const handleExternalSignInClick = useCallback((): void => {
+    handleAuthMenuOpenChange(true, captureActiveInvokerElement());
+  }, [handleAuthMenuOpenChange]);
 
   return (
     <div className="app-shell">
@@ -467,6 +474,7 @@ export function App(): ReactElement {
         me={me}
         providers={providers}
         authMenuOpen={authMenuOpen}
+        authReturnFocusRef={authReturnFocusRef}
         onNavClick={handleNavClick}
         onCheckHealth={() => void checkHealth()}
         onToggleTheme={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
@@ -489,7 +497,7 @@ export function App(): ReactElement {
               onStartCustomPath={handleStartCustomPath}
               onOpenRecentPath={handleOpenRecentPath}
               onOpenStarter={handleOpenStarter}
-              onSignInClick={() => setAuthMenuOpen(true)}
+              onSignInClick={handleExternalSignInClick}
             />
             <aside className="overview-duel-rail" aria-label="Optional mini-game">
               <CircuitMiniGame defaultOpenOnDesktop />
@@ -513,7 +521,7 @@ export function App(): ReactElement {
                   signedIn={me !== null}
                   initialThreadId={launchThreadId}
                   pendingTopic={pendingTopic}
-                  onSignInClick={() => setAuthMenuOpen(true)}
+                  onSignInClick={handleExternalSignInClick}
                   onClearLaunchState={handleClearLaunchState}
                   initialThreads={recentPaths}
                   threadsLoaded={threadsLoaded}

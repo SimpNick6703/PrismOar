@@ -1,9 +1,10 @@
-import { useState, type ReactElement } from "react";
+import { useCallback, useMemo, useRef, useState, type ReactElement } from "react";
 import { formatLocalDateTime } from "../../shared/format-time.js";
 import {
   getSessionAzureDocConfig,
   setSessionAzureDocConfig,
 } from "../doc-intel-session.js";
+import { useListRemovalFocus } from "../focus-management.js";
 import {
   getTtsPreferences,
   setTtsPreferences,
@@ -109,6 +110,40 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
       return false;
     }
   });
+  const connectedAccountsFallbackRef = useRef<HTMLDivElement | null>(null);
+  const unlinkButtonRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
+
+  const identityKeys = useMemo(
+    () => identities.map((id) => `${id.provider}-${id.providerUserId}`),
+    [identities],
+  );
+
+  const focusUnlinkButtonByKey = useCallback((identityKey: string): void => {
+    unlinkButtonRefs.current.get(identityKey)?.focus();
+  }, []);
+
+  const focusConnectedAccountsFallback = useCallback((): void => {
+    connectedAccountsFallbackRef.current?.focus();
+  }, []);
+
+  const { recordRemoval, clearPendingRemoval } = useListRemovalFocus({
+    itemKeys: identityKeys,
+    minFocusableCount: 2,
+    focusItemByKey: focusUnlinkButtonByKey,
+    focusFallback: focusConnectedAccountsFallback,
+  });
+
+  async function handleUnlinkIdentity(
+    provider: string,
+    identityKey: string,
+    index: number,
+  ): Promise<void> {
+    recordRemoval(identityKey, index);
+    const ok = await handleUnlink(provider);
+    if (!ok) {
+      clearPendingRemoval();
+    }
+  }
 
   function updateTtsPrefs(next: TtsPreferences): void {
     setTtsPrefsState(next);
@@ -292,25 +327,39 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
 
         <SpeechPreferencesPanel ttsPrefs={ttsPrefs} onUpdateTtsPrefs={updateTtsPrefs} />
 
-        <div className="panel settings-card-wide">
+        <div
+          ref={connectedAccountsFallbackRef}
+          className="panel settings-card-wide"
+          tabIndex={-1}
+        >
           <PanelHeader title="Connected Accounts" />
           <div className="panel-body">
-            {identities.map((id) => (
-              <div key={`${id.provider}-${id.providerUserId}`} className="list-row">
-                <span>
-                  <strong>{id.provider}</strong> · {id.providerUserId}
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  aria-label={`Unlink ${id.provider}`}
-                  disabled={identities.length <= 1}
-                  onClick={() => void handleUnlink(id.provider)}
-                >
-                  Unlink
-                </button>
-              </div>
-            ))}
+            {identities.map((id, index) => {
+              const identityKey = `${id.provider}-${id.providerUserId}`;
+              return (
+                <div key={identityKey} className="list-row">
+                  <span>
+                    <strong>{id.provider}</strong> · {id.providerUserId}
+                  </span>
+                  <button
+                    ref={(el) => {
+                      if (el !== null) {
+                        unlinkButtonRefs.current.set(identityKey, el);
+                      } else {
+                        unlinkButtonRefs.current.delete(identityKey);
+                      }
+                    }}
+                    type="button"
+                    className="btn btn-sm"
+                    aria-label={`Unlink ${id.provider}`}
+                    disabled={identities.length <= 1}
+                    onClick={() => void handleUnlinkIdentity(id.provider, identityKey, index)}
+                  >
+                    Unlink
+                  </button>
+                </div>
+              );
+            })}
           </div>
         </div>
       </div>
