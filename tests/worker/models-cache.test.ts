@@ -7,6 +7,7 @@ function createModelsMockDb() {
   return {
     prepare(sql: string) {
       const stmt = {
+        __sql: sql,
         bind() {
           return stmt;
         },
@@ -27,6 +28,9 @@ function createModelsMockDb() {
         },
       };
       return stmt;
+    },
+    async batch(stmts: ReadonlyArray<{ readonly __sql: string }>) {
+      return stmts.map(() => ({ results: [], success: true }));
     },
   } as unknown as D1Database;
 }
