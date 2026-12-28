@@ -1,33 +1,68 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const DOCS_DIR = resolve(ROOT, "docs");
 
-const DOC_FILES = readdirSync(DOCS_DIR)
+function collectMarkdownFiles(dir: string): readonly string[] {
+  const results: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = resolve(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectMarkdownFiles(fullPath));
+    } else if (entry.isFile() && entry.name.endsWith(".md")) {
+      results.push(relative(DOCS_DIR, fullPath).replaceAll("\\", "/"));
+    }
+  }
+  return results.sort();
+}
+
+function expandBraceGlobs(pattern: string): readonly string[] {
+  const match = /\{([^{}]+)\}/.exec(pattern);
+  if (match === null || match.index === undefined) {
+    return [pattern];
+  }
+  const prefix = pattern.slice(0, match.index);
+  const suffix = pattern.slice(match.index + match[0].length);
+  const options = (match[1] ?? "").split(",");
+  const expanded: string[] = [];
+  for (const option of options) {
+    expanded.push(...expandBraceGlobs(`${prefix}${option.trim()}${suffix}`));
+  }
+  return expanded;
+}
+
+const TOP_LEVEL_DOC_FILES = readdirSync(DOCS_DIR)
   .filter((name) => name.endsWith(".md"))
   .sort();
 
+const ALL_DOC_FILES = collectMarkdownFiles(DOCS_DIR);
+
 const REPO_PATH_PREFIXES = /^(src|migrations|tools|public|tests|\.github)\//;
-const PLACEHOLDER_OR_GLOB = /[<>*{}]/;
+const PLACEHOLDER_OR_WILDCARD = /[<>*]/;
 
 describe("companion docs drift checks", () => {
-  it("verifies all backticked repository file paths in docs/*.md exist on disk", () => {
+  it("verifies all backticked repository file paths in docs/**/*.md exist on disk", () => {
     const missing: string[] = [];
 
-    for (const fileName of DOC_FILES) {
-      const content = readFileSync(resolve(DOCS_DIR, fileName), "utf8");
+    for (const relPath of ALL_DOC_FILES) {
+      const content = readFileSync(resolve(DOCS_DIR, relPath), "utf8");
       const matches = [...content.matchAll(/`([^`\n]+)`/g)];
       for (const match of matches) {
         const candidate = (match[1] ?? "").trim();
-        if (!REPO_PATH_PREFIXES.test(candidate) || PLACEHOLDER_OR_GLOB.test(candidate)) {
+        if (!REPO_PATH_PREFIXES.test(candidate) || PLACEHOLDER_OR_WILDCARD.test(candidate)) {
           continue;
         }
-        const fullPath = resolve(ROOT, candidate);
-        if (!existsSync(fullPath)) {
-          missing.push(`docs/${fileName}: ${candidate}`);
+        for (const expandedPath of expandBraceGlobs(candidate)) {
+          if (PLACEHOLDER_OR_WILDCARD.test(expandedPath)) {
+            continue;
+          }
+          const fullPath = resolve(ROOT, expandedPath);
+          if (!existsSync(fullPath)) {
+            missing.push(`docs/${relPath}: ${expandedPath}`);
+          }
         }
       }
     }
@@ -47,10 +82,11 @@ describe("companion docs drift checks", () => {
       { label: "/api/sarvam/models", regex: /\/api\/sarvam\/models\b/ },
       { label: "PATCH /api/settings/preferences", regex: /PATCH \/api\/settings\/preferences\b/ },
       { label: "PATCH /api/admin/settings (without /:key)", regex: /PATCH \/api\/admin\/settings(?!\/:key)\b/ },
+      { label: "POST /api/threads/:id/tts", regex: /POST \/api\/threads\/:id\/tts\b/ },
     ];
 
     const targets: readonly { readonly name: string; readonly content: string }[] = [
-      ...DOC_FILES.map((fileName) => ({
+      ...TOP_LEVEL_DOC_FILES.map((fileName) => ({
         name: `docs/${fileName}`,
         content: readFileSync(resolve(DOCS_DIR, fileName), "utf8"),
       })),

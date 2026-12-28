@@ -461,7 +461,7 @@ sequenceDiagram
 * **User (`effectiveRole` = `user` or `admin`):**
   * `GET /api/me` *(includes `features.userAuditLogEnabled` and `preferences.docIntelProvider`)*, `GET /api/me/identities`, `DELETE /api/me/identities/:provider` *(blocks last-identity & last-admin unlink)*, `GET /api/me/audit-logs` *(gated by `audit.user_log_enabled`; strictly `scope = 'user' AND actor_user_id = session.user_id`)*, `POST/DELETE /api/settings/sarvam`, `GET/PATCH /api/me/preferences` *(moderation opt-out, `doc_intel_provider`)*, `GET /api/models`
   * `GET /api/suggestions`, `GET/POST /api/threads`, `GET/PATCH/DELETE /api/threads/:id`
-  * `POST /api/threads/:id/turn`, `GET /api/threads/:id/transcript/search?q=...`, `POST /api/threads/:id/tts`
+  * `POST /api/threads/:id/turn`, `GET /api/threads/:id/transcript/search?q=...`, `POST /api/tts`
   * `POST /api/threads/import-json`, `POST /api/threads/:id/export-git/prepare`, `PATCH /api/threads/:id/export-git/head`, `GET /api/artifacts/*`
 * **Admin (`effectiveRole === 'admin'`):**
   * `GET /api/admin/modules` *(registered modules + `ConfigFieldSchema[]` driving dynamic settings UI)*, `GET /api/admin/modules/health`
@@ -582,7 +582,7 @@ All checks execute client-side for UX **and** server-side before parsing, forwar
 | :--- | :--- | :--- |
 | **Stored / Exported Text & Docs (Slice 1)** | `.md`, `.json`, `.txt`, `.log`, `.diff` (valid UTF-8, **no** null bytes or binary magic headers even if renamed) | `256 KB`/file, `5 MB`/bundle or repo, `100` nodes, `300` edges, `500` lines/diff, `2,000` lines/export *(defaults; configurable in `app_settings`)* |
 | **Chat Message Input** | UTF-8 plain text / Markdown | `32 KB`/turn |
-| **TTS Input (`Bulbul`)** | UTF-8 text | `2,500` chars |
+| **TTS Input (`Bulbul`)** | UTF-8 text | `2,000` chars |
 | **Prompt Version (`prompts`)** | UTF-8 Markdown + XML role tags | `64 KB`/version |
 | **JSON Import (`import-json`)** | `.json` (strict schema + nested path/extension checks) | `5 MB` HTTP body |
 | **Doc Intelligence Upload (transient only)** | `.pdf` (`%PDF-`), `.png` (`89 50 4E 47 0D 0A 1A 0A`), `.jpg`/`.jpeg` (`FF D8 FF`) — **magic bytes mandatory**, raw binary discarded immediately after extraction; 23 BCP-47 languages (`en-IN` + 22 scheduled Indian languages) | `21 MiB` streaming multipart cap · `20 MB`/file Sarvam multipart · `10 MB`/file Azure raw binary upload · `1` file/job · `64K` extracted chars |
