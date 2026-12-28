@@ -76,6 +76,16 @@ export const DOC_INTEL_LIMITS = {
   maxJobIdLength: 128,
 } as const;
 
+export const SAFE_DOC_INTEL_JOB_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
+
+/**
+ * Validates that a Document Intelligence job identifier conforms to the shared
+ * safe identifier contract used across submit and poll endpoints.
+ */
+export function isValidDocIntelJobId(jobId: string): boolean {
+  return SAFE_DOC_INTEL_JOB_ID_RE.test(jobId);
+}
+
 export const ALLOWED_DOC_EXTENSIONS: readonly string[] = [".pdf", ".png", ".jpg", ".jpeg"];
 export const ALLOWED_DOC_MIME_TYPES: readonly string[] = [
   "application/pdf",

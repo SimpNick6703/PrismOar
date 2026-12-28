@@ -4,7 +4,6 @@ import {
   DOC_INTEL_LIMITS,
   isSupportedDocIntelLanguage,
   validateDocUpload,
-  type DocIntelProviderId,
 } from "../../../shared/doc-intel.js";
 import type { AppEnv } from "../../env.js";
 import {
@@ -12,142 +11,31 @@ import {
   readBoundedBytes,
   requireCsrf,
   requireSession,
-  setDebugInfo,
   type AppContext,
   type AppVariables,
 } from "../../http-utils.js";
-import { pollAzureDocJob, submitAzureDocJob } from "../../providers/doc-intel/azure.js";
+import { submitAzureDocJob } from "../../providers/doc-intel/azure.js";
 import {
   DEFAULT_SARVAM_DOC_AI_BASE_URL,
-  pollSarvamDocJob,
   submitSarvamDocJob,
 } from "../../providers/doc-intel/sarvam.js";
-import { assertSafeHttpsUrl } from "../../security.js";
 import { resolveAiCredentials } from "./ai-credentials.js";
 import {
+  AZURE_CREDENTIAL_SOURCE,
+  parseProviderParam,
+  readAzureSessionHeaders,
+  readUserPreferredDocProvider,
+  recordDocIntelJobOwnership,
+  recordDocIntelUpstreamDebug,
+} from "./doc-intel-helpers.js";
+import { handlePollDocIntelJob } from "./doc-intel-poll.js";
+import {
   acquireHostedCreditReservation,
-  checkHostedCreditPolicy,
   estimateDocIntelInr,
   releaseHostedCreditReservation,
   settleHostedCreditReservation,
   type HostedCreditReservation,
 } from "./hosted-credits.js";
-
-const SAFE_JOB_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
-const DOC_INTEL_JOB_TTL_MS = 2 * 60 * 60 * 1000;
-const AZURE_CREDENTIAL_SOURCE = "azure_byok";
-
-async function recordDocIntelJobOwnership(
-  db: D1Database,
-  params: {
-    readonly jobId: string;
-    readonly provider: DocIntelProviderId;
-    readonly userId: string;
-    readonly credentialSource: string;
-    readonly nowMs: number;
-  },
-): Promise<boolean> {
-  const result = await db
-    .prepare(
-      `INSERT INTO doc_intel_jobs (job_id, provider, user_id, credential_source, created_at, expires_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-       ON CONFLICT(provider, job_id) DO UPDATE SET
-         user_id = excluded.user_id,
-         credential_source = excluded.credential_source,
-         created_at = excluded.created_at,
-         expires_at = excluded.expires_at
-       WHERE doc_intel_jobs.expires_at <= excluded.created_at
-          OR doc_intel_jobs.user_id = excluded.user_id`,
-    )
-    .bind(
-      params.jobId,
-      params.provider,
-      params.userId,
-      params.credentialSource,
-      params.nowMs,
-      params.nowMs + DOC_INTEL_JOB_TTL_MS,
-    )
-    .run();
-  return (result.meta.changes ?? 0) === 1;
-}
-
-async function readUserPreferredDocProvider(
-  db: D1Database,
-  userId: string,
-): Promise<DocIntelProviderId> {
-  const row = await db
-    .prepare(`SELECT doc_intel_provider FROM user_preferences WHERE user_id = ?1`)
-    .bind(userId)
-    .first<{ doc_intel_provider: string }>();
-  return row?.doc_intel_provider === "azure" ? "azure" : "sarvam";
-}
-
-function parseProviderParam(
-  raw: string | undefined,
-  fallback: DocIntelProviderId,
-): DocIntelProviderId | null {
-  if (raw === undefined || raw.length === 0) return fallback;
-  if (raw === "azure") return "azure";
-  if (raw === "sarvam") return "sarvam";
-  return null;
-}
-
-function recordDocIntelUpstreamDebug(
-  c: AppContext,
-  stage: "doc_intel_submit" | "doc_intel_poll",
-  provider: DocIntelProviderId,
-  err: unknown,
-): void {
-  const errName = err instanceof Error ? err.name : "UnknownError";
-  const statusMatch = err instanceof Error ? /\bstatus\s+(\d{3})\b/i.exec(err.message) : null;
-  setDebugInfo(c, {
-    stage,
-    provider,
-    errorName: errName,
-    ...(statusMatch?.[1] !== undefined ? { upstreamStatus: Number(statusMatch[1]) } : {}),
-  });
-}
-
-function readAzureSessionHeaders(c: AppContext):
-  | { readonly ok: true; readonly endpoint: string; readonly apiKey: string }
-  | { readonly ok: false; readonly response: Response } {
-  const requestId = c.get("requestId");
-  const endpoint = (c.req.header("X-Azure-Doc-Endpoint") ?? "").trim();
-  const apiKey = (c.req.header("X-Azure-Doc-Key") ?? "").trim();
-  if (endpoint.length === 0 || apiKey.length < 8) {
-    return {
-      ok: false,
-      response: jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 400,
-          responseCode: "AZURE_CONFIG_REQUIRED",
-          message: "Configure your session Azure Document Intelligence endpoint and API key in Settings.",
-          retryable: false,
-        }),
-      ),
-    };
-  }
-  try {
-    assertSafeHttpsUrl(endpoint);
-  } catch {
-    return {
-      ok: false,
-      response: jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 400,
-          responseCode: "UNSAFE_ENDPOINT_URL",
-          message: "Azure Document Intelligence endpoint must be a valid HTTPS URL on port 443.",
-          retryable: false,
-        }),
-      ),
-    };
-  }
-  return { ok: true, endpoint, apiKey };
-}
 
 /**
  * Registers authenticated Document Intelligence upload/poll routes:
@@ -417,7 +305,17 @@ export function registerWorkspaceDocIntelRoutes(
       }
 
       if (reservation !== null) {
-        await settleHostedCreditReservation(auth.db, reservation, reservation.estimatedInr, Date.now());
+        try {
+          await settleHostedCreditReservation(
+            auth.db,
+            reservation,
+            reservation.estimatedInr,
+            Date.now(),
+          );
+        } catch (settleErr: unknown) {
+          // Job ownership is already recorded; do not refund or fail the 202 response.
+          recordDocIntelUpstreamDebug(c, "doc_intel_credit_settle", provider, settleErr);
+        }
       }
 
       return jsonResponse(
@@ -458,168 +356,5 @@ export function registerWorkspaceDocIntelRoutes(
     }
   });
 
-  app.get("/api/doc-intel/jobs/:jobId", async (c: AppContext) => {
-    const requestId = c.get("requestId");
-    const auth = await requireSession(c);
-    if (!auth.ok) {
-      return auth.response;
-    }
-
-    const jobId = c.req.param("jobId") ?? "";
-    if (!SAFE_JOB_ID_RE.test(jobId)) {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 400,
-          responseCode: "INVALID_JOB_ID",
-          message: "Invalid document job identifier.",
-          retryable: false,
-        }),
-      );
-    }
-
-    const preferredProvider = await readUserPreferredDocProvider(auth.db, auth.session.userId);
-    const provider = parseProviderParam(
-      c.req.query("provider")?.trim().toLowerCase(),
-      preferredProvider,
-    );
-    if (provider === null) {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 400,
-          responseCode: "INVALID_PROVIDER",
-          message: "Document extraction provider must be 'sarvam' or 'azure'.",
-          retryable: false,
-        }),
-      );
-    }
-
-    const now = Date.now();
-    const ownedJob = await auth.db
-      .prepare(
-        `SELECT credential_source
-         FROM doc_intel_jobs
-         WHERE provider = ?1 AND job_id = ?2 AND user_id = ?3 AND expires_at > ?4`,
-      )
-      .bind(provider, jobId, auth.session.userId, now)
-      .first<{ credential_source: string }>();
-
-    if (ownedJob === null) {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 404,
-          responseCode: "JOB_NOT_FOUND",
-          message: "Document extraction job was not found or has expired.",
-          retryable: false,
-        }),
-      );
-    }
-
-    try {
-      if (provider === "azure") {
-        if (ownedJob.credential_source !== AZURE_CREDENTIAL_SOURCE) {
-          return jsonResponse<null>(
-            requestId,
-            errorEnvelope({
-              requestId,
-              statusCode: 404,
-              responseCode: "JOB_NOT_FOUND",
-              message: "Document extraction job was not found or has expired.",
-              retryable: false,
-            }),
-          );
-        }
-        const azureHeaders = readAzureSessionHeaders(c);
-        if (!azureHeaders.ok) {
-          return azureHeaders.response;
-        }
-        const poll = await pollAzureDocJob(
-          { endpoint: azureHeaders.endpoint, apiKey: azureHeaders.apiKey },
-          jobId,
-        );
-        return jsonResponse(
-          requestId,
-          okEnvelope({
-            requestId,
-            data: poll,
-            message: `Document job status: ${poll.status}.`,
-          }),
-        );
-      }
-
-      const sessionKey = c.req.header("X-Sarvam-Key") ?? null;
-      const creds = await resolveAiCredentials(
-        auth.db,
-        c.env,
-        auth.session.userId,
-        sessionKey,
-        now,
-      );
-      if (creds === null) {
-        return jsonResponse<null>(
-          requestId,
-          errorEnvelope({
-            requestId,
-            statusCode: 503,
-            responseCode: "AI_PROVIDER_UNCONFIGURED",
-            message: "No hosted or BYOK Sarvam API key is configured for Document AI.",
-            retryable: false,
-          }),
-        );
-      }
-
-      if (creds.source !== ownedJob.credential_source) {
-        return jsonResponse<null>(
-          requestId,
-          errorEnvelope({
-            requestId,
-            statusCode: 404,
-            responseCode: "JOB_NOT_FOUND",
-            message: "Document extraction job was not found or has expired.",
-            retryable: false,
-          }),
-        );
-      }
-
-      if (creds.source === "hosted") {
-        const policyRes = await checkHostedCreditPolicy(auth.db, requestId, now);
-        if (!policyRes.ok) {
-          return policyRes.response;
-        }
-      }
-
-      const poll = await pollSarvamDocJob(
-        {
-          baseUrl: c.env.DOC_AI_BASE_URL ?? DEFAULT_SARVAM_DOC_AI_BASE_URL,
-          apiKey: creds.apiKey,
-        },
-        jobId,
-      );
-      return jsonResponse(
-        requestId,
-        okEnvelope({
-          requestId,
-          data: poll,
-          message: `Document job status: ${poll.status}.`,
-        }),
-      );
-    } catch (err: unknown) {
-      recordDocIntelUpstreamDebug(c, "doc_intel_poll", provider, err);
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 502,
-          responseCode: "DOC_INTEL_UPSTREAM_FAILED",
-          message: "Could not check document extraction status.",
-          retryable: true,
-        }),
-      );
-    }
-  });
+  app.get("/api/doc-intel/jobs/:jobId", handlePollDocIntelJob);
 }

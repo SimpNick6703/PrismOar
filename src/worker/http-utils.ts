@@ -219,6 +219,19 @@ function payloadTooLargeResponse(requestId: string, maxBytes: number): Response 
   );
 }
 
+function invalidRequestBodyResponse(requestId: string): Response {
+  return jsonResponse<null>(
+    requestId,
+    errorEnvelope({
+      requestId,
+      statusCode: 400,
+      responseCode: "INVALID_REQUEST_BODY",
+      message: "Request body could not be read.",
+      retryable: false,
+    }),
+  );
+}
+
 /**
  * Reads raw request body bytes while enforcing a strict streaming byte limit.
  * Checks Content-Length first and cancels the incoming ReadableStream immediately
@@ -257,13 +270,17 @@ export async function readBoundedBytes(
       }
       totalBytes += value.byteLength;
       if (totalBytes > maxBytes) {
-        await reader.cancel();
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore cancel errors from disconnected streams; still enforce 413.
+        }
         return { ok: false, response: payloadTooLargeResponse(requestId, maxBytes) };
       }
       chunks.push(value);
     }
   } catch {
-    return { ok: true, bytes: new Uint8Array(0) };
+    return { ok: false, response: invalidRequestBodyResponse(requestId) };
   } finally {
     reader.releaseLock();
   }
