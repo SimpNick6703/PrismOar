@@ -1,3 +1,4 @@
+import { isValidDocIntelJobId } from "../../../shared/doc-intel.js";
 import { parseFiniteNumber, parseRecord, parseString } from "../../../shared/runtime-guards.js";
 import { readBoundedResponseJson, safeFetch } from "../../outbound-fetch.js";
 import { buildEndpointUrl } from "../ai/openai-compat.js";
@@ -153,8 +154,8 @@ export async function submitSarvamDocJob(
       const raw = await readBoundedResponseJson(response, MAX_SARVAM_SUBMIT_RESPONSE_BYTES);
       const root = parseRecord(raw);
       const jobId = parseString(root?.["job_id"]) ?? "";
-      if (jobId.length === 0) {
-        throw new Error("Sarvam Doc AI submit response missing job_id.");
+      if (!isValidDocIntelJobId(jobId)) {
+        throw new Error("Sarvam Doc AI submit response returned an invalid job_id.");
       }
       const rawStatus =
         parseString(root?.["status"]) ?? parseString(root?.["job_state"]) ?? "pending";

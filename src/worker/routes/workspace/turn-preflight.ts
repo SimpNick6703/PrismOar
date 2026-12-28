@@ -12,7 +12,7 @@ import { readBatchRows } from "../../d1-rows.js";
 import type { AppContext } from "../../http-utils.js";
 import { moderateInput } from "../../providers/moderation/openai-moderation.js";
 import type { AppSettingRow } from "../../settings-store.js";
-import type { ResolvedAiCreds } from "./ai-credentials.js";
+import { normalizeSessionApiKey, type ResolvedAiCreds } from "./ai-credentials.js";
 import { checkHostedModelAllowed } from "./turn-credits.js";
 
 const MAX_ACTIVE_NODE_CONTEXT_CHARS = 500;
@@ -118,8 +118,8 @@ export async function runTurnPreflight(params: {
   readonly now: number;
 }): Promise<TurnPreflightResult> {
   const { c, db, requestId, userId, threadId, body, now } = params;
-  const sessionKey = c.req.header("X-Sarvam-Key") ?? null;
-  const hasSessionKey = sessionKey !== null && sessionKey.length > 0;
+  const sessionKey = normalizeSessionApiKey(c.req.header("X-Sarvam-Key"));
+  const hasSessionKey = sessionKey !== null;
   const hasEncryptionKey =
     c.env.CREDENTIAL_ENCRYPTION_KEY !== undefined && c.env.CREDENTIAL_ENCRYPTION_KEY.length > 0;
 

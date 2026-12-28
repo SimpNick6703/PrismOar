@@ -46,6 +46,29 @@ describe("Sarvam Document AI adapter", () => {
     expect(result).toEqual({ provider: "sarvam", jobId: "job_12345678", status: "pending" });
   });
 
+  it("rejects non-conforming Sarvam submit job_id values", async () => {
+    for (const badJobId of ["short", "../escape", "bad job id!", "x".repeat(129)]) {
+      const badFetch = vi.fn<typeof fetch>(async () =>
+        new Response(JSON.stringify({ job_id: badJobId, status: "pending" }), {
+          status: 202,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await expect(
+        submitSarvamDocJob(
+          { apiKey: "sk_sarvam_test_123456" },
+          {
+            file: PDF_BLOB,
+            safeFilename: "doc-safe-id.pdf",
+            mimeType: "application/pdf",
+            language: "en-IN",
+          },
+          badFetch,
+        ),
+      ).rejects.toThrow(/job_id/i);
+    }
+  });
+
   it("resets pageCount when documents[*].pages has empty blocks and root.pages provides fallback content", () => {
     const formatted = formatSarvamResultsMarkdown({
       documents: [

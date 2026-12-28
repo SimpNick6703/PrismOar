@@ -1009,4 +1009,160 @@ describe("Document AI Worker routes", () => {
       harness.close();
     }
   });
+
+  it("rejects non-conforming Sarvam submit job_id with 502, releases credits, and writes no ownership row", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      await seedUserSession(harness);
+      const env: AppEnv = {
+        DB: harness.db,
+        APP_ORIGIN: ORIGIN,
+        SARVAM_API_KEY: "sk_hosted_secret_9876",
+      };
+      globalThis.fetch = vi.fn<typeof fetch>(async () =>
+        new Response(JSON.stringify({ job_id: "bad/id", status: "pending" }), {
+          status: 202,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+
+      const form = new FormData();
+      form.append("file", new File([PDF_BYTES], "notes.pdf", { type: "application/pdf" }));
+      const res = await callWorker(
+        "/api/doc-intel/jobs",
+        {
+          method: "POST",
+          headers: {
+            Cookie: `__Host-session=${SESSION_TOKEN}; __Host-csrf=${CSRF_TOKEN}`,
+            Origin: ORIGIN,
+            "X-CSRF-Token": CSRF_TOKEN,
+          },
+          body: form,
+        },
+        env,
+      );
+      expect(res.status).toBe(502);
+      const body = (await res.json()) as { responseCode: string };
+      expect(body.responseCode).toBe("DOC_INTEL_UPSTREAM_FAILED");
+
+      const jobRows = harness.sqlite
+        .prepare(`SELECT job_id FROM doc_intel_jobs`)
+        .all() as Array<{ job_id: string }>;
+      expect(jobRows).toHaveLength(0);
+
+      const resRows = harness.sqlite
+        .prepare(`SELECT status FROM credit_reservations WHERE user_id = ?`)
+        .all("usr_doc") as Array<{ status: string }>;
+      expect(resRows.map((r) => r.status)).toEqual(["released"]);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("returns 202 without releasing reservation when credit settlement throws after job ownership is recorded", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      await seedUserSession(harness);
+      const env: AppEnv = {
+        DB: harness.db,
+        APP_ORIGIN: ORIGIN,
+        SARVAM_API_KEY: "sk_hosted_secret_9876",
+      };
+      globalThis.fetch = vi.fn<typeof fetch>(async () =>
+        new Response(JSON.stringify({ job_id: "sarvam_settle_err_001", status: "pending" }), {
+          status: 202,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+
+      harness.sqlite.exec(`
+        CREATE TRIGGER fail_doc_credit_settle
+        BEFORE UPDATE ON credit_reservations
+        WHEN NEW.status = 'settled'
+        BEGIN
+          SELECT RAISE(ABORT, 'forced settlement failure');
+        END;
+      `);
+
+      const pendingLogs: Array<Promise<unknown>> = [];
+      const mockCtx = {
+        waitUntil(promise: Promise<unknown>): void {
+          pendingLogs.push(promise);
+        },
+        passThroughOnException(): void {},
+        props: {},
+      } as ExecutionContext;
+
+      const form = new FormData();
+      form.append("file", new File([PDF_BYTES], "notes.pdf", { type: "application/pdf" }));
+      const res = await worker.fetch(
+        new Request(`${ORIGIN}/api/doc-intel/jobs`, {
+          method: "POST",
+          headers: {
+            Cookie: `__Host-session=${SESSION_TOKEN}; __Host-csrf=${CSRF_TOKEN}`,
+            Origin: ORIGIN,
+            "X-CSRF-Token": CSRF_TOKEN,
+          },
+          body: form,
+        }),
+        env,
+        mockCtx,
+      );
+      expect(res.status).toBe(202);
+      const body = (await res.json()) as { data: { jobId: string } };
+      expect(body.data.jobId).toBe("sarvam_settle_err_001");
+      await Promise.all(pendingLogs);
+
+      const resRow = harness.sqlite
+        .prepare(`SELECT status FROM credit_reservations WHERE user_id = ?`)
+        .get("usr_doc") as { status: string } | undefined;
+      expect(resRow?.status).toBe("reserved");
+
+      const logRow = harness.sqlite
+        .prepare(`SELECT debug_json FROM request_logs WHERE status_code = 202 ORDER BY created_at DESC LIMIT 1`)
+        .get() as { debug_json: string | null } | undefined;
+      const debugObj = JSON.parse(logRow?.debug_json ?? "{}") as Record<string, unknown>;
+      expect(debugObj["stage"]).toBe("doc_intel_credit_settle");
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("treats whitespace-only X-Sarvam-Key as absent and enforces hosted credit policy", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      await seedUserSession(harness, { seedActiveCredits: false });
+      seedCreditPolicy(harness, 0, new Date(Date.now() + 86_400_000).toISOString());
+      const env: AppEnv = {
+        DB: harness.db,
+        APP_ORIGIN: ORIGIN,
+        SARVAM_API_KEY: "sk_hosted_secret_9876",
+      };
+      const fetchMock = vi.fn<typeof fetch>();
+      globalThis.fetch = fetchMock;
+
+      const form = new FormData();
+      form.append("file", new File([PDF_BYTES], "notes.pdf", { type: "application/pdf" }));
+      const res = await callWorker(
+        "/api/doc-intel/jobs",
+        {
+          method: "POST",
+          headers: {
+            Cookie: `__Host-session=${SESSION_TOKEN}; __Host-csrf=${CSRF_TOKEN}`,
+            Origin: ORIGIN,
+            "X-CSRF-Token": CSRF_TOKEN,
+            "X-Sarvam-Key": "   \t  ",
+          },
+          body: form,
+        },
+        env,
+      );
+      expect(res.status).toBe(402);
+      const body = (await res.json()) as { responseCode: string };
+      expect(body.responseCode).toBe("HOSTED_CREDITS_DISABLED");
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      harness.close();
+    }
+  });
 });

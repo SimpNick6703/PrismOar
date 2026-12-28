@@ -198,4 +198,77 @@ describe("bounded JSON body parsing and SQL LIMIT bounds", () => {
       }
     }
   });
+
+  it("returns 413 PAYLOAD_TOO_LARGE when reader.cancel() throws on an oversized stream and 400 INVALID_REQUEST_BODY when reader.read() throws", async () => {
+    const csrfToken = "csrf-stream-errors-123456";
+    const csrfHash = await sha256Hex(csrfToken);
+    const { db } = createAdminMockDb(csrfHash);
+    const env = {
+      APP_ORIGIN: "https://prismoar.example.com",
+      ENVIRONMENT: "production",
+      DB: db,
+    };
+
+    // 1. Oversized stream whose cancel() throws must still return 413 PAYLOAD_TOO_LARGE.
+    let cancelAttempted = false;
+    const cancelThrowingStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(5 * 1024).fill(97));
+      },
+      cancel() {
+        cancelAttempted = true;
+        throw new Error("cancel failed after client disconnect");
+      },
+    });
+    const resCancelErr = await worker.fetch(
+      new Request("https://prismoar.example.com/api/threads", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://prismoar.example.com",
+          Cookie: `__Host-session=session_token_bounded_0123456789abcdef; __Host-csrf=${csrfToken}`,
+          "X-CSRF-Token": csrfToken,
+        },
+        body: cancelThrowingStream,
+        // @ts-expect-error duplex is required by Node/Undici for streaming request bodies
+        duplex: "half",
+      }),
+      env,
+    );
+    expect(cancelAttempted).toBe(true);
+    expect(resCancelErr.status).toBe(413);
+    const cancelBody = (await resCancelErr.json()) as ApiEnvelope<null>;
+    expect(cancelBody.responseCode).toBe("PAYLOAD_TOO_LARGE");
+
+    // 2. Stream whose read() throws mid-stream must return 400 INVALID_REQUEST_BODY (not empty 201).
+    let pulled = false;
+    const readThrowingStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (!pulled) {
+          pulled = true;
+          controller.enqueue(new Uint8Array([123]));
+          return;
+        }
+        controller.error(new Error("connection reset mid-body"));
+      },
+    });
+    const resReadErr = await worker.fetch(
+      new Request("https://prismoar.example.com/api/threads", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://prismoar.example.com",
+          Cookie: `__Host-session=session_token_bounded_0123456789abcdef; __Host-csrf=${csrfToken}`,
+          "X-CSRF-Token": csrfToken,
+        },
+        body: readThrowingStream,
+        // @ts-expect-error duplex is required by Node/Undici for streaming request bodies
+        duplex: "half",
+      }),
+      env,
+    );
+    expect(resReadErr.status).toBe(400);
+    const readBody = (await resReadErr.json()) as ApiEnvelope<null>;
+    expect(readBody.responseCode).toBe("INVALID_REQUEST_BODY");
+  });
 });
