@@ -1,21 +1,22 @@
 import { MAX_TOTAL_DIRECTORIES, type ExportFileEntry } from "./git-export-guard.js";
 import {
   buildTreeObjects,
-  concatBytes,
-  encodePackfile,
   encodeZlibStored,
   insertPathIntoTree,
   makeGitObject,
+  packfileByteLength,
   validateAndSplitGitPath,
   validateGitBranchName,
   validateGitTimestampSec,
+  writePackfileInto,
+  writeZlibStored,
   type GitObject,
   type TreeDirNode,
 } from "./git-pack-codec.js";
 import { encodePktLine, parsePktLineLines } from "./git-pkt-line.js";
 import { readBoundedResponseBytes, safeFetch } from "./outbound-fetch.js";
 
-export { encodeZlibStored, parsePktLineLines };
+export { encodeZlibStored, parsePktLineLines, writeZlibStored };
 
 const TEXT_ENCODER = new TextEncoder();
 const ZERO_SHA = "0000000000000000000000000000000000000000";
@@ -77,7 +78,9 @@ export async function buildInitialCommitReceivePack(params: {
   const dirCounter = { count: 0 };
 
   const blobs = await Promise.all(
-    params.files.map((file) => makeGitObject(3, TEXT_ENCODER.encode(file.content))),
+    params.files.map((file) =>
+      makeGitObject(3, file.contentBytes ?? TEXT_ENCODER.encode(file.content)),
+    ),
   );
   for (let i = 0; i < params.files.length; i += 1) {
     const file = params.files[i];
@@ -106,13 +109,21 @@ export async function buildInitialCommitReceivePack(params: {
     objectsBySha.set(commitObj.shaHex, commitObj);
   }
 
-  const packfile = await encodePackfile(Array.from(objectsBySha.values()));
+  const uniqueObjects = Array.from(objectsBySha.values());
   const refLine = `${ZERO_SHA} ${commitObj.shaHex} refs/heads/${params.branch}\0report-status\n`;
-  const receivePackBody = concatBytes([
-    encodePktLine(refLine),
-    TEXT_ENCODER.encode("0000"),
-    packfile,
-  ]);
+  const pktLine = encodePktLine(refLine);
+  const packStart = pktLine.byteLength + 4;
+  const totalBytes = packStart + packfileByteLength(uniqueObjects);
+  const receivePackBody = new Uint8Array(new ArrayBuffer(totalBytes));
+  receivePackBody.set(pktLine, 0);
+  // "0000" flush packet (ASCII '0' = 0x30).
+  receivePackBody[pktLine.byteLength] = 0x30;
+  receivePackBody[pktLine.byteLength + 1] = 0x30;
+  receivePackBody[pktLine.byteLength + 2] = 0x30;
+  receivePackBody[pktLine.byteLength + 3] = 0x30;
+
+  await writePackfileInto(receivePackBody, packStart, uniqueObjects);
+  const packfile = receivePackBody.subarray(packStart);
 
   return {
     commitSha: commitObj.shaHex,

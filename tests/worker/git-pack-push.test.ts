@@ -3,11 +3,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { validateAndEncodeExportFiles } from "../../src/worker/git-export-guard.js";
 import {
   buildInitialCommitReceivePack,
   encodeZlibStored,
   parsePktLineLines,
   pushInitialCommitToArtifacts,
+  writeZlibStored,
 } from "../../src/worker/git-pack-push.js";
 
 describe("Git Smart HTTP packfile builder and pusher", () => {
@@ -482,6 +484,121 @@ describe("Git Smart HTTP packfile builder and pusher", () => {
       execFileSync("git", ["-C", dir, "index-pack", "--strict", "--stdin"], {
         input: Buffer.from(valid.packfile),
       });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("produces byte-for-byte identical packfile, receivePackBody, and commitSha for string-only and pre-encoded inputs across UTF-8 and stored-block boundaries", async () => {
+    const encoder = new TextEncoder();
+    const multiByte = "caf\u00e9 \u65e5\u672c\u8a9e \u03c0 \u{1d400}\n";
+    const content65535 = "x".repeat(65_535);
+    const content65536 = `${"y".repeat(65_535)}Z`;
+
+    const stringFiles = [
+      { path: "empty.txt", content: "" },
+      { path: "notes/utf8.md", content: multiByte },
+      { path: "boundary/exact-65535.txt", content: content65535 },
+      { path: "boundary/split-65536.txt", content: content65536 },
+    ];
+    const preEncodedFiles = stringFiles.map((file) => ({
+      ...file,
+      contentBytes: encoder.encode(file.content),
+    }));
+
+    const fromStrings = await buildInitialCommitReceivePack({
+      files: stringFiles,
+      branch: "main",
+      message: "Parity snapshot",
+      timestampSec: 1_700_000_000,
+    });
+    const fromEncoded = await buildInitialCommitReceivePack({
+      files: preEncodedFiles,
+      branch: "main",
+      message: "Parity snapshot",
+      timestampSec: 1_700_000_000,
+    });
+
+    expect(fromEncoded.commitSha).toBe(fromStrings.commitSha);
+    expect(fromEncoded.packfile).toEqual(fromStrings.packfile);
+    expect(fromEncoded.receivePackBody).toEqual(fromStrings.receivePackBody);
+
+    // packfile is a non-zero-offset subarray view over receivePackBody and its SHA-1
+    // trailer hashes only the packfile slice (not the leading pkt-line header).
+    expect(fromEncoded.packfile.byteOffset).toBeGreaterThan(0);
+    expect(fromEncoded.packfile.buffer).toBe(fromEncoded.receivePackBody.buffer);
+    const packBodySlice = fromEncoded.packfile.subarray(0, fromEncoded.packfile.byteLength - 20);
+    const trailerSlice = fromEncoded.packfile.subarray(fromEncoded.packfile.byteLength - 20);
+    const expectedTrailer = new Uint8Array(await crypto.subtle.digest("SHA-1", packBodySlice));
+    expect(trailerSlice).toEqual(expectedTrailer);
+
+    // Also verify files coming directly from validateAndEncodeExportFiles.
+    const validated = validateAndEncodeExportFiles([
+      { path: "empty.txt", content: "" },
+      { path: "notes/utf8.md", content: multiByte },
+      { path: "boundary/exact-65535.txt", content: content65535 },
+    ]);
+    expect(validated.ok).toBe(true);
+    if (!validated.ok) {
+      throw new Error("Expected validated export files.");
+    }
+    const fromGuard = await buildInitialCommitReceivePack({
+      files: validated.encodedFiles,
+      branch: "main",
+      message: "Guard parity snapshot",
+      timestampSec: 1_700_000_000,
+    });
+    const fromRawGuard = await buildInitialCommitReceivePack({
+      files: [
+        { path: "empty.txt", content: "" },
+        { path: "notes/utf8.md", content: multiByte },
+        { path: "boundary/exact-65535.txt", content: content65535 },
+      ],
+      branch: "main",
+      message: "Guard parity snapshot",
+      timestampSec: 1_700_000_000,
+    });
+    expect(fromGuard.commitSha).toBe(fromRawGuard.commitSha);
+    expect(fromGuard.packfile).toEqual(fromRawGuard.packfile);
+    expect(fromGuard.receivePackBody).toEqual(fromRawGuard.receivePackBody);
+
+    // Verify writeZlibStored at a non-zero offset matches encodeZlibStored byte-for-byte.
+    const sampleBytes = encoder.encode(multiByte);
+    const standaloneZlib = encodeZlibStored(sampleBytes);
+    const targetBuf = new Uint8Array(new ArrayBuffer(standaloneZlib.byteLength + 11));
+    targetBuf.fill(0xaa);
+    const endOffset = writeZlibStored(targetBuf, 7, sampleBytes);
+    expect(endOffset).toBe(7 + standaloneZlib.byteLength);
+    expect(targetBuf.subarray(7, endOffset)).toEqual(standaloneZlib);
+    expect(targetBuf[6]).toBe(0xaa);
+    expect(targetBuf[endOffset]).toBe(0xaa);
+
+    const dir = mkdtempSync(join(tmpdir(), "prismoar-pack-parity-"));
+    try {
+      execFileSync("git", ["init", "--bare", dir]);
+      execFileSync("git", ["-C", dir, "index-pack", "--strict", "--stdin"], {
+        input: Buffer.from(fromEncoded.packfile),
+      });
+      expect(
+        execFileSync("git", ["-C", dir, "show", `${fromEncoded.commitSha}:empty.txt`], {
+          encoding: "utf8",
+        }),
+      ).toBe("");
+      expect(
+        execFileSync("git", ["-C", dir, "show", `${fromEncoded.commitSha}:notes/utf8.md`], {
+          encoding: "utf8",
+        }),
+      ).toBe(multiByte);
+      expect(
+        execFileSync("git", ["-C", dir, "show", `${fromEncoded.commitSha}:boundary/exact-65535.txt`], {
+          encoding: "utf8",
+        }),
+      ).toBe(content65535);
+      expect(
+        execFileSync("git", ["-C", dir, "show", `${fromEncoded.commitSha}:boundary/split-65536.txt`], {
+          encoding: "utf8",
+        }),
+      ).toBe(content65536);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

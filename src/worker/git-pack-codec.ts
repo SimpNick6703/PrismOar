@@ -88,65 +88,110 @@ function adler32(data: Uint8Array): { readonly s1: number; readonly s2: number }
 }
 
 /**
- * Encodes bytes as an RFC 1950 zlib stream containing RFC 1951 uncompressed
- * stored blocks (BTYPE=00, up to 65,535 bytes each) and an Adler-32 trailer.
+ * Computes the exact RFC 1950 stored-zlib byte length for a payload of `dataByteLength` bytes.
  */
-export function encodeZlibStored(data: Uint8Array): Uint8Array<ArrayBuffer> {
-  const numBlocks = data.byteLength === 0 ? 1 : Math.ceil(data.byteLength / MAX_STORED_BLOCK_LEN);
-  const out = new Uint8Array(new ArrayBuffer(2 + numBlocks * 5 + data.byteLength + 4));
+export function zlibStoredByteLength(dataByteLength: number): number {
+  const numBlocks =
+    dataByteLength === 0 ? 1 : Math.ceil(dataByteLength / MAX_STORED_BLOCK_LEN);
+  return 2 + numBlocks * 5 + dataByteLength + 4;
+}
+
+/**
+ * Writes an RFC 1950 zlib stream containing RFC 1951 uncompressed stored blocks
+ * (BTYPE=00, up to 65,535 bytes each) and an Adler-32 trailer directly into `target`
+ * starting at `offset`, returning the next write offset.
+ */
+export function writeZlibStored(
+  target: Uint8Array,
+  offset: number,
+  data: Uint8Array,
+): number {
+  const numBlocks =
+    data.byteLength === 0 ? 1 : Math.ceil(data.byteLength / MAX_STORED_BLOCK_LEN);
 
   // RFC 1950 zlib header: CMF=0x78 (deflate, 32K window), FLG=0x01 (FCHECK valid, no dict).
-  out[0] = 0x78;
-  out[1] = 0x01;
+  target[offset] = 0x78;
+  target[offset + 1] = 0x01;
 
-  let outOffset = 2;
+  let outOffset = offset + 2;
   let srcOffset = 0;
   for (let blockIdx = 0; blockIdx < numBlocks; blockIdx += 1) {
     const isFinal = blockIdx === numBlocks - 1;
     const blockLen = Math.min(MAX_STORED_BLOCK_LEN, data.byteLength - srcOffset);
     const nlen = (~blockLen) & 0xffff;
 
-    out[outOffset] = isFinal ? 0x01 : 0x00;
-    out[outOffset + 1] = blockLen & 0xff;
-    out[outOffset + 2] = (blockLen >>> 8) & 0xff;
-    out[outOffset + 3] = nlen & 0xff;
-    out[outOffset + 4] = (nlen >>> 8) & 0xff;
+    target[outOffset] = isFinal ? 0x01 : 0x00;
+    target[outOffset + 1] = blockLen & 0xff;
+    target[outOffset + 2] = (blockLen >>> 8) & 0xff;
+    target[outOffset + 3] = nlen & 0xff;
+    target[outOffset + 4] = (nlen >>> 8) & 0xff;
     outOffset += 5;
 
     if (blockLen > 0) {
-      out.set(data.subarray(srcOffset, srcOffset + blockLen), outOffset);
+      target.set(data.subarray(srcOffset, srcOffset + blockLen), outOffset);
       outOffset += blockLen;
       srcOffset += blockLen;
     }
   }
 
   const { s1, s2 } = adler32(data);
-  out[outOffset] = (s2 >>> 8) & 0xff;
-  out[outOffset + 1] = s2 & 0xff;
-  out[outOffset + 2] = (s1 >>> 8) & 0xff;
-  out[outOffset + 3] = s1 & 0xff;
+  target[outOffset] = (s2 >>> 8) & 0xff;
+  target[outOffset + 1] = s2 & 0xff;
+  target[outOffset + 2] = (s1 >>> 8) & 0xff;
+  target[outOffset + 3] = s1 & 0xff;
+  return outOffset + 4;
+}
+
+/**
+ * Encodes bytes as an RFC 1950 zlib stream containing RFC 1951 uncompressed
+ * stored blocks (BTYPE=00, up to 65,535 bytes each) and an Adler-32 trailer.
+ */
+export function encodeZlibStored(data: Uint8Array): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(new ArrayBuffer(zlibStoredByteLength(data.byteLength)));
+  writeZlibStored(out, 0, data);
   return out;
 }
 
-export function encodePackObjectHeader(type: 1 | 2 | 3, size: number): Uint8Array<ArrayBuffer> {
-  const bytes: number[] = [];
+export function packObjectHeaderByteLength(size: number): number {
+  let len = 1;
+  let remaining = Math.floor(size / 16);
+  while (remaining > 0) {
+    len += 1;
+    remaining = Math.floor(remaining / 128);
+  }
+  return len;
+}
+
+export function writePackObjectHeader(
+  target: Uint8Array,
+  offset: number,
+  type: 1 | 2 | 3,
+  size: number,
+): number {
+  let outOffset = offset;
   let remaining = size;
   let byte = ((type & 0x07) << 4) | (remaining & 0x0f);
   remaining = Math.floor(remaining / 16);
   if (remaining > 0) {
     byte |= 0x80;
   }
-  bytes.push(byte);
+  target[outOffset] = byte;
+  outOffset += 1;
   while (remaining > 0) {
     let next = remaining & 0x7f;
     remaining = Math.floor(remaining / 128);
     if (remaining > 0) {
       next |= 0x80;
     }
-    bytes.push(next);
+    target[outOffset] = next;
+    outOffset += 1;
   }
-  const out = new Uint8Array(new ArrayBuffer(bytes.length));
-  out.set(bytes);
+  return outOffset;
+}
+
+export function encodePackObjectHeader(type: 1 | 2 | 3, size: number): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(new ArrayBuffer(packObjectHeaderByteLength(size)));
+  writePackObjectHeader(out, 0, type, size);
   return out;
 }
 
@@ -338,19 +383,56 @@ export async function buildTreeObjects(
   return rootTree;
 }
 
+/**
+ * Computes the exact byte length of a Git packfile v2 for `uniqueObjects`,
+ * including the 12-byte PACK header, object headers, stored-zlib streams, and
+ * 20-byte SHA-1 trailer.
+ */
+export function packfileByteLength(uniqueObjects: readonly GitObject[]): number {
+  let total = 12 + 20;
+  for (const obj of uniqueObjects) {
+    total +=
+      packObjectHeaderByteLength(obj.content.byteLength) +
+      zlibStoredByteLength(obj.content.byteLength);
+  }
+  return total;
+}
+
+/**
+ * Writes a Git packfile v2 (12-byte header, object headers, stored-zlib payloads,
+ * and 20-byte SHA-1 trailer) directly into `target` starting at `packStart`,
+ * returning the end offset after the trailer.
+ */
+export async function writePackfileInto(
+  target: Uint8Array<ArrayBuffer>,
+  packStart: number,
+  uniqueObjects: readonly GitObject[],
+): Promise<number> {
+  // 12-byte PACK header: "PACK", version 2 (uint32 BE), object count (uint32 BE).
+  target[packStart] = 0x50;
+  target[packStart + 1] = 0x41;
+  target[packStart + 2] = 0x43;
+  target[packStart + 3] = 0x4b;
+  const headerView = new DataView(target.buffer, target.byteOffset + packStart, 12);
+  headerView.setUint32(4, 2, false);
+  headerView.setUint32(8, uniqueObjects.length >>> 0, false);
+
+  let offset = packStart + 12;
+  for (const obj of uniqueObjects) {
+    offset = writePackObjectHeader(target, offset, obj.type, obj.content.byteLength);
+    offset = writeZlibStored(target, offset, obj.content);
+  }
+
+  const packBodyEnd = offset;
+  const trailer = await sha1Bytes(target.subarray(packStart, packBodyEnd));
+  target.set(trailer, packBodyEnd);
+  return packBodyEnd + trailer.byteLength;
+}
+
 export async function encodePackfile(
   uniqueObjects: readonly GitObject[],
 ): Promise<Uint8Array<ArrayBuffer>> {
-  const packParts: Uint8Array[] = [
-    TEXT_ENCODER.encode("PACK"),
-    uint32Be(2),
-    uint32Be(uniqueObjects.length),
-  ];
-  for (const obj of uniqueObjects) {
-    packParts.push(encodePackObjectHeader(obj.type, obj.content.byteLength));
-    packParts.push(encodeZlibStored(obj.content));
-  }
-  const packBody = concatBytes(packParts);
-  const trailer = await sha1Bytes(packBody);
-  return concatBytes([packBody, trailer]);
+  const out = new Uint8Array(new ArrayBuffer(packfileByteLength(uniqueObjects)));
+  await writePackfileInto(out, 0, uniqueObjects);
+  return out;
 }

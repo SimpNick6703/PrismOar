@@ -3,7 +3,7 @@ import {
   countLines,
   SAFE_SEGMENT_PATTERN,
 } from "../shared/cartridge-schema.js";
-import { sha256Hex } from "./crypto.js";
+import { sha256HexBytes } from "./crypto.js";
 
 const ALLOWED_EXTENSIONS = new Set<string>([".md", ".json", ".txt", ".log", ".diff"]);
 const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:/;
@@ -19,13 +19,34 @@ export const DEFAULT_MAX_EXPORTS_PER_24H = 5;
 export interface ExportFileEntry {
   readonly path: string;
   readonly content: string;
+  readonly contentBytes?: Uint8Array<ArrayBuffer> | undefined;
 }
+
+export interface EncodedExportFileEntry extends ExportFileEntry {
+  readonly contentBytes: Uint8Array<ArrayBuffer>;
+}
+
+export type ExportValidationErrorCode =
+  | "DISALLOWED_FILE_TYPE"
+  | "INVALID_EXPORT_PATH"
+  | "EXPORT_SIZE_LIMIT_EXCEEDED";
 
 export interface ExportValidationResult {
   readonly ok: boolean;
-  readonly responseCode?: "DISALLOWED_FILE_TYPE" | "INVALID_EXPORT_PATH" | "EXPORT_SIZE_LIMIT_EXCEEDED";
+  readonly responseCode?: ExportValidationErrorCode;
   readonly message?: string;
 }
+
+export type ExportValidateAndEncodeResult =
+  | {
+      readonly ok: true;
+      readonly encodedFiles: readonly EncodedExportFileEntry[];
+    }
+  | {
+      readonly ok: false;
+      readonly responseCode: ExportValidationErrorCode;
+      readonly message: string;
+    };
 
 export interface CanExportResult {
   readonly allowed: boolean;
@@ -34,6 +55,7 @@ export interface CanExportResult {
 }
 
 const TEXT_ENCODER = new TextEncoder();
+const CANONICAL_SEPARATOR = TEXT_ENCODER.encode("\n---\n");
 
 function extensionOf(path: string): string {
   const lastSlash = path.lastIndexOf("/");
@@ -47,9 +69,11 @@ function extensionOf(path: string): string {
 
 /**
  * Validates allow-listed doc/text extensions, safe relative paths, binary null bytes,
- * duplicate paths, and line/byte caps.
+ * duplicate paths, and line/byte caps, returning UTF-8 encoded entries for reuse.
  */
-export function validateExportFiles(files: readonly ExportFileEntry[]): ExportValidationResult {
+export function validateAndEncodeExportFiles(
+  files: readonly ExportFileEntry[],
+): ExportValidateAndEncodeResult {
   if (files.length === 0 || files.length > MAX_FILES_PER_EXPORT) {
     return {
       ok: false,
@@ -61,6 +85,7 @@ export function validateExportFiles(files: readonly ExportFileEntry[]): ExportVa
   let totalBytes = 0;
   const seenPaths = new Set<string>();
   const seenDirs = new Set<string>();
+  const encodedFiles: EncodedExportFileEntry[] = [];
   for (const file of files) {
     const rawPath = file.path;
     if (rawPath.length > MAX_PATH_LENGTH) {
@@ -165,7 +190,8 @@ export function validateExportFiles(files: readonly ExportFileEntry[]): ExportVa
     }
 
     const lineCount = countLines(file.content);
-    const byteLength = TEXT_ENCODER.encode(file.content).byteLength;
+    const contentBytes = TEXT_ENCODER.encode(file.content);
+    const byteLength = contentBytes.byteLength;
     totalBytes += byteLength;
 
     if (lineCount > MAX_LINES_PER_FILE || byteLength > MAX_BYTES_PER_FILE || totalBytes > MAX_TOTAL_BYTES) {
@@ -175,8 +201,26 @@ export function validateExportFiles(files: readonly ExportFileEntry[]): ExportVa
         message: "Export exceeds line or byte guardrail limits.",
       };
     }
+
+    encodedFiles.push({
+      path: rawPath,
+      content: file.content,
+      contentBytes,
+    });
   }
 
+  return { ok: true, encodedFiles };
+}
+
+/**
+ * Validates allow-listed doc/text extensions, safe relative paths, binary null bytes,
+ * duplicate paths, and line/byte caps.
+ */
+export function validateExportFiles(files: readonly ExportFileEntry[]): ExportValidationResult {
+  const result = validateAndEncodeExportFiles(files);
+  if (!result.ok) {
+    return result;
+  }
   return { ok: true };
 }
 
@@ -185,10 +229,45 @@ export function validateExportFiles(files: readonly ExportFileEntry[]): ExportVa
  */
 export async function computeCanonicalExportHash(files: readonly ExportFileEntry[]): Promise<string> {
   const sorted = files
-    .map((f) => ({ path: f.path.trim(), content: f.content }))
+    .map((f) => ({
+      path: f.path.trim(),
+      content: f.content,
+      contentBytes: f.contentBytes,
+    }))
     .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  const canonical = sorted.map((f) => `${f.path}\n${f.content.length}\n${f.content}`).join("\n---\n");
-  return sha256Hex(canonical);
+
+  const encodedEntries: Array<{
+    readonly headerBytes: Uint8Array<ArrayBuffer>;
+    readonly contentBytes: Uint8Array<ArrayBuffer>;
+  }> = [];
+  let totalBytes =
+    sorted.length > 1 ? (sorted.length - 1) * CANONICAL_SEPARATOR.byteLength : 0;
+
+  for (const entry of sorted) {
+    // Preserve entry.content.length (UTF-16 code units, not UTF-8 byte length)
+    // so existing threads.last_export_hash values in D1 remain identical.
+    const headerBytes = TEXT_ENCODER.encode(`${entry.path}\n${entry.content.length}\n`);
+    const contentBytes = entry.contentBytes ?? TEXT_ENCODER.encode(entry.content);
+    totalBytes += headerBytes.byteLength + contentBytes.byteLength;
+    encodedEntries.push({ headerBytes, contentBytes });
+  }
+
+  const payload = new Uint8Array(new ArrayBuffer(totalBytes));
+  let offset = 0;
+  for (let i = 0; i < encodedEntries.length; i += 1) {
+    if (i > 0) {
+      payload.set(CANONICAL_SEPARATOR, offset);
+      offset += CANONICAL_SEPARATOR.byteLength;
+    }
+    const entry = encodedEntries[i];
+    if (entry === undefined) continue;
+    payload.set(entry.headerBytes, offset);
+    offset += entry.headerBytes.byteLength;
+    payload.set(entry.contentBytes, offset);
+    offset += entry.contentBytes.byteLength;
+  }
+
+  return sha256HexBytes(payload);
 }
 
 /**
