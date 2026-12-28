@@ -1,8 +1,9 @@
 import { parseRecord } from "../../../shared/runtime-guards.js";
-import { safeFetch } from "../../outbound-fetch.js";
+import { readBoundedResponseJson, safeFetch } from "../../outbound-fetch.js";
 import { buildEndpointUrl } from "../ai/openai-compat.js";
 
 const DEFAULT_TIMEOUT_MS = 8_000;
+const MAX_MODERATION_RESPONSE_BYTES = 64 * 1024;
 
 export interface ModerationConfig {
   readonly baseUrl: string;
@@ -57,7 +58,7 @@ export async function moderateInput(
           throw new Error(`Moderation upstream returned ${response.status}.`);
         }
 
-        const raw: unknown = await response.json();
+        const raw: unknown = await readBoundedResponseJson(response, MAX_MODERATION_RESPONSE_BYTES);
         const root = parseRecord(raw);
         const results = Array.isArray(root?.["results"]) ? root["results"] : [];
         const first = parseRecord(results[0]);

@@ -109,46 +109,34 @@ export class D1IdempotencyStore implements IdempotencyStore {
     const leaseUntil = req.nowMs + req.leaseMs;
     const expiresAt = req.nowMs + DEFAULT_TTL_MS;
 
-    const inserted = await this.db
+    const claimed = await this.db
       .prepare(
-        `INSERT OR IGNORE INTO idempotency_keys (
+        `INSERT INTO idempotency_keys (
           scope, user_id, key, request_hash, state, status_code, response_json,
           lease_until, expires_at, created_at
-        ) VALUES (?1, ?2, ?3, ?4, 'in_progress', NULL, NULL, ?5, ?6, ?7)`,
-      )
-      .bind(req.scope, req.userId, req.key, req.requestHash, leaseUntil, expiresAt, req.nowMs)
-      .run();
-
-    if ((inserted.meta.changes ?? 0) === 1) {
-      return { kind: "claimed" };
-    }
-
-    const reclaimed = await this.db
-      .prepare(
-        `UPDATE idempotency_keys
-         SET request_hash = ?4,
-             state = 'in_progress',
-             status_code = NULL,
-             response_json = NULL,
-             lease_until = ?5,
-             expires_at = ?6,
-             created_at = ?7
-         WHERE scope = ?1 AND user_id = ?2 AND key = ?3
-           AND (
-             expires_at <= ?7
-             OR (
-               request_hash = ?4
-               AND (
-                 state = 'failed_retryable'
-                 OR (state = 'in_progress' AND lease_until <= ?7)
-               )
+        ) VALUES (?1, ?2, ?3, ?4, 'in_progress', NULL, NULL, ?5, ?6, ?7)
+        ON CONFLICT(scope, user_id, key) DO UPDATE SET
+          request_hash = excluded.request_hash,
+          state = 'in_progress',
+          status_code = NULL,
+          response_json = NULL,
+          lease_until = excluded.lease_until,
+          expires_at = excluded.expires_at,
+          created_at = excluded.created_at
+        WHERE idempotency_keys.expires_at <= excluded.created_at
+           OR (
+             idempotency_keys.request_hash = excluded.request_hash
+             AND (
+               idempotency_keys.state = 'failed_retryable'
+               OR (idempotency_keys.state = 'in_progress' AND idempotency_keys.lease_until <= excluded.created_at)
              )
-           )`,
+           )
+        RETURNING 1 AS claimed`,
       )
       .bind(req.scope, req.userId, req.key, req.requestHash, leaseUntil, expiresAt, req.nowMs)
-      .run();
+      .first<{ claimed: number }>();
 
-    if ((reclaimed.meta.changes ?? 0) === 1) {
+    if (claimed?.claimed === 1) {
       return { kind: "claimed" };
     }
 
@@ -156,7 +144,8 @@ export class D1IdempotencyStore implements IdempotencyStore {
       .prepare(
         `SELECT request_hash, state, response_json, lease_until, expires_at
          FROM idempotency_keys
-         WHERE scope = ?1 AND user_id = ?2 AND key = ?3`,
+         WHERE scope = ?1 AND user_id = ?2 AND key = ?3
+         LIMIT 1`,
       )
       .bind(req.scope, req.userId, req.key)
       .first<{

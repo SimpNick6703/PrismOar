@@ -3,7 +3,7 @@ import {
   MAX_TOTAL_DIRECTORIES,
   type ExportFileEntry,
 } from "./git-export-guard.js";
-import { safeFetch } from "./outbound-fetch.js";
+import { readBoundedResponseBytes, safeFetch } from "./outbound-fetch.js";
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
@@ -362,58 +362,6 @@ export async function buildInitialCommitReceivePack(params: {
     receivePackBody,
     packfile,
   };
-}
-
-async function readBoundedResponseBytes(
-  response: Response,
-  maxBytes: number,
-): Promise<Uint8Array<ArrayBuffer>> {
-  const contentLengthHeader = response.headers.get("content-length");
-  if (contentLengthHeader !== null) {
-    const parsedLength = Number(contentLengthHeader);
-    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
-      if (response.body !== null) {
-        try {
-          await response.body.cancel();
-        } catch {
-          // Ignore cancellation errors on oversized upstream bodies.
-        }
-      }
-      throw new Error(`Artifacts git-receive-pack response exceeded ${maxBytes} bytes.`);
-    }
-  }
-
-  if (response.body === null) {
-    const buf = await response.arrayBuffer();
-    if (buf.byteLength > maxBytes) {
-      throw new Error(`Artifacts git-receive-pack response exceeded ${maxBytes} bytes.`);
-    }
-    return new Uint8Array(buf);
-  }
-
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
-      if (value === undefined || value.byteLength === 0) {
-        continue;
-      }
-      totalBytes += value.byteLength;
-      if (totalBytes > maxBytes) {
-        await reader.cancel();
-        throw new Error(`Artifacts git-receive-pack response exceeded ${maxBytes} bytes.`);
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return concatBytes(chunks);
 }
 
 /**

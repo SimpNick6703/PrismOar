@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   DOC_INTEL_LANGUAGES,
-  DOC_INTEL_LIMITS,
   TTS_LANGUAGES,
+} from "../../src/client/doc-intel-languages.js";
+import {
+  DOC_INTEL_LANGUAGE_CODES,
+  DOC_INTEL_LIMITS,
+  TTS_LANGUAGE_CODES,
   detectDocMagicMime,
   extractLowerExtension,
   isSupportedDocIntelLanguage,
@@ -35,6 +39,23 @@ describe("Document Intelligence language catalog", () => {
     expect(isSupportedTtsLanguage("as-IN")).toBe(false);
     expect(isSupportedTtsLanguage("ur-IN")).toBe(false);
     expect(isSupportedTtsLanguage("xx-ZZ")).toBe(false);
+  });
+
+  it("keeps client language metadata in exact 1-to-1 parity with shared BCP-47 code arrays", () => {
+    const clientDocCodes = DOC_INTEL_LANGUAGES.map((lang) => lang.code);
+    const clientTtsCodes = TTS_LANGUAGES.map((lang) => lang.code);
+
+    expect(clientDocCodes).toEqual(DOC_INTEL_LANGUAGE_CODES);
+    expect(clientTtsCodes).toEqual(TTS_LANGUAGE_CODES);
+    expect(new Set(DOC_INTEL_LANGUAGE_CODES).size).toBe(DOC_INTEL_LANGUAGE_CODES.length);
+    expect(new Set(TTS_LANGUAGE_CODES).size).toBe(TTS_LANGUAGE_CODES.length);
+
+    for (const code of DOC_INTEL_LANGUAGE_CODES) {
+      expect(isSupportedDocIntelLanguage(code)).toBe(true);
+    }
+    for (const code of TTS_LANGUAGE_CODES) {
+      expect(isSupportedTtsLanguage(code)).toBe(true);
+    }
   });
 });
 

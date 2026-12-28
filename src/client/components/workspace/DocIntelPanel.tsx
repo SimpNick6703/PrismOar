@@ -1,9 +1,9 @@
 import { useState, type ReactElement } from "react";
 import {
-  DOC_INTEL_LANGUAGES,
   DOC_INTEL_LIMITS,
   type DocIntelProviderId,
 } from "../../../shared/doc-intel.js";
+import { DOC_INTEL_LANGUAGES } from "../../doc-intel-languages.js";
 import { SafeMarkdown } from "../SafeMarkdown.js";
 import { ScrollableRegion } from "../ScrollableRegion.js";
 import { StatusBanner } from "../StatusBanner.js";

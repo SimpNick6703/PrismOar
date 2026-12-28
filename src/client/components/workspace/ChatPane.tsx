@@ -6,7 +6,7 @@ import {
   type ReactElement,
   type RefObject,
 } from "react";
-import { TTS_LANGUAGES } from "../../../shared/doc-intel.js";
+import { TTS_LANGUAGES } from "../../doc-intel-languages.js";
 import type { WorkspaceMessage } from "../../workspace-state.js";
 import { getTtsPreferences } from "../../tts-prefs.js";
 import { LiveAnnouncer } from "../LiveAnnouncer.js";
