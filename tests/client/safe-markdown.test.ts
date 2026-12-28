@@ -15,7 +15,15 @@ describe("SafeMarkdown stateful parser", () => {
 
     const fallbackHtml = renderMd("Formula $x^2 + 1$ here.");
     expect(fallbackHtml).toContain('<code class="md-code">x^2 + 1</code>');
+    expect(fallbackHtml).not.toContain("scrollable-region");
+    expect(fallbackHtml).not.toContain('tabindex="0"');
     expect(fallbackHtml).not.toContain("style=");
+
+    const displayFallbackHtml = renderMd("$$\nx^2 + 1\n$$");
+    expect(displayFallbackHtml).toContain(
+      '<div class="scrollable-region md-math-block" tabindex="0" role="region" aria-label="Mathematical equation"><code class="md-code">x^2 + 1</code></div>',
+    );
+    expect(displayFallbackHtml).not.toContain("style=");
   });
 
   it("preserves ordered list items before an unordered list transition", () => {
@@ -109,6 +117,11 @@ describe("SafeMarkdown stateful parser", () => {
     const mathCount = (multiInline.match(/<math /g) ?? []).length;
     expect(mathCount).toBe(2);
     expect(multiInline).not.toContain("$$");
+
+    const displayBlock = renderMd("$$\na^2 + b^2 = c^2\n$$");
+    expect(displayBlock).toContain(
+      '<div class="scrollable-region md-math-block" tabindex="0" role="region" aria-label="Mathematical equation"><math display="block" class="md-math-display">',
+    );
   });
 
   it("closes empty $$$$ and \\[\\] lines immediately without swallowing trailing paragraphs", async () => {

@@ -5,6 +5,7 @@ import {
   type DocIntelProviderId,
 } from "../../../shared/doc-intel.js";
 import { SafeMarkdown } from "../SafeMarkdown.js";
+import { ScrollableRegion } from "../ScrollableRegion.js";
 import { StatusBanner } from "../StatusBanner.js";
 import type { DocIntelUiState } from "./useDocIntel.js";
 
@@ -142,13 +143,13 @@ export function DocIntelPanel({
               Insert into Chat
             </button>
           </div>
-          <div className="ws-doc-preview">
+          <ScrollableRegion className="ws-doc-preview" label="Extracted document preview">
             {state.markdown.trim().length > 0 ? (
               <SafeMarkdown text={state.markdown} />
             ) : (
               <span className="starter-meta">No readable text was detected in this document.</span>
             )}
-          </div>
+          </ScrollableRegion>
         </div>
       )}
     </section>

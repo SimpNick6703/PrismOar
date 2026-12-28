@@ -85,6 +85,9 @@ describe("Document AI client parsers and panel", () => {
     expect(html).toContain('<div class="ws-doc-result">');
     expect(html).not.toContain('<div class="ws-doc-result" role="status"');
     expect(html).toContain(
+      '<div class="scrollable-region ws-doc-preview" tabindex="0" role="region" aria-label="Extracted document preview">',
+    );
+    expect(html).toContain(
       'role="status" aria-live="polite" aria-atomic="true">Extracted 1 page(s)',
     );
     expect(html).not.toContain("style=");

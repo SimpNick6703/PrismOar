@@ -89,6 +89,8 @@ export interface UseThreadActionsParams {
 
 export interface UseThreadActionsResult {
   readonly sending: boolean;
+  readonly streamingMessageId: string | null;
+  readonly streamStatusMessage: string | null;
   readonly renaming: boolean;
   readonly renameError: string | null;
   readonly deletingThread: boolean;
@@ -139,6 +141,8 @@ export function useThreadActions({
   clearGitSnapshot,
 }: UseThreadActionsParams): UseThreadActionsResult {
   const [sending, setSending] = useState(false);
+  const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
+  const [streamStatusMessage, setStreamStatusMessage] = useState<string | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [renameError, setRenameError] = useState<string | null>(null);
   const [deletingThread, setDeletingThread] = useState(false);
@@ -193,6 +197,8 @@ export function useThreadActions({
     setHasMoreMessages(false);
     setNextBeforeCursor(null);
     setLoadingEarlier(false);
+    setStreamingMessageId(null);
+    setStreamStatusMessage(null);
     clearGitSnapshot();
   }, [clearGitSnapshot]);
 
@@ -232,6 +238,8 @@ export function useThreadActions({
           setHasMoreMessages(detail.pagination?.hasMore ?? false);
           setNextBeforeCursor(detail.pagination?.nextBefore ?? null);
           setLoadingEarlier(false);
+          setStreamingMessageId(null);
+          setStreamStatusMessage(null);
           requestViewReset();
           setMessages(
             detail.messages.map((m) => ({
@@ -429,6 +437,8 @@ export function useThreadActions({
               assistantMsgId = start.assistantMessageId;
               liveAssistantId = assistantMsgId;
               insertedAssistantBubble = true;
+              setStreamingMessageId(assistantMsgId);
+              setStreamStatusMessage("Assistant is responding");
               setMessages((prev) => [
                 ...prev,
                 {
@@ -446,6 +456,8 @@ export function useThreadActions({
               if (!insertedAssistantBubble) {
                 insertedAssistantBubble = true;
                 liveAssistantId = assistantMsgId;
+                setStreamingMessageId(assistantMsgId);
+                setStreamStatusMessage("Assistant is responding");
                 setMessages((prev) => [
                   ...prev,
                   {
@@ -509,6 +521,8 @@ export function useThreadActions({
               return [...updatedUser, finalizedAssistant];
             });
             setActiveTopicTitle(nextTitle);
+            setStreamingMessageId(null);
+            setStreamStatusMessage("Assistant response complete");
           }
           succeeded = true;
         } else if (stillSameThread) {
@@ -519,6 +533,8 @@ export function useThreadActions({
               : withoutUser;
           });
           setWorkspaceError(streamResult.message);
+          setStreamingMessageId(null);
+          setStreamStatusMessage("Assistant response failed");
         }
 
         void refreshCreditsRef.current?.();
@@ -540,11 +556,14 @@ export function useThreadActions({
         }
         if (mountedRef.current && activeThreadIdRef.current === targetThreadId) {
           setWorkspaceError(formatSubmitError(err, "Network error while sending message."));
+          setStreamingMessageId(null);
+          setStreamStatusMessage("Assistant response failed");
         }
         return false;
       } finally {
         if (mountedRef.current) {
           setSending(false);
+          setStreamingMessageId(null);
         }
       }
     },
@@ -825,6 +844,8 @@ export function useThreadActions({
 
   return {
     sending,
+    streamingMessageId,
+    streamStatusMessage,
     renaming,
     renameError,
     deletingThread,
