@@ -110,6 +110,61 @@ describe("streamWorkspaceTurn", () => {
     });
   });
 
+  it("delivers all start, delta, and done frames when CRLF delimiters split across chunk boundaries and with multi-line data", async () => {
+    const encoder = new TextEncoder();
+    const chunks = [
+      encoder.encode(
+        'id: 1\r\nevent: start\r\ndata: {"requestId":"req-crlf","threadId":"thr_1","userMessageId":"u1","assistantMessageId":"a1","model":"sarvam-105b"}\r\n\r',
+      ),
+      encoder.encode(
+        '\nid: 2\r\nevent: delta\r\ndata: {\r\ndata: "text":"First "\r\ndata: }\r\n\r',
+      ),
+      encoder.encode(
+        '\nevent: delta\rdata: {"text":"Second"}\r\r',
+      ),
+      encoder.encode(
+        'event: done\r\ndata: {"requestId":"req-crlf","title":"Split CRLF","assistantMessage":{"id":"a1","contentText":"First Second","createdAt":1700000000000}}\r\n\r',
+      ),
+      encoder.encode("\n"),
+    ];
+
+    const starts: string[] = [];
+    const deltas: string[] = [];
+    const res = await streamWorkspaceTurn(
+      "thr_1",
+      samplePayload,
+      {
+        onStart: (start) => starts.push(start.requestId),
+        onDelta: (delta) => deltas.push(delta),
+      },
+      vi.fn<typeof fetch>(
+        async () =>
+          new Response(createByteStream(chunks), {
+            status: 200,
+            headers: {
+              "Content-Type": "text/event-stream; charset=utf-8",
+              "X-Request-Id": "req-crlf",
+            },
+          }),
+      ),
+    );
+
+    expect(starts).toEqual(["req-crlf"]);
+    expect(deltas).toEqual(["First ", "Second"]);
+    expect(res).toEqual({
+      kind: "completed",
+      requestId: "req-crlf",
+      data: {
+        title: "Split CRLF",
+        assistantMessage: {
+          id: "a1",
+          contentText: "First Second",
+          createdAt: 1700000000000,
+        },
+      },
+    });
+  });
+
   it("handles event: error, malformed done payload, and premature stream closure", async () => {
     const errorSse =
       'event: error\ndata: {"requestId":"req-err","responseCode":"TURN_UPSTREAM_FAILED","message":"Upstream timed out.","retryable":true}\n\n';
