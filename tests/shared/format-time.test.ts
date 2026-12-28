@@ -65,4 +65,21 @@ describe("format-time (system local timezone)", () => {
     expect(utcDateKey(Date.UTC(2026, 0, 5, 0, 0, 0))).toBe("2026-01-05");
     expect(utcDateKey(Date.UTC(2026, 11, 31, 23, 59, 59))).toBe("2026-12-31");
   });
+
+  it("handles out-of-range finite and non-finite epochs in utcDateKey without throwing RangeError", () => {
+    for (const badMs of [
+      -1e16,
+      1e16,
+      -8_640_000_000_000_001,
+      8_640_000_000_000_001,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      expect(() => utcDateKey(badMs)).not.toThrow();
+      expect(utcDateKey(badMs)).toBe("1970-01-01");
+    }
+    expect(() => utcDateKey(8_640_000_000_000_000)).not.toThrow();
+    expect(() => utcDateKey(-8_640_000_000_000_000)).not.toThrow();
+  });
 });

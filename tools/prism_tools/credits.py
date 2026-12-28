@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Literal
 from uuid import uuid4
 
@@ -16,9 +18,33 @@ from prism_tools.protocols import (
     ReserveResult,
 )
 
+_STRICT_ISO_TZ_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(?:Z|[+-]\d{2}:\d{2})$"
+)
+
 
 def _is_valid_number(value: float) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def _round_inr4(value: float) -> float:
+    if not _is_valid_number(value) or abs(value) >= 1e15:
+        return float(value)
+    rounded = float(Decimal(str(value)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
+    return 0.0 if rounded == 0.0 else rounded
+
+
+def _parse_strict_iso_with_timezone(value: str) -> datetime | None:
+    trimmed = value.strip()
+    if not _STRICT_ISO_TZ_RE.match(trimmed):
+        return None
+    try:
+        parsed = datetime.fromisoformat(trimmed)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed
 
 
 def _evaluate_credit_policy_detail(
@@ -32,12 +58,9 @@ def _evaluate_credit_policy_detail(
         return {"allowed": False, "response_code": "HOSTED_CREDITS_DISABLED"}
     if not isinstance(now, datetime):
         return {"allowed": False, "response_code": "HOSTED_CREDITS_DISABLED"}
-    try:
-        expires = datetime.fromisoformat(expires_at_iso)
-    except ValueError:
+    expires = _parse_strict_iso_with_timezone(expires_at_iso)
+    if expires is None:
         return {"allowed": False, "response_code": "HOSTED_CREDITS_DISABLED"}
-    if expires.tzinfo is None:
-        expires = expires.replace(tzinfo=UTC)
     now_utc = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
     if now_utc >= expires:
         return {"allowed": False, "response_code": "HOSTED_CREDITS_EXPIRED"}
@@ -124,7 +147,7 @@ class InMemoryCreditLedger:
                 "status_code": 400,
                 "response_code": "INVALID_CREDIT_AMOUNT",
             }
-        estimated = float(raw_est)
+        estimated = _round_inr4(float(raw_est))
         usage_date = _utc_date_key(policy["now"])
         b_key = self._balance_key(request["user_id"], usage_date)
         existing_bal = self._balances.get(b_key)
@@ -132,14 +155,15 @@ class InMemoryCreditLedger:
         if (
             not _is_valid_number(bal.spent_inr)
             or not _is_valid_number(bal.reserved_inr)
-            or bal.spent_inr + bal.reserved_inr + estimated > policy["daily_limit_inr"]
+            or _round_inr4(bal.spent_inr + bal.reserved_inr + estimated)
+            > _round_inr4(policy["daily_limit_inr"])
         ):
             return {
                 "ok": False,
                 "status_code": 429,
                 "response_code": "DAILY_CREDIT_LIMIT_REACHED",
             }
-        bal.reserved_inr += estimated
+        bal.reserved_inr = _round_inr4(bal.reserved_inr + estimated)
         self._balances[b_key] = bal
         reservation_id = str(uuid4())
         self._reservations[reservation_id] = _ReservationRecord(
@@ -157,10 +181,11 @@ class InMemoryCreditLedger:
         if res is None or res.status != "reserved":
             return False
         res.status = "settled"
+        actual = _round_inr4(float(actual_inr))
         bal = self._balances.get(self._balance_key(res.user_id, res.usage_date))
         if bal is not None:
-            bal.reserved_inr = max(0.0, bal.reserved_inr - res.estimated_inr)
-            bal.spent_inr += float(actual_inr)
+            bal.reserved_inr = _round_inr4(max(0.0, bal.reserved_inr - res.estimated_inr))
+            bal.spent_inr = _round_inr4(bal.spent_inr + actual)
         return True
 
     def release(self, reservation_id: str) -> bool:
@@ -170,7 +195,7 @@ class InMemoryCreditLedger:
         res.status = "released"
         bal = self._balances.get(self._balance_key(res.user_id, res.usage_date))
         if bal is not None:
-            bal.reserved_inr = max(0.0, bal.reserved_inr - res.estimated_inr)
+            bal.reserved_inr = _round_inr4(max(0.0, bal.reserved_inr - res.estimated_inr))
         return True
 
     def get_percent_used(self, user_id: str, policy: CreditPolicy) -> CreditPercentStatus:
@@ -182,4 +207,8 @@ class InMemoryCreditLedger:
         bal = self._balances.get(self._balance_key(user_id, _utc_date_key(policy["now"])))
         if bal is None:
             return {"percent_used": 0.0}
-        return {"percent_used": percent_used(bal.spent_inr + bal.reserved_inr, daily_limit)}
+        return {
+            "percent_used": percent_used(
+                _round_inr4(bal.spent_inr + bal.reserved_inr), daily_limit
+            )
+        }
