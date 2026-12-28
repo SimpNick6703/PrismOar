@@ -184,6 +184,75 @@ describe("dynamic learning-map builder", () => {
     expect(checkpoints[0]?.label).toBe("Topic Checkpoint 1");
     expect(checkpoints[17]?.label).toBe("Topic Checkpoint 18");
   });
+
+  it("ignores headings inside tilde fences and 4-backtick fences until a matching closing fence", () => {
+    const map = buildLearningMap("Fence Handling", [
+      {
+        role: "assistant",
+        text: [
+          "## Before Fences",
+          "~~~markdown",
+          "## Inside Tilde Fence",
+          "```",
+          "### Still Inside Tilde",
+          "~~~",
+          "## Between Fences",
+          "````markdown",
+          "## Inside Four Backticks",
+          "```",
+          "### Still Inside Four Backticks",
+          "````",
+          "## After Fences",
+        ].join("\n"),
+      },
+    ]);
+
+    const checkpoints = map.nodes.filter((n) => n.kind === "checkpoint");
+    expect(checkpoints.map((n) => n.label)).toEqual([
+      "Before Fences",
+      "Between Fences",
+      "After Fences",
+    ]);
+  });
+
+  it("enforces the 18-node cap when a section near the cap fans out branches", () => {
+    const messages: Array<{ role: "user" | "assistant"; text: string }> = [];
+    for (let i = 1; i <= 16; i += 1) {
+      messages.push({
+        role: "assistant",
+        text: `## Checkpoint ${i}\nDetails ${i}.`,
+      });
+    }
+    messages.push({
+      role: "assistant",
+      text: [
+        "## Final Branching Section",
+        "1. **Branch A**: first",
+        "2. **Branch B**: second",
+        "3. **Branch C**: third",
+      ].join("\n"),
+    });
+
+    const map = buildLearningMap("Branch Cap Topic", messages);
+    const contentNodes = map.nodes.filter((n) => n.kind === "checkpoint" || n.kind === "branch");
+    expect(contentNodes.length).toBeLessThanOrEqual(18);
+  });
+
+  it("places node-goal at a depth strictly greater than the deepest stacked detour", () => {
+    const map = buildLearningMap("Tokens Explained", [
+      { role: "assistant", text: "## Token Basics\nShort intro." },
+      { role: "user", text: "Completely unrelated coffee roasting question", offTopic: true },
+      { role: "user", text: "Another unrelated gardening question", offTopic: true },
+      { role: "user", text: "Third unrelated sailing question", offTopic: true },
+    ]);
+
+    const goal = map.nodes.find((n) => n.id === "node-goal");
+    const detours = map.nodes.filter((n) => n.kind === "detour");
+    expect(detours).toHaveLength(3);
+    const maxDetourDepth = Math.max(...detours.map((d) => d.depth));
+    expect(goal).toBeDefined();
+    expect(goal?.depth).toBeGreaterThan(maxDetourDepth);
+  });
 });
 
 describe("starter cartridge learning-map converter", () => {
@@ -316,6 +385,38 @@ describe("starter cartridge learning-map converter", () => {
     for (const node of reachableCycle.nodes) {
       expect(Number.isFinite(node.depth)).toBe(true);
       expect(Number.isFinite(node.lane)).toBe(true);
+    }
+  });
+
+  it("ignores dangling edges when computing primary solid edges and clamps non-finite or out-of-range probabilities", () => {
+    const map = buildStarterLearningMap({
+      nodes: [
+        { id: "start", label: "Start", kind: "start" },
+        { id: "opt-a", label: "Option A", kind: "option" },
+        { id: "opt-b", label: "Option B", kind: "option" },
+        { id: "goal", label: "Goal", kind: "terminal" },
+      ],
+      edges: [
+        { src: "start", dst: "missing-node", label: "dangling", probability: 0.95 },
+        { src: "start", dst: "opt-a", label: "likely", probability: 0.6 },
+        { src: "start", dst: "opt-b", label: "unlikely", probability: 0.3 },
+        { src: "opt-a", dst: "goal", label: "nan-prob", probability: Number.NaN },
+        { src: "opt-b", dst: "goal", label: "over-prob", probability: 1.75 },
+      ],
+    });
+
+    const edgeA = map.edges.find((e) => e.src === "start" && e.dst === "opt-a");
+    const edgeB = map.edges.find((e) => e.src === "start" && e.dst === "opt-b");
+    const nanEdge = map.edges.find((e) => e.src === "opt-a" && e.dst === "goal");
+    const overEdge = map.edges.find((e) => e.src === "opt-b" && e.dst === "goal");
+
+    expect(edgeA?.style).toBe("solid");
+    expect(edgeB?.style).toBe("dotted");
+    expect(nanEdge?.label).toBe("nan-prob (0%)");
+    expect(overEdge?.label).toBe("over-prob (100%)");
+    for (const edge of map.edges) {
+      expect(edge.label).not.toContain("NaN");
+      expect(edge.label).toMatch(/\(\d+%\)$/);
     }
   });
 });

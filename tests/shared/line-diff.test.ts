@@ -163,4 +163,52 @@ describe("line-diff split viewer", () => {
     const fractional = computeSplitDiff(left, right, { hideUnchanged: true, contextLines: 1.9 });
     expect(fractional.rows.filter((r) => r.kind === "equal")).toHaveLength(2);
   });
+
+  it("covers both remove-tail and add-tail loops in linear fallback for unequal divergent inputs", () => {
+    const leftLong = Array.from({ length: 600 }, (_, i) => `left-only-${i + 1}`).join("\n");
+    const rightShort = Array.from({ length: 500 }, (_, i) => `right-only-${i + 1}`).join("\n");
+    const removeTail = computeSplitDiff(leftLong, rightShort, { hideUnchanged: false, contextLines: 2 });
+
+    expect(removeTail.rows).toHaveLength(600);
+    expect(removeTail.changedCount).toBe(600);
+    expect(removeTail.rows.filter((r) => r.kind === "change")).toHaveLength(500);
+    expect(removeTail.rows.filter((r) => r.kind === "remove")).toHaveLength(100);
+    expect(removeTail.rows[500]).toEqual({
+      kind: "remove",
+      leftLine: 501,
+      rightLine: null,
+      leftText: "left-only-501",
+      rightText: "",
+    });
+    expect(removeTail.rows[599]).toEqual({
+      kind: "remove",
+      leftLine: 600,
+      rightLine: null,
+      leftText: "left-only-600",
+      rightText: "",
+    });
+
+    const leftShort = Array.from({ length: 500 }, (_, i) => `old-item-${i + 1}`).join("\n");
+    const rightLong = Array.from({ length: 600 }, (_, i) => `new-item-${i + 1}`).join("\n");
+    const addTail = computeSplitDiff(leftShort, rightLong, { hideUnchanged: false, contextLines: 2 });
+
+    expect(addTail.rows).toHaveLength(600);
+    expect(addTail.changedCount).toBe(600);
+    expect(addTail.rows.filter((r) => r.kind === "change")).toHaveLength(500);
+    expect(addTail.rows.filter((r) => r.kind === "add")).toHaveLength(100);
+    expect(addTail.rows[500]).toEqual({
+      kind: "add",
+      leftLine: null,
+      rightLine: 501,
+      leftText: "",
+      rightText: "new-item-501",
+    });
+    expect(addTail.rows[599]).toEqual({
+      kind: "add",
+      leftLine: null,
+      rightLine: 600,
+      leftText: "",
+      rightText: "new-item-600",
+    });
+  });
 });
