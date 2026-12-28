@@ -884,4 +884,173 @@ describe("POST /api/threads/:id/turn disconnect aborts and shared pipeline parit
       expect(balance?.reserved_inr).toBe(0);
     }
   });
+
+  it("bills identical zero-usage fallback actual_inr across SSE and JSON turns", async () => {
+    const settledAmounts: number[] = [];
+
+    for (const wantsStream of [true, false]) {
+      const harness = await createStreamHarness();
+      const replyText = "Zero usage fallback parity test reply ".repeat(40);
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        if (wantsStream) {
+          const sse = [
+            `data: ${JSON.stringify({
+              model: "sarvam-105b",
+              choices: [{ delta: { content: replyText }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+            })}`,
+            "data: [DONE]",
+            "",
+          ].join("\n\n");
+          return new Response(createByteStream([new TextEncoder().encode(sse)]), {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            model: "sarvam-105b",
+            choices: [{ message: { content: replyText }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      });
+
+      const { ctx, flush } = makeWaitUntilCtx();
+      const res = await worker.fetch(
+        new Request(`${BASE_URL}/api/threads/${harness.threadId}/turn`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(wantsStream ? { Accept: "text/event-stream" } : {}),
+            Origin: BASE_URL,
+            Cookie: harness.cookieHeader,
+            "X-CSRF-Token": harness.csrfToken,
+          },
+          body: JSON.stringify({
+            message: "Explain zero usage fallback billing parity in detail.",
+            model: "sarvam-105b",
+            ...(wantsStream ? { stream: true } : {}),
+          }),
+        }),
+        harness.env,
+        ctx,
+      );
+
+      expect(res.status).toBe(200);
+      await res.text();
+      await flush();
+
+      const reservation = harness.sqlite
+        .prepare(`SELECT status, actual_inr FROM credit_reservations WHERE user_id = ? LIMIT 1`)
+        .get(harness.userId) as { status: string; actual_inr: number } | undefined;
+      expect(reservation?.status).toBe("settled");
+      expect(reservation?.actual_inr).toBeGreaterThan(0.01);
+      settledAmounts.push(reservation?.actual_inr ?? 0);
+      vi.restoreAllMocks();
+    }
+
+    expect(settledAmounts[0]).toBe(settledAmounts[1]);
+  });
+
+  it("still emits SSE error event when credit release throws a D1 error", async () => {
+    const harness = await createStreamHarness();
+    const baseDb = harness.env.DB;
+    if (baseDb === undefined) {
+      throw new Error("Expected DB in stream harness");
+    }
+    const origBatch = baseDb.batch.bind(baseDb);
+    let batchCalls = 0;
+    const wrappedDb = {
+      prepare: baseDb.prepare.bind(baseDb),
+      async batch(stmts: D1PreparedStatement[]) {
+        batchCalls += 1;
+        // Batch 1 = preflight, Batch 2 = reserveHostedCredits, Batch 3 = Wave 2, Batch 4 = settleOrReleaseOnTurnFailure
+        if (batchCalls === 4) {
+          throw new Error("Simulated D1 failure during credit release");
+        }
+        return origBatch(stmts);
+      },
+    } as unknown as D1Database;
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("upstream down", { status: 502 }));
+
+    const { ctx, flush } = makeWaitUntilCtx();
+    const res = await worker.fetch(
+      new Request(`${BASE_URL}/api/threads/${harness.threadId}/turn`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          Origin: BASE_URL,
+          Cookie: harness.cookieHeader,
+          "X-CSRF-Token": harness.csrfToken,
+        },
+        body: JSON.stringify({
+          message: "Trigger credit release failure",
+          model: "sarvam-105b",
+          stream: true,
+        }),
+      }),
+      { ...harness.env, DB: wrappedDb },
+      ctx,
+    );
+
+    expect(res.status).toBe(200);
+    const events = parseSseBody(await res.text());
+    await flush();
+
+    expect(events[0]?.event).toBe("start");
+    expect(events[events.length - 1]?.event).toBe("error");
+    expect(events[events.length - 1]?.data["responseCode"]).toBe("TURN_UPSTREAM_FAILED");
+  });
+
+  it("persists structured failure diagnostics to request_logs when async runStream fails after 200 SSE headers", async () => {
+    const harness = await createStreamHarness();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("upstream failure", { status: 503 }));
+
+    const { ctx, flush } = makeWaitUntilCtx();
+    const res = await worker.fetch(
+      new Request(`${BASE_URL}/api/threads/${harness.threadId}/turn`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          Origin: BASE_URL,
+          Cookie: harness.cookieHeader,
+          "X-CSRF-Token": harness.csrfToken,
+        },
+        body: JSON.stringify({
+          message: "Trigger async SSE failure log",
+          model: "sarvam-105b",
+          stream: true,
+        }),
+      }),
+      harness.env,
+      ctx,
+    );
+
+    expect(res.status).toBe(200);
+    const requestId = res.headers.get("X-Request-Id") ?? "";
+    expect(requestId.length).toBeGreaterThan(0);
+
+    const events = parseSseBody(await res.text());
+    await flush();
+
+    expect(events[events.length - 1]?.event).toBe("error");
+
+    const logRow = harness.sqlite
+      .prepare(`SELECT status_code, response_code, debug_json FROM request_logs WHERE request_id = ?`)
+      .get(requestId) as
+      | { status_code: number; response_code: string; debug_json: string | null }
+      | undefined;
+    expect(logRow?.status_code).toBe(502);
+    expect(logRow?.response_code).toBe("TURN_UPSTREAM_FAILED");
+    expect(logRow?.debug_json).toBeTruthy();
+    const debugParsed = JSON.parse(logRow?.debug_json ?? "{}") as Record<string, unknown>;
+    expect(debugParsed["stage"]).toBe("turn_upstream");
+    expect(debugParsed["upstreamStatus"]).toBe(503);
+  });
 });
