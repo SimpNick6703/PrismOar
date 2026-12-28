@@ -2,6 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { preloadSafeMath, SafeMarkdown } from "../../src/client/components/SafeMarkdown.js";
+import { parseMarkdown } from "../../src/client/components/markdown-parser.js";
 
 function renderMd(text: string): string {
   return renderToStaticMarkup(createElement(SafeMarkdown, { text }));
@@ -171,5 +172,61 @@ describe("SafeMarkdown stateful parser", () => {
     expect(html).toContain("*a *a *a");
     expect(html).not.toContain("<em>");
     expect(elapsedMs).toBeLessThan(50);
+  });
+
+  it("preserves table columns and hasMath when cells contain pipes inside inline math spans", async () => {
+    await preloadSafeMath();
+    const md = [
+      "| Expr | Meaning | Alt |",
+      "|---|---|---|",
+      "| $|x|$ | Absolute value | $$|a| + |b|$$ |",
+      "| \\(|v|\\) | Norm | $5 |",
+    ].join("\n");
+    const parsed = parseMarkdown(md);
+    expect(parsed.hasMath).toBe(true);
+    const tableBlock = parsed.blocks[0];
+    expect(tableBlock?.kind).toBe("table");
+    if (tableBlock?.kind === "table") {
+      expect(tableBlock.headers).toHaveLength(3);
+      expect(tableBlock.rows).toHaveLength(2);
+      expect(tableBlock.rows[0]?.[0]).toEqual([{ kind: "math", tex: "|x|", display: false }]);
+      expect(tableBlock.rows[0]?.[1]).toEqual([{ kind: "text", value: "Absolute value" }]);
+      expect(tableBlock.rows[0]?.[2]).toEqual([{ kind: "math", tex: "|a| + |b|", display: false }]);
+      expect(tableBlock.rows[1]?.[0]).toEqual([{ kind: "math", tex: "|v|", display: false }]);
+      expect(tableBlock.rows[1]?.[1]).toEqual([{ kind: "text", value: "Norm" }]);
+      expect(tableBlock.rows[1]?.[2]).toEqual([{ kind: "text", value: "$5" }]);
+    }
+
+    const currencyTable = parseMarkdown("| Item | Cost | Tax |\n|---|---|---|\n| Book | $5 | $1 |");
+    expect(currencyTable.hasMath).toBe(false);
+    const currencyBlock = currencyTable.blocks[0];
+    expect(currencyBlock?.kind).toBe("table");
+    if (currencyBlock?.kind === "table") {
+      expect(currencyBlock.rows[0]?.[1]).toEqual([{ kind: "text", value: "$5" }]);
+      expect(currencyBlock.rows[0]?.[2]).toEqual([{ kind: "text", value: "$1" }]);
+    }
+  });
+
+  it("parses ***bold italic*** cleanly, isolates $5 currency before $x^2$, and blocks intraword * emphasis", async () => {
+    await preloadSafeMath();
+
+    const boldItalic = renderMd("***bold italic***");
+    expect(boldItalic).toContain("<strong><em>bold italic</em></strong>");
+    expect(boldItalic).not.toContain("*");
+
+    const currencyAndMath = parseMarkdown("Cost is $5 ($x^2$) today.");
+    expect(currencyAndMath.hasMath).toBe(true);
+    const para = currencyAndMath.blocks[0];
+    expect(para?.kind).toBe("paragraph");
+    if (para?.kind === "paragraph") {
+      expect(para.children).toEqual([
+        { kind: "text", value: "Cost is $5 (" },
+        { kind: "math", tex: "x^2", display: false },
+        { kind: "text", value: ") today." },
+      ]);
+    }
+
+    const intraword = renderMd("Compute 2*3 + 4*5 and *hello 2*3 world*.");
+    expect(intraword).toContain("Compute 2*3 + 4*5 and <em>hello 2*3 world</em>.");
   });
 });

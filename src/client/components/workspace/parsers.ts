@@ -1,6 +1,5 @@
 import type { CartridgeBundle } from "../../../shared/cartridge-schema.js";
 import type { DocIntelProviderId } from "../../../shared/doc-intel.js";
-import type { LearningMap as LearningMapModel, LearningNode } from "../../../shared/learning-map.js";
 import {
   parseArray,
   parseBoolean,
@@ -11,6 +10,23 @@ import {
 } from "../../../shared/runtime-guards.js";
 import type { PrismDecisionSummary, WorkspaceModelItem } from "../../workspace-state.js";
 import type { WorkspacePrefetch } from "./workspace-prefetch.js";
+
+export {
+  normalizeThreadImportPayload,
+  type NormalizedImportResult,
+} from "./parsers-import.js";
+export {
+  computeMapLayout,
+  MAP_NODE_HALF_H,
+  MAP_NODE_HALF_W,
+  MAP_NODE_HEIGHT,
+  MAP_NODE_WIDTH,
+  nodeStroke,
+  wrapNodeLabel,
+  type MapLayoutResult,
+  type Orientation,
+  type WrappedNodeLabel,
+} from "./parsers-map-layout.js";
 
 export interface ThreadSummary {
   readonly id: string;
@@ -36,8 +52,6 @@ export interface WorkspaceViewProps {
   readonly onRetryStarters?: () => void;
   readonly workspacePrefetch?: WorkspacePrefetch | null;
 }
-
-export type Orientation = "LR" | "TD";
 
 export const LAST_MODEL_STORAGE_KEY = "prismoar.lastModel";
 export const SHOW_PROVISIONED_STORAGE_KEY = "prismoar.showProvisionedModels";
@@ -345,217 +359,4 @@ export function parseThreadImportResult(value: unknown): ThreadImportData | null
   const deduplicated = parseBoolean(rec["deduplicated"]);
   if (id === null || deduplicated === null) return null;
   return { id, deduplicated };
-}
-
-export type NormalizedImportResult =
-  | { readonly ok: true; readonly payloadJson: string }
-  | { readonly ok: false; readonly message: string };
-
-const MAX_IMPORT_JSON_CHARS = 512_000;
-const MAX_IMPORT_MESSAGES = 200;
-
-/**
- * Validates and normalizes either PrismOar Export JSON (`topic`, `messages[].text`)
- * or API import JSON (`title`, `messages[].contentText`) into the payload expected
- * by `POST /api/threads/import-json`.
- */
-export function normalizeThreadImportPayload(rawText: string): NormalizedImportResult {
-  if (rawText.trim().length === 0 || rawText.length > MAX_IMPORT_JSON_CHARS) {
-    return {
-      ok: false,
-      message: "Import JSON must be between 1 and 512000 characters.",
-    };
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawText);
-  } catch {
-    return { ok: false, message: "Selected file is not valid JSON." };
-  }
-  const rec = parseRecord(parsed);
-  if (rec === null) {
-    return { ok: false, message: "Import JSON must contain a top-level object." };
-  }
-  const rawMessages = rec["messages"];
-  if (!Array.isArray(rawMessages)) {
-    return { ok: false, message: "Import JSON must include a messages array." };
-  }
-
-  const normalizedMessages: Array<{ readonly role: "user" | "assistant"; readonly contentText: string }> = [];
-  for (const item of rawMessages) {
-    const msgRec = parseRecord(item);
-    if (msgRec === null) continue;
-    const roleRaw = parseString(msgRec["role"]);
-    if (roleRaw === "system") continue;
-    const role: "user" | "assistant" = roleRaw === "assistant" ? "assistant" : "user";
-    const contentText =
-      parseString(msgRec["contentText"]) ?? parseString(msgRec["text"]) ?? "";
-    if (contentText.trim().length > 0) {
-      normalizedMessages.push({
-        role,
-        contentText: contentText.slice(0, 16_000),
-      });
-    }
-  }
-
-  if (normalizedMessages.length === 0 || normalizedMessages.length > MAX_IMPORT_MESSAGES) {
-    return {
-      ok: false,
-      message: `Import must contain between 1 and ${MAX_IMPORT_MESSAGES} user/assistant messages.`,
-    };
-  }
-
-  const rawTitle = parseString(rec["title"]) ?? parseString(rec["topic"]) ?? "";
-  const rawMode = parseString(rec["mode"]) ?? "guided_chat";
-  const payloadJson = JSON.stringify({
-    title: rawTitle.trim() || "Imported thread",
-    mode: rawMode,
-    messages: normalizedMessages,
-  });
-
-  if (payloadJson.length > MAX_IMPORT_JSON_CHARS) {
-    return {
-      ok: false,
-      message: "Normalized import payload exceeds 512000 characters.",
-    };
-  }
-
-  return { ok: true, payloadJson };
-}
-
-export function nodeStroke(kind: LearningNode["kind"], status: LearningNode["status"]): string {
-  if (kind === "goal") return "var(--sage)";
-  if (kind === "detour") return "var(--amber)";
-  if (kind === "branch") return "var(--teal)";
-  if (status === "active") return "var(--amber)";
-  if (kind === "start" || status === "covered") return "var(--accent)";
-  return "var(--border-control)";
-}
-
-export const MAP_NODE_WIDTH = 168;
-export const MAP_NODE_HEIGHT = 56;
-export const MAP_NODE_HALF_W = MAP_NODE_WIDTH / 2;
-export const MAP_NODE_HALF_H = MAP_NODE_HEIGHT / 2;
-
-export interface WrappedNodeLabel {
-  readonly lines: readonly string[];
-  readonly truncated: boolean;
-}
-
-/**
- * Wraps a learning-map node label into at most `maxLines` lines along word
- * boundaries, only appending an ellipsis if the label exceeds capacity.
- */
-export function wrapNodeLabel(
-  label: string,
-  maxCharsPerLine = 20,
-  maxLines = 2,
-): WrappedNodeLabel {
-  const clean = label.trim().replace(/\s+/g, " ");
-  if (clean.length <= maxCharsPerLine) {
-    return { lines: [clean], truncated: false };
-  }
-  const words = clean.split(" ");
-  const lines: string[] = [];
-  let current = "";
-  let truncated = false;
-
-  for (let i = 0; i < words.length; i += 1) {
-    const word = words[i] ?? "";
-    const candidate = current.length === 0 ? word : `${current} ${word}`;
-    if (candidate.length <= maxCharsPerLine) {
-      current = candidate;
-      continue;
-    }
-    if (current.length > 0) {
-      lines.push(current);
-      if (lines.length === maxLines) {
-        truncated = true;
-        break;
-      }
-      current = word;
-    } else {
-      lines.push(`${word.slice(0, maxCharsPerLine - 1)}-`);
-      if (lines.length === maxLines) {
-        truncated = true;
-        break;
-      }
-      current = word.slice(maxCharsPerLine - 1);
-    }
-  }
-
-  if (!truncated && current.length > 0) {
-    if (lines.length < maxLines) {
-      if (current.length > maxCharsPerLine) {
-        lines.push(`${current.slice(0, maxCharsPerLine - 3)}...`);
-        truncated = true;
-      } else {
-        lines.push(current);
-      }
-    } else {
-      truncated = true;
-    }
-  }
-
-  if (truncated && lines.length > 0) {
-    const lastIdx = lines.length - 1;
-    const last = lines[lastIdx] ?? "";
-    lines[lastIdx] =
-      last.length > maxCharsPerLine - 3
-        ? `${last.slice(0, Math.max(1, maxCharsPerLine - 3)).trimEnd()}...`
-        : `${last.trimEnd()}...`;
-  }
-
-  return { lines, truncated };
-}
-
-export interface MapLayoutResult {
-  readonly nodeCoords: ReadonlyMap<string, { readonly x: number; readonly y: number }>;
-  readonly canvasW: number;
-  readonly canvasH: number;
-}
-
-export function computeMapLayout(
-  learningMap: LearningMapModel,
-  orientation: Orientation,
-): MapLayoutResult {
-  const coords = new Map<string, { readonly x: number; readonly y: number }>();
-  let maxDepth = 0;
-  let minLane = 0;
-  let maxLane = 0;
-  for (const node of learningMap.nodes) {
-    if (node.depth > maxDepth) maxDepth = node.depth;
-    if (node.lane < minLane) minLane = node.lane;
-    if (node.lane > maxLane) maxLane = node.lane;
-  }
-
-  const hasEdgeLabels = learningMap.edges.some((e) => e.label !== undefined && e.label.length > 0);
-  const depthStep = orientation === "LR" ? (hasEdgeLabels ? 376 : 230) : hasEdgeLabels ? 156 : 118;
-  const laneStep = orientation === "LR" ? (hasEdgeLabels ? 132 : 100) : hasEdgeLabels ? 270 : 210;
-  const laneSpan = Math.max(1, maxLane - minLane);
-
-  for (const node of learningMap.nodes) {
-    if (orientation === "LR") {
-      coords.set(node.id, {
-        x: 118 + node.depth * depthStep,
-        y: 86 + (node.lane - minLane) * laneStep,
-      });
-    } else {
-      coords.set(node.id, {
-        x: 145 + (node.lane - minLane) * laneStep,
-        y: 66 + node.depth * depthStep,
-      });
-    }
-  }
-
-  const canvasW =
-    orientation === "LR"
-      ? Math.max(760, (maxDepth + 1) * depthStep + 40)
-      : Math.max(520, laneSpan * laneStep + 290);
-  const canvasH =
-    orientation === "LR"
-      ? Math.max(240, laneSpan * laneStep + 168)
-      : Math.max(380, (maxDepth + 1) * depthStep + 64);
-
-  return { nodeCoords: coords, canvasW, canvasH };
 }
