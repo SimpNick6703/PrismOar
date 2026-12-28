@@ -41,6 +41,7 @@ export interface PrismConfig {
   readonly apiKey: string;
   readonly model?: string | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
 }
 
 export interface DecisionRequest {
@@ -150,6 +151,7 @@ export async function classifyTurnWithPrism(
         },
       }),
       timeoutMs: config.timeoutMs ?? DEFAULT_PRISM_TURN_TIMEOUT_MS,
+      signal: config.signal,
       fetchImpl,
     },
     async (response): Promise<PrismTurnClassifyResult> => {
@@ -224,6 +226,7 @@ export async function routeDecision(
         ...(request.context !== undefined ? { context: request.context } : {}),
       }),
       timeoutMs: config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      signal: config.signal,
       fetchImpl,
     },
     async (response): Promise<DecisionResult> => {

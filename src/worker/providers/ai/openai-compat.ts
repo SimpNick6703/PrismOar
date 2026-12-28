@@ -1,14 +1,20 @@
 import { asNonEmptyString, parseRecord } from "../../../shared/runtime-guards.js";
-import { safeFetch } from "../../outbound-fetch.js";
+import { readBoundedResponseJson, safeFetch } from "../../outbound-fetch.js";
 import { assertSafeHttpsUrl } from "../../security.js";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_STREAM_TIMEOUT_MS = 60_000;
+const MAX_MODELS_RESPONSE_BYTES = 64 * 1024;
+const MAX_COMPLETION_RESPONSE_BYTES = 512 * 1024;
+const MAX_SSE_STREAM_BYTES = 2 * 1024 * 1024;
+const MAX_SSE_LINE_CHARS = 64 * 1024;
+const MAX_SSE_CONTENT_CHARS = 512 * 1024;
 
 export interface OpenAiCompatConfig {
   readonly baseUrl: string;
   readonly apiKey: string;
   readonly timeoutMs?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
 }
 
 export interface ModelPricing {
@@ -205,16 +211,47 @@ export async function fetchModels(
         Accept: "application/json",
       },
       timeoutMs: config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      signal: config.signal,
       fetchImpl,
     },
     async (response): Promise<ModelMetadata[]> => {
       if (!response.ok) {
         throw new Error(`Models request failed with status ${response.status}.`);
       }
-      const payload: unknown = await response.json();
+      const payload: unknown = await readBoundedResponseJson(response, MAX_MODELS_RESPONSE_BYTES);
       return parseModelsResponse(payload);
     },
   );
+}
+
+/**
+ * Parses a non-streaming OpenAI-compatible chat completion JSON payload.
+ */
+function parseChatCompletionResponse(
+  raw: unknown,
+  fallbackModel: string,
+): ChatCompletionResult {
+  const root = parseRecord(raw);
+  const choices = Array.isArray(root?.["choices"]) ? root["choices"] : [];
+  const firstChoice = parseRecord(choices[0]);
+  const message = parseRecord(firstChoice?.["message"]);
+  const content = typeof message?.["content"] === "string" ? message["content"] : "";
+  const finishReason = asNonEmptyString(firstChoice?.["finish_reason"]) ?? "stop";
+  const usageRec = parseRecord(root?.["usage"]);
+  const promptTokens = asNumber(usageRec?.["prompt_tokens"]) ?? 0;
+  const completionTokens = asNumber(usageRec?.["completion_tokens"]) ?? 0;
+  const totalTokens = asNumber(usageRec?.["total_tokens"]) ?? promptTokens + completionTokens;
+
+  return {
+    model: asNonEmptyString(root?.["model"]) ?? fallbackModel,
+    content,
+    finishReason,
+    usage: {
+      promptTokens,
+      completionTokens,
+      totalTokens,
+    },
+  };
 }
 
 /**
@@ -256,6 +293,7 @@ export async function createChatCompletion(
       },
       body: JSON.stringify(bodyPayload),
       timeoutMs: config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      signal: config.signal,
       fetchImpl,
     },
     async (response): Promise<ChatCompletionResult> => {
@@ -263,28 +301,8 @@ export async function createChatCompletion(
         throw new Error(`Chat completion failed with status ${response.status}.`);
       }
 
-      const raw: unknown = await response.json();
-      const root = parseRecord(raw);
-      const choices = Array.isArray(root?.["choices"]) ? root["choices"] : [];
-      const firstChoice = parseRecord(choices[0]);
-      const message = parseRecord(firstChoice?.["message"]);
-      const content = typeof message?.["content"] === "string" ? message["content"] : "";
-      const finishReason = asNonEmptyString(firstChoice?.["finish_reason"]) ?? "stop";
-      const usageRec = parseRecord(root?.["usage"]);
-      const promptTokens = asNumber(usageRec?.["prompt_tokens"]) ?? 0;
-      const completionTokens = asNumber(usageRec?.["completion_tokens"]) ?? 0;
-      const totalTokens = asNumber(usageRec?.["total_tokens"]) ?? promptTokens + completionTokens;
-
-      return {
-        model: asNonEmptyString(root?.["model"]) ?? input.model,
-        content,
-        finishReason,
-        usage: {
-          promptTokens,
-          completionTokens,
-          totalTokens,
-        },
-      };
+      const raw: unknown = await readBoundedResponseJson(response, MAX_COMPLETION_RESPONSE_BYTES);
+      return parseChatCompletionResponse(raw, input.model);
     },
   );
 }
@@ -336,6 +354,7 @@ export async function streamChatCompletion(
       },
       body: JSON.stringify(bodyPayload),
       timeoutMs: config.timeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS,
+      signal: config.signal,
       fetchImpl,
     },
     async (response): Promise<ChatCompletionResult> => {
@@ -345,26 +364,12 @@ export async function streamChatCompletion(
 
       const contentType = (response.headers.get("Content-Type") ?? "").toLowerCase();
       if (contentType.includes("application/json")) {
-        const raw: unknown = await response.json();
-        const root = parseRecord(raw);
-        const choices = Array.isArray(root?.["choices"]) ? root["choices"] : [];
-        const firstChoice = parseRecord(choices[0]);
-        const message = parseRecord(firstChoice?.["message"]);
-        const content = typeof message?.["content"] === "string" ? message["content"] : "";
-        if (content.length > 0) {
-          await onDelta(content);
+        const raw: unknown = await readBoundedResponseJson(response, MAX_COMPLETION_RESPONSE_BYTES);
+        const result = parseChatCompletionResponse(raw, input.model);
+        if (result.content.length > 0) {
+          await onDelta(result.content);
         }
-        const finishReason = asNonEmptyString(firstChoice?.["finish_reason"]) ?? "stop";
-        const usageRec = parseRecord(root?.["usage"]);
-        const promptTokens = asNumber(usageRec?.["prompt_tokens"]) ?? 0;
-        const completionTokens = asNumber(usageRec?.["completion_tokens"]) ?? 0;
-        const totalTokens = asNumber(usageRec?.["total_tokens"]) ?? promptTokens + completionTokens;
-        return {
-          model: asNonEmptyString(root?.["model"]) ?? input.model,
-          content,
-          finishReason,
-          usage: { promptTokens, completionTokens, totalTokens },
-        };
+        return result;
       }
 
       const stream = response.body;
@@ -386,10 +391,15 @@ export async function streamChatCompletion(
       let promptTokens = 0;
       let completionTokens = 0;
       let totalTokens = 0;
+      let totalBytes = 0;
       let sawDone = false;
+      let reachedEof = false;
 
       const processLine = async (rawLine: string): Promise<void> => {
         const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        if (line.length > MAX_SSE_LINE_CHARS) {
+          throw new Error(`SSE line exceeds the ${MAX_SSE_LINE_CHARS}-character limit.`);
+        }
         if (line.length === 0 || line.startsWith(":") || !line.startsWith("data:")) {
           return;
         }
@@ -421,6 +431,9 @@ export async function streamChatCompletion(
           const delta = parseRecord(firstChoice?.["delta"]);
           const deltaText = typeof delta?.["content"] === "string" ? delta["content"] : "";
           if (deltaText.length > 0) {
+            if (content.length + deltaText.length > MAX_SSE_CONTENT_CHARS) {
+              throw new Error(`SSE content exceeds the ${MAX_SSE_CONTENT_CHARS}-character limit.`);
+            }
             content += deltaText;
             await onDelta(deltaText);
           }
@@ -442,16 +455,29 @@ export async function streamChatCompletion(
         for (;;) {
           const { done, value } = await reader.read();
           if (done) {
+            reachedEof = true;
             break;
           }
           if (value === undefined || value.byteLength === 0) {
             continue;
           }
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_SSE_STREAM_BYTES) {
+            throw new Error(`SSE stream exceeds the ${MAX_SSE_STREAM_BYTES}-byte limit.`);
+          }
           buffer += decoder.decode(value, { stream: true });
-          let newlineIdx = buffer.indexOf("\n");
+          let cursor = 0;
+          let newlineIdx = buffer.indexOf("\n", cursor);
           while (newlineIdx !== -1) {
-            const line = buffer.slice(0, newlineIdx);
-            buffer = buffer.slice(newlineIdx + 1);
+            const lineLen =
+              newlineIdx > cursor && buffer.charCodeAt(newlineIdx - 1) === 13
+                ? newlineIdx - cursor - 1
+                : newlineIdx - cursor;
+            if (lineLen > MAX_SSE_LINE_CHARS) {
+              throw new Error(`SSE line exceeds the ${MAX_SSE_LINE_CHARS}-character limit.`);
+            }
+            const line = buffer.slice(cursor, newlineIdx);
+            cursor = newlineIdx + 1;
             await processLine(line);
             if (sawDone) {
               return {
@@ -465,16 +491,37 @@ export async function streamChatCompletion(
                 },
               };
             }
-            newlineIdx = buffer.indexOf("\n");
+            newlineIdx = buffer.indexOf("\n", cursor);
+          }
+          if (cursor > 0) {
+            buffer = buffer.slice(cursor);
+          }
+          if (buffer.length > MAX_SSE_LINE_CHARS) {
+            throw new Error(`SSE line exceeds the ${MAX_SSE_LINE_CHARS}-character limit.`);
           }
         }
         buffer += decoder.decode();
         if (buffer.length > 0) {
-          for (const tailLine of buffer.split("\n")) {
+          let cursor = 0;
+          while (cursor < buffer.length) {
+            const newlineIdx = buffer.indexOf("\n", cursor);
+            const end = newlineIdx === -1 ? buffer.length : newlineIdx;
+            const tailLine = buffer.slice(cursor, end);
+            cursor = newlineIdx === -1 ? buffer.length : newlineIdx + 1;
             await processLine(tailLine);
+            if (sawDone) {
+              break;
+            }
           }
         }
       } finally {
+        if (!reachedEof) {
+          try {
+            await reader.cancel();
+          } catch {
+            // Ignore cancellation errors on already-closed or synthetic streams.
+          }
+        }
         reader.releaseLock();
       }
 

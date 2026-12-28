@@ -527,3 +527,361 @@ describe("POST /api/threads/:id/turn SSE streaming", () => {
     expect(body.data.assistantMessage.contentText).toBe("Non-stream reply");
   });
 });
+
+describe("streamChatCompletion SSE hardening and cancellation", () => {
+  it("cancels upstream reader immediately on [DONE] without pulling trailing chunks", async () => {
+    let pulls = 0;
+    let canceled = false;
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pulls += 1;
+          if (pulls === 1) {
+            controller.enqueue(
+              encoder.encode(
+                'data: {"choices":[{"delta":{"content":"Done fast"}}]}\n\ndata: [DONE]\n\n',
+              ),
+            );
+            return;
+          }
+          controller.enqueue(encoder.encode(": trailing keepalive\n\n"));
+        },
+        cancel() {
+          canceled = true;
+        },
+      },
+      new CountQueuingStrategy({ highWaterMark: 0 }),
+    );
+
+    const fetchMock = vi.fn<typeof fetch>(
+      async () =>
+        new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+    );
+
+    const deltas: string[] = [];
+    const result = await streamChatCompletion(
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "sk-test" },
+      { model: "sarvam-105b", messages: [{ role: "user", content: "Hi" }] },
+      (delta) => {
+        deltas.push(delta);
+      },
+      fetchMock,
+    );
+
+    expect(result.content).toBe("Done fast");
+    expect(deltas).toEqual(["Done fast"]);
+    expect(canceled).toBe(true);
+    expect(pulls).toBe(1);
+  });
+
+  it("enforces the 2 MiB total SSE byte cap and cancels the upstream reader", async () => {
+    let canceled = false;
+    let pulls = 0;
+    const chunk = new TextEncoder().encode(`: ${"k".repeat(32 * 1024 - 4)}\n\n`);
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        if (pulls > 100) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+
+    const fetchMock = vi.fn<typeof fetch>(
+      async () =>
+        new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+    );
+
+    await expect(
+      streamChatCompletion(
+        { baseUrl: "https://api.sarvam.ai/v2", apiKey: "sk-test" },
+        { model: "sarvam-105b", messages: [{ role: "user", content: "Hi" }] },
+        () => {},
+        fetchMock,
+      ),
+    ).rejects.toThrow(/exceeds/i);
+    expect(canceled).toBe(true);
+    expect(pulls).toBeLessThan(100);
+  });
+
+  it("enforces the 64 KiB single SSE line cap and cancels the upstream reader", async () => {
+    let canceled = false;
+    const hugeLine = `data: {"choices":[{"delta":{"content":"${"a".repeat(65 * 1024)}"}}]}\n\n`;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(hugeLine));
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+
+    const fetchMock = vi.fn<typeof fetch>(
+      async () =>
+        new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+    );
+
+    await expect(
+      streamChatCompletion(
+        { baseUrl: "https://api.sarvam.ai/v2", apiKey: "sk-test" },
+        { model: "sarvam-105b", messages: [{ role: "user", content: "Hi" }] },
+        () => {},
+        fetchMock,
+      ),
+    ).rejects.toThrow(/exceeds/i);
+    expect(canceled).toBe(true);
+  });
+
+  it("enforces the 512 KiB accumulated SSE content cap and cancels the upstream reader", async () => {
+    let canceled = false;
+    let pulls = 0;
+    const piece = "x".repeat(16 * 1024);
+    const frame = new TextEncoder().encode(
+      `data: {"choices":[{"delta":{"content":"${piece}"}}]}\n\n`,
+    );
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        if (pulls > 64) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(frame);
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+
+    const fetchMock = vi.fn<typeof fetch>(
+      async () =>
+        new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+    );
+
+    await expect(
+      streamChatCompletion(
+        { baseUrl: "https://api.sarvam.ai/v2", apiKey: "sk-test" },
+        { model: "sarvam-105b", messages: [{ role: "user", content: "Hi" }] },
+        () => {},
+        fetchMock,
+      ),
+    ).rejects.toThrow(/exceeds/i);
+    expect(canceled).toBe(true);
+    expect(pulls).toBeLessThan(64);
+  });
+});
+
+describe("POST /api/threads/:id/turn disconnect aborts and shared pipeline parity", () => {
+  it("aborts in-flight streamChatCompletion and generateThreadTitle on request signal abort and releases credits", async () => {
+    const harness = await createStreamHarness();
+    harness.sqlite
+      .prepare(`UPDATE threads SET title_source = 'pending' WHERE id = ?`)
+      .run(harness.threadId);
+
+    const observedSignals: AbortSignal[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+      const sig = init?.signal;
+      if (sig instanceof AbortSignal) {
+        observedSignals.push(sig);
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        if (sig?.aborted) {
+          reject(new DOMException("Aborted", "AbortError"));
+          return;
+        }
+        sig?.addEventListener(
+          "abort",
+          () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          },
+          { once: true },
+        );
+      });
+    });
+
+    const reqAbort = new AbortController();
+    const { ctx, flush } = makeWaitUntilCtx();
+    const res = await worker.fetch(
+      new Request(`${BASE_URL}/api/threads/${harness.threadId}/turn`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          Origin: BASE_URL,
+          Cookie: harness.cookieHeader,
+          "X-CSRF-Token": harness.csrfToken,
+        },
+        body: JSON.stringify({
+          message: "Explain abort propagation",
+          model: "sarvam-105b",
+          stream: true,
+        }),
+        signal: reqAbort.signal,
+      }),
+      harness.env,
+      ctx,
+    );
+
+    expect(res.status).toBe(200);
+    // Read the initial start event so runStream proceeds to outbound fetches (completion + title).
+    const reader = res.body?.getReader();
+    expect(reader).toBeDefined();
+    await reader?.read();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(observedSignals.length).toBe(2);
+
+    reqAbort.abort();
+    await flush();
+
+    expect(observedSignals.every((s) => s.aborted)).toBe(true);
+    await reader?.cancel();
+    const reservation = harness.sqlite
+      .prepare(`SELECT status FROM credit_reservations WHERE user_id = ? LIMIT 1`)
+      .get(harness.userId) as { status: string } | undefined;
+    expect(reservation?.status).toBe("released");
+  });
+
+  it("aborts in-flight streamChatCompletion and classifyTurnWithPrism on response stream cancel and runs failure settlement", async () => {
+    const harness = await createStreamHarness({
+      PRISM_BASE_URL: "https://prism.sarvam.ai",
+    });
+    const now = Date.now();
+    harness.sqlite
+      .prepare(
+        `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
+         VALUES ('msg_p1', ?, 'user', 'Prior question', 4, ?),
+                ('msg_p2', ?, 'assistant', 'Prior reply', 4, ?)`,
+      )
+      .run(harness.threadId, now - 2000, harness.threadId, now - 1000);
+
+    const observedSignals: AbortSignal[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+      const sig = init?.signal;
+      if (sig instanceof AbortSignal) {
+        observedSignals.push(sig);
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        if (sig?.aborted) {
+          reject(new DOMException("Aborted", "AbortError"));
+          return;
+        }
+        sig?.addEventListener(
+          "abort",
+          () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          },
+          { once: true },
+        );
+      });
+    });
+
+    const { ctx, flush } = makeWaitUntilCtx();
+    const res = await worker.fetch(
+      new Request(`${BASE_URL}/api/threads/${harness.threadId}/turn`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          Origin: BASE_URL,
+          Cookie: harness.cookieHeader,
+          "X-CSRF-Token": harness.csrfToken,
+        },
+        body: JSON.stringify({
+          message: "Cancel my stream mid-flight",
+          model: "sarvam-105b",
+          stream: true,
+        }),
+      }),
+      harness.env,
+      ctx,
+    );
+
+    expect(res.status).toBe(200);
+    const reader = res.body?.getReader();
+    expect(reader).toBeDefined();
+    await reader?.read();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(observedSignals.length).toBe(2);
+
+    await reader?.cancel();
+    await flush();
+
+    expect(observedSignals.every((s) => s.aborted)).toBe(true);
+    const reservation = harness.sqlite
+      .prepare(`SELECT status FROM credit_reservations WHERE user_id = ? LIMIT 1`)
+      .get(harness.userId) as { status: string } | undefined;
+    expect(reservation?.status).toBe("released");
+  });
+
+  it("rolls back reserved credits when Wave 2 D1 batch fails on both SSE and JSON paths", async () => {
+    for (const wantsStream of [true, false]) {
+      const harness = await createStreamHarness();
+      const baseDb = harness.env.DB;
+      if (baseDb === undefined) {
+        throw new Error("Expected DB in stream harness");
+      }
+      const origBatch = baseDb.batch.bind(baseDb);
+      let batchCalls = 0;
+      const wrappedDb = {
+        prepare: baseDb.prepare.bind(baseDb),
+        async batch(stmts: D1PreparedStatement[]) {
+          batchCalls += 1;
+          // Batch 1 = preflight, Batch 2 = reserveHostedCredits, Batch 3 = Wave 2
+          if (batchCalls === 3) {
+            throw new Error("Simulated Wave 2 D1 failure");
+          }
+          return origBatch(stmts);
+        },
+      } as unknown as D1Database;
+
+      const { ctx, flush } = makeWaitUntilCtx();
+      const res = await worker.fetch(
+        new Request(`${BASE_URL}/api/threads/${harness.threadId}/turn`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(wantsStream ? { Accept: "text/event-stream" } : {}),
+            Origin: BASE_URL,
+            Cookie: harness.cookieHeader,
+            "X-CSRF-Token": harness.csrfToken,
+          },
+          body: JSON.stringify({
+            message: "Trigger wave 2 rollback",
+            model: "sarvam-105b",
+            ...(wantsStream ? { stream: true } : {}),
+          }),
+        }),
+        { ...harness.env, DB: wrappedDb },
+        ctx,
+      );
+      await flush();
+
+      expect(res.status).toBe(500);
+      const body = (await res.json()) as { responseCode: string };
+      expect(body.responseCode).toBe("CREDIT_RESERVATION_FAILED");
+
+      const balance = harness.sqlite
+        .prepare(`SELECT reserved_inr FROM credit_balances WHERE user_id = ? LIMIT 1`)
+        .get(harness.userId) as { reserved_inr: number } | undefined;
+      expect(balance?.reserved_inr).toBe(0);
+    }
+  });
+});
