@@ -24,6 +24,16 @@ import { streamWorkspaceTurn } from "./turn-stream.js";
  */
 export const PENDING_THREAD_LOCK_KEY = "__pending_thread__";
 
+/**
+ * Isolated in-flight assistant reply rendered outside the committed `messages`
+ * array so per-token SSE deltas do not invalidate learning-map or list memos.
+ */
+export interface StreamingReply {
+  readonly id: string;
+  readonly text: string;
+  readonly createdAtMs: number;
+}
+
 export interface TurnSubmissionControllerDeps {
   readonly isMounted: () => boolean;
   readonly getSignedIn: () => boolean;
@@ -41,11 +51,14 @@ export interface TurnSubmissionControllerDeps {
   readonly setLastRequestId: (next: string | null) => void;
   readonly setExportStatus: (next: string | null) => void;
   readonly setWorkspaceError: (next: string | null) => void;
+  readonly setStreamingReply: (next: StreamingReply | null) => void;
   readonly setStreamingMessageId: (next: string | null) => void;
   readonly setStreamStatusMessage: (next: string | null) => void;
   readonly onSendingThreadIdsChange: (next: ReadonlySet<string>) => void;
   readonly onRefreshCredits: () => void;
   readonly now?: () => number;
+  readonly requestFrame?: (cb: () => void) => number;
+  readonly cancelFrame?: (id: number) => void;
   readonly apiFetchImpl?: typeof apiFetch;
   readonly streamTurnImpl?: typeof streamWorkspaceTurn;
 }
@@ -54,7 +67,16 @@ export interface TurnSubmissionController {
   readonly submitMessage: (trimmed: string) => Promise<boolean>;
   readonly abortThreadTurn: (threadId: string | null) => void;
   readonly abortAllTurns: () => void;
+  readonly cancelPendingStreamFlush: () => void;
   readonly getSendingThreadIds: () => ReadonlySet<string>;
+}
+
+interface PendingStreamFlush {
+  readonly threadId: string;
+  readonly signal: AbortSignal;
+  readonly id: string;
+  readonly createdAtMs: number;
+  readonly getText: () => string;
 }
 
 function isAbortLikeError(err: unknown, signal?: AbortSignal): boolean {
@@ -73,7 +95,7 @@ function isAbortLikeError(err: unknown, signal?: AbortSignal): boolean {
  * - Synchronous `Set<string>` ref lock (including `PENDING_THREAD_LOCK_KEY`)
  * - Per-thread `sendingThreadIds` snapshots
  * - Optimistic user message ID reconciliation with `start.userMessageId`
- * - Live `messages` array upsert on `onDelta` (no stale `insertedAssistantBubble` flag)
+ * - Animation-frame-batched `streamingReply` updates outside `messages`
  * - Strict `isMounted()` guards around all async state updates
  */
 export function createTurnSubmissionController(
@@ -87,6 +109,37 @@ export function createTurnSubmissionController(
   const inFlightLocks = new Set<string>();
   const submissionTokens = new Map<string, number>();
   let nextSubmissionToken = 0;
+  let pendingFrameId: number | null = null;
+  let pendingFlush: PendingStreamFlush | null = null;
+
+  const resolveRequestFrame = (): ((cb: () => void) => number) | null => {
+    if (deps.requestFrame !== undefined) {
+      return deps.requestFrame;
+    }
+    if (typeof globalThis.requestAnimationFrame === "function") {
+      return (cb) => globalThis.requestAnimationFrame(cb);
+    }
+    return null;
+  };
+
+  const resolveCancelFrame = (): ((id: number) => void) | null => {
+    if (deps.cancelFrame !== undefined) {
+      return deps.cancelFrame;
+    }
+    if (typeof globalThis.cancelAnimationFrame === "function") {
+      return (id) => globalThis.cancelAnimationFrame(id);
+    }
+    return null;
+  };
+
+  const cancelPendingStreamFlush = (): void => {
+    if (pendingFrameId !== null) {
+      const idToCancel = pendingFrameId;
+      pendingFrameId = null;
+      resolveCancelFrame()?.(idToCancel);
+    }
+    pendingFlush = null;
+  };
 
   const publishSending = (): void => {
     if (deps.isMounted()) {
@@ -96,18 +149,26 @@ export function createTurnSubmissionController(
 
   const abortThreadTurn = (threadId: string | null): void => {
     const key = threadId ?? PENDING_THREAD_LOCK_KEY;
+    if (pendingFlush !== null && pendingFlush.threadId === key) {
+      cancelPendingStreamFlush();
+    }
     const controller = activeControllers.get(key);
     const hadLock = inFlightLocks.has(key);
     activeControllers.delete(key);
     submissionTokens.delete(key);
     inFlightLocks.delete(key);
     controller?.abort();
+    if (deps.isMounted() && (deps.activeThreadIdRef.current ?? PENDING_THREAD_LOCK_KEY) === key) {
+      deps.setStreamingReply(null);
+      deps.setStreamingMessageId(null);
+    }
     if (hadLock || controller !== undefined) {
       publishSending();
     }
   };
 
   const abortAllTurns = (): void => {
+    cancelPendingStreamFlush();
     const controllers = Array.from(activeControllers.values());
     const hadAny = inFlightLocks.size > 0 || controllers.length > 0;
     activeControllers.clear();
@@ -115,6 +176,10 @@ export function createTurnSubmissionController(
     inFlightLocks.clear();
     for (const controller of controllers) {
       controller.abort();
+    }
+    if (deps.isMounted()) {
+      deps.setStreamingReply(null);
+      deps.setStreamingMessageId(null);
     }
     if (hadAny) {
       publishSending();
@@ -162,7 +227,6 @@ export function createTurnSubmissionController(
 
     let boundThreadId: string | null = targetThreadId;
     let currentUserMsgId: string | null = null;
-    let liveAssistantId: string | null = null;
 
     try {
       if (targetThreadId === null) {
@@ -229,6 +293,25 @@ export function createTurnSubmissionController(
       const activeNode = deps.getLearningMap().nodes.find((n) => n.id === selectedNodeId);
       const activeTopicTitle = deps.getActiveTopicTitle();
       let assistantMsgId = `a-stream-${now}`;
+      let assistantCreatedAtMs = now;
+      let bufferedAssistantText = "";
+
+      const flushStreamingReply = (): void => {
+        if (
+          !deps.isMounted() ||
+          streamController.signal.aborted ||
+          deps.activeThreadIdRef.current !== activeThreadId
+        ) {
+          return;
+        }
+        deps.setStreamingMessageId(assistantMsgId);
+        deps.setStreamStatusMessage("Assistant is responding");
+        deps.setStreamingReply({
+          id: assistantMsgId,
+          text: bufferedAssistantText,
+          createdAtMs: assistantCreatedAtMs,
+        });
+      };
 
       const streamResult = await runStreamTurn(
         activeThreadId,
@@ -246,32 +329,26 @@ export function createTurnSubmissionController(
             const previousUserId = currentUserMsgId;
             currentUserMsgId = start.userMessageId;
             assistantMsgId = start.assistantMessageId;
-            liveAssistantId = assistantMsgId;
+            assistantCreatedAtMs = nowFn();
+            bufferedAssistantText = "";
             if (deps.activeThreadIdRef.current !== activeThreadId) {
               return;
             }
+            cancelPendingStreamFlush();
             deps.setLastRequestId(start.requestId);
+            if (previousUserId !== null) {
+              deps.setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === previousUserId ? { ...m, id: start.userMessageId } : m,
+                ),
+              );
+            }
             deps.setStreamingMessageId(assistantMsgId);
             deps.setStreamStatusMessage("Assistant is responding");
-            deps.setMessages((prev) => {
-              const reconciled =
-                previousUserId !== null
-                  ? prev.map((m) =>
-                      m.id === previousUserId ? { ...m, id: start.userMessageId } : m,
-                    )
-                  : prev;
-              if (reconciled.some((m) => m.id === assistantMsgId)) {
-                return reconciled;
-              }
-              return [
-                ...reconciled,
-                {
-                  id: assistantMsgId,
-                  role: "assistant",
-                  text: "",
-                  createdAtMs: nowFn(),
-                },
-              ];
+            deps.setStreamingReply({
+              id: assistantMsgId,
+              text: "",
+              createdAtMs: assistantCreatedAtMs,
             });
           },
           onDelta: (deltaText) => {
@@ -282,31 +359,53 @@ export function createTurnSubmissionController(
             ) {
               return;
             }
-            liveAssistantId = assistantMsgId;
-            deps.setStreamingMessageId(assistantMsgId);
-            deps.setStreamStatusMessage("Assistant is responding");
-            deps.setMessages((prev) => {
-              if (prev.some((m) => m.id === assistantMsgId)) {
-                return prev.map((m) =>
-                  m.id === assistantMsgId ? { ...m, text: `${m.text}${deltaText}` } : m,
-                );
-              }
-              return [
-                ...prev,
-                {
-                  id: assistantMsgId,
-                  role: "assistant",
-                  text: deltaText,
-                  createdAtMs: nowFn(),
-                },
-              ];
-            });
+            bufferedAssistantText += deltaText;
+            const scheduleFrame = resolveRequestFrame();
+            if (scheduleFrame === null) {
+              flushStreamingReply();
+              return;
+            }
+            if (pendingFlush !== null && pendingFlush.threadId !== activeThreadId) {
+              cancelPendingStreamFlush();
+            }
+            pendingFlush = {
+              threadId: activeThreadId,
+              signal: streamController.signal,
+              id: assistantMsgId,
+              createdAtMs: assistantCreatedAtMs,
+              getText: () => bufferedAssistantText,
+            };
+            if (pendingFrameId === null) {
+              pendingFrameId = scheduleFrame(() => {
+                pendingFrameId = null;
+                const next = pendingFlush;
+                pendingFlush = null;
+                if (
+                  next === null ||
+                  !deps.isMounted() ||
+                  next.signal.aborted ||
+                  deps.activeThreadIdRef.current !== next.threadId
+                ) {
+                  return;
+                }
+                deps.setStreamingMessageId(next.id);
+                deps.setStreamStatusMessage("Assistant is responding");
+                deps.setStreamingReply({
+                  id: next.id,
+                  text: next.getText(),
+                  createdAtMs: next.createdAtMs,
+                });
+              });
+            }
           },
         },
         fetch,
         streamController.signal,
       );
 
+      if (pendingFlush?.threadId === activeThreadId) {
+        cancelPendingStreamFlush();
+      }
       if (!deps.isMounted()) {
         return false;
       }
@@ -314,6 +413,7 @@ export function createTurnSubmissionController(
 
       if (streamResult.kind === "aborted") {
         if (stillSameThread) {
+          deps.setStreamingReply(null);
           deps.setStreamingMessageId(null);
           deps.setStreamStatusMessage(null);
         }
@@ -327,9 +427,8 @@ export function createTurnSubmissionController(
       let succeeded = false;
       if (streamResult.kind === "completed") {
         const reconciledUserId = currentUserMsgId;
-        // Clear rollback IDs once committed so subsequent steps never roll back committed turns.
+        // Clear rollback ID once committed so subsequent steps never roll back committed turns.
         currentUserMsgId = null;
-        liveAssistantId = null;
         const nextTitle = streamResult.data.title;
         deps.setThreads((prev) =>
           prev.map((t) => (t.id === activeThreadId ? { ...t, title: nextTitle } : t)),
@@ -348,6 +447,8 @@ export function createTurnSubmissionController(
             createdAtMs: assistant.createdAt,
             ...(decision !== null ? { prismDecision: decision } : {}),
           };
+          deps.setStreamingReply(null);
+          deps.setStreamingMessageId(null);
           deps.setMessages((prev) => {
             const updatedUser =
               reconciledUserId !== null && classifiedOffTopic !== undefined
@@ -355,39 +456,38 @@ export function createTurnSubmissionController(
                     m.id === reconciledUserId ? { ...m, offTopic: classifiedOffTopic } : m,
                   )
                 : prev;
-            const hasLive = updatedUser.some((m) => m.id === assistantMsgId);
-            if (hasLive) {
+            const hasExisting = updatedUser.some((m) => m.id === finalizedAssistant.id);
+            if (hasExisting) {
               return updatedUser.map((m) =>
-                m.id === assistantMsgId ? finalizedAssistant : m,
+                m.id === finalizedAssistant.id ? finalizedAssistant : m,
               );
             }
             return [...updatedUser, finalizedAssistant];
           });
           deps.setActiveTopicTitle(nextTitle);
-          deps.setStreamingMessageId(null);
           deps.setStreamStatusMessage("Assistant response complete");
         }
         succeeded = true;
       } else if (stillSameThread) {
         const failedUserId = currentUserMsgId;
-        const failedAssistantId = liveAssistantId;
-        deps.setMessages((prev) => {
-          const withoutUser =
-            failedUserId !== null ? rollbackFailedMessage(prev, failedUserId) : prev;
-          return failedAssistantId !== null
-            ? rollbackFailedMessage(withoutUser, failedAssistantId)
-            : withoutUser;
-        });
-        deps.setWorkspaceError(streamResult.message);
+        deps.setStreamingReply(null);
         deps.setStreamingMessageId(null);
+        if (failedUserId !== null) {
+          deps.setMessages((prev) => rollbackFailedMessage(prev, failedUserId));
+        }
+        deps.setWorkspaceError(streamResult.message);
         deps.setStreamStatusMessage("Assistant response failed");
       }
 
       deps.onRefreshCredits();
       return succeeded;
     } catch (err: unknown) {
+      if (boundThreadId !== null && pendingFlush?.threadId === boundThreadId) {
+        cancelPendingStreamFlush();
+      }
       if (!deps.isMounted() || isAbortLikeError(err, currentController.signal)) {
         if (deps.isMounted() && boundThreadId !== null && deps.activeThreadIdRef.current === boundThreadId) {
+          deps.setStreamingReply(null);
           deps.setStreamingMessageId(null);
           deps.setStreamStatusMessage(null);
         }
@@ -395,21 +495,19 @@ export function createTurnSubmissionController(
       }
       if (boundThreadId !== null && deps.activeThreadIdRef.current === boundThreadId) {
         const failedUserId = currentUserMsgId;
-        const failedAssistantId = liveAssistantId;
+        deps.setStreamingReply(null);
+        deps.setStreamingMessageId(null);
         if (failedUserId !== null) {
-          deps.setMessages((prev) => {
-            const withoutUser = rollbackFailedMessage(prev, failedUserId);
-            return failedAssistantId !== null
-              ? rollbackFailedMessage(withoutUser, failedAssistantId)
-              : withoutUser;
-          });
+          deps.setMessages((prev) => rollbackFailedMessage(prev, failedUserId));
         }
         deps.setWorkspaceError(formatSubmitError(err, "Network error while sending message."));
-        deps.setStreamingMessageId(null);
         deps.setStreamStatusMessage("Assistant response failed");
       }
       return false;
     } finally {
+      if (boundThreadId !== null && pendingFlush?.threadId === boundThreadId) {
+        cancelPendingStreamFlush();
+      }
       if (submissionTokens.get(lockKey) === token) {
         submissionTokens.delete(lockKey);
         activeControllers.delete(lockKey);
@@ -421,6 +519,7 @@ export function createTurnSubmissionController(
         boundThreadId !== null &&
         deps.activeThreadIdRef.current === boundThreadId
       ) {
+        deps.setStreamingReply(null);
         deps.setStreamingMessageId(null);
       }
     }
@@ -430,6 +529,7 @@ export function createTurnSubmissionController(
     submitMessage,
     abortThreadTurn,
     abortAllTurns,
+    cancelPendingStreamFlush,
     getSendingThreadIds: () => new Set(inFlightLocks),
   };
 }
@@ -456,6 +556,7 @@ export interface UseTurnSubmissionParams {
 
 export interface UseTurnSubmissionResult {
   readonly sendingThreadIds: ReadonlySet<string>;
+  readonly streamingReply: StreamingReply | null;
   readonly streamingMessageId: string | null;
   readonly streamStatusMessage: string | null;
   readonly resetStreamUiState: () => void;
@@ -466,10 +567,12 @@ export interface UseTurnSubmissionResult {
 
 /**
  * React hook wrapper around `createTurnSubmissionController` that exposes
- * per-thread sending state, streaming UI state, and stable abort/submit handlers.
+ * per-thread sending state, frame-batched streaming reply state, and stable
+ * abort/submit handlers.
  */
 export function useTurnSubmission(params: UseTurnSubmissionParams): UseTurnSubmissionResult {
   const [sendingThreadIds, setSendingThreadIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [streamingReply, setStreamingReply] = useState<StreamingReply | null>(null);
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
   const [streamStatusMessage, setStreamStatusMessage] = useState<string | null>(null);
 
@@ -495,6 +598,7 @@ export function useTurnSubmission(params: UseTurnSubmissionParams): UseTurnSubmi
       setLastRequestId: (next) => paramsRef.current.setLastRequestId(next),
       setExportStatus: (next) => paramsRef.current.setExportStatus(next),
       setWorkspaceError: (next) => paramsRef.current.setWorkspaceError(next),
+      setStreamingReply,
       setStreamingMessageId,
       setStreamStatusMessage,
       onSendingThreadIdsChange: setSendingThreadIds,
@@ -503,6 +607,8 @@ export function useTurnSubmission(params: UseTurnSubmissionParams): UseTurnSubmi
   }
 
   const resetStreamUiState = useCallback((): void => {
+    controllerRef.current?.cancelPendingStreamFlush();
+    setStreamingReply(null);
     setStreamingMessageId(null);
     setStreamStatusMessage(null);
   }, []);
@@ -522,6 +628,7 @@ export function useTurnSubmission(params: UseTurnSubmissionParams): UseTurnSubmi
 
   return {
     sendingThreadIds,
+    streamingReply,
     streamingMessageId,
     streamStatusMessage,
     resetStreamUiState,
