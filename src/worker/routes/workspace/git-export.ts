@@ -6,7 +6,7 @@ import {
   canExportGit,
   computeCanonicalExportHash,
   DEFAULT_MAX_EXPORTS_PER_24H,
-  validateExportFiles,
+  validateAndEncodeExportFiles,
   type ExportFileEntry,
 } from "../../git-export-guard.js";
 import {
@@ -103,21 +103,22 @@ export function registerWorkspaceGitExportRoutes(
       );
     }
 
-    const validation = validateExportFiles(parsedFiles.files);
+    const validation = validateAndEncodeExportFiles(parsedFiles.files);
     if (!validation.ok) {
       return jsonResponse<null>(
         requestId,
         errorEnvelope({
           requestId,
           statusCode: 400,
-          responseCode: validation.responseCode ?? "INVALID_EXPORT",
-          message: validation.message ?? "Invalid export payload.",
+          responseCode: validation.responseCode,
+          message: validation.message,
           retryable: false,
         }),
       );
     }
+    const encodedFiles = validation.encodedFiles;
 
-    const nextHash = await computeCanonicalExportHash(parsedFiles.files);
+    const nextHash = await computeCanonicalExportHash(encodedFiles);
     const noOpGate = canExportGit(thread.last_export_hash, nextHash, 0);
     if (!noOpGate.allowed) {
       return jsonResponse(
@@ -167,7 +168,7 @@ export function registerWorkspaceGitExportRoutes(
         const result = await provisionAndPushArtifactsRepo(c.env.ARTIFACTS, {
           repoName,
           threadId,
-          files: parsedFiles.files,
+          files: encodedFiles,
           insertNow,
         });
         provisioned = true;

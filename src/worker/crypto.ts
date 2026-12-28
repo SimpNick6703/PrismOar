@@ -120,6 +120,19 @@ export function generateOpaqueToken(): string {
 }
 
 /**
+ * Computes lowercase hexadecimal SHA-256 digest of a byte buffer.
+ */
+export async function sha256HexBytes(data: Uint8Array<ArrayBuffer>): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  const bytes = new Uint8Array(digest);
+  let hex = "";
+  for (const b of bytes) {
+    hex += b.toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+/**
  * Computes lowercase hexadecimal SHA-256 digest of a UTF-8 string.
  *
  * Example:
@@ -128,11 +141,5 @@ export function generateOpaqueToken(): string {
  * ```
  */
 export async function sha256Hex(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(value));
-  const bytes = new Uint8Array(digest);
-  let hex = "";
-  for (const b of bytes) {
-    hex += b.toString(16).padStart(2, "0");
-  }
-  return hex;
+  return sha256HexBytes(TEXT_ENCODER.encode(value));
 }
