@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
@@ -356,5 +358,89 @@ describe("header, footer, settings, overview, and toolbar polish", () => {
     );
     expect(landingHtml).toContain('placeholder="What do you want to learn?"');
     expect(landingHtml).not.toContain("style=");
+  });
+});
+
+function extractCssRuleBody(css: string, selector: string): string {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = css.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`));
+  if (match === null || match[1] === undefined) {
+    throw new Error(`Missing CSS rule for selector: ${selector}`);
+  }
+  return match[1];
+}
+
+function parseZIndex(ruleBody: string): number {
+  const match = ruleBody.match(/z-index\s*:\s*(\d+)/);
+  if (match === null || match[1] === undefined) {
+    throw new Error(`Missing z-index declaration in rule: ${ruleBody}`);
+  }
+  return Number(match[1]);
+}
+
+describe("mobile CSS stacking order, Export menu anchoring, and 24px target floors", () => {
+  const stylesCss = readFileSync(resolve(process.cwd(), "src/client/styles.css"), "utf8");
+  const mobileBlockStart = stylesCss.indexOf("@media (max-width: 640px)");
+  const mobileBlock = mobileBlockStart >= 0 ? stylesCss.slice(mobileBlockStart) : "";
+
+  it("layers mobile .view-as-ribbon > .topbar > .health-error-banner > lower overlays", () => {
+    expect(mobileBlockStart).toBeGreaterThan(-1);
+
+    const viewAsRule = extractCssRuleBody(mobileBlock, ".view-as-ribbon");
+    const topbarRule = extractCssRuleBody(mobileBlock, ".topbar");
+    const healthBannerRule = extractCssRuleBody(mobileBlock, ".health-error-banner");
+
+    expect(viewAsRule).toMatch(/position\s*:\s*sticky/);
+    expect(viewAsRule).toMatch(/top\s*:\s*0/);
+    expect(healthBannerRule).toMatch(/position\s*:\s*sticky/);
+    expect(healthBannerRule).toMatch(/top\s*:\s*0/);
+    expect(topbarRule).toMatch(/position\s*:\s*relative/);
+
+    const viewAsZ = parseZIndex(viewAsRule);
+    const topbarZ = parseZIndex(topbarRule);
+    const healthBannerZ = parseZIndex(healthBannerRule);
+    const exportMenuZ = parseZIndex(extractCssRuleBody(stylesCss, ".ws-export-menu-panel"));
+    const duelRailZ = parseZIndex(extractCssRuleBody(stylesCss, ".overview-duel-rail"));
+    const footerZ = parseZIndex(extractCssRuleBody(stylesCss, ".footer"));
+
+    expect(topbarZ).toBe(40);
+    expect(viewAsZ).toBeGreaterThan(topbarZ);
+    expect(healthBannerZ).toBeLessThan(topbarZ);
+    expect(healthBannerZ).toBeGreaterThan(exportMenuZ);
+    expect(exportMenuZ).toBeGreaterThan(duelRailZ);
+    expect(duelRailZ).toBeGreaterThan(footerZ);
+  });
+
+  it("anchors mobile .ws-export-menu-panel full-width to .ws-toolbar without left-edge clipping", () => {
+    const toolbarRule = extractCssRuleBody(mobileBlock, ".ws-toolbar");
+    const exportMenuRule = extractCssRuleBody(mobileBlock, ".ws-export-menu");
+    const exportPanelRule = extractCssRuleBody(mobileBlock, ".ws-export-menu-panel");
+
+    expect(toolbarRule).toMatch(/position\s*:\s*relative/);
+    expect(exportMenuRule).toMatch(/position\s*:\s*static/);
+    expect(exportPanelRule).toMatch(/left\s*:\s*0/);
+    expect(exportPanelRule).toMatch(/right\s*:\s*0/);
+    expect(exportPanelRule).toMatch(/min-width\s*:\s*0/);
+    expect(exportPanelRule).toMatch(/max-width\s*:\s*none/);
+  });
+
+  it("enforces --target-min (24px desktop, 28px mobile) across footer links and workspace header controls", () => {
+    const rootRule = extractCssRuleBody(stylesCss, ":root");
+    expect(rootRule).toMatch(/--target-min\s*:\s*24px/);
+
+    const mobileRootRule = extractCssRuleBody(mobileBlock, ":root");
+    expect(mobileRootRule).toMatch(/--target-min\s*:\s*28px/);
+
+    const footerLinkRule = extractCssRuleBody(stylesCss, ".footer-links a");
+    expect(footerLinkRule).toMatch(/display\s*:\s*inline-flex/);
+    expect(footerLinkRule).toMatch(/align-items\s*:\s*center/);
+    expect(footerLinkRule).toMatch(/min-height\s*:\s*var\(--target-min\)/);
+    expect(footerLinkRule).toMatch(/min-width\s*:\s*var\(--target-min\)/);
+
+    for (const selector of [".ws-pane-toggle-btn", ".ws-listen-btn", ".ws-tts-lang-select"]) {
+      const rule = extractCssRuleBody(stylesCss, selector);
+      expect(rule, `${selector} min-height`).toMatch(/min-height\s*:\s*var\(--target-min\)/);
+      expect(rule, `${selector} min-width`).toMatch(/min-width\s*:\s*var\(--target-min\)/);
+    }
   });
 });

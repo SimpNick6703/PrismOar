@@ -166,13 +166,61 @@ describe("WCAG 2.2 AA contrast tokens (dark and light themes)", () => {
         `${theme.name} .ws-prism-badge.is-detour`,
       ).toBeGreaterThanOrEqual(4.5);
     });
+
+    it(`meets SC 1.4.3 (>= 4.50:1) for --text-placeholder on --bg-panel and --bg-inset in ${theme.name} theme`, () => {
+      const placeholder = requireToken(theme.tokens, "--text-placeholder");
+      const bgPanel = requireToken(theme.tokens, "--bg-panel");
+      const bgInset = requireToken(theme.tokens, "--bg-inset");
+
+      expect(
+        contrastRatio(placeholder, bgPanel),
+        `${theme.name} --text-placeholder on --bg-panel`,
+      ).toBeGreaterThanOrEqual(5.4);
+      expect(
+        contrastRatio(placeholder, bgInset),
+        `${theme.name} --text-placeholder on --bg-inset`,
+      ).toBeGreaterThanOrEqual(5.4);
+    });
+
+    it(`meets SC 1.4.11 (>= 3.00:1) for segmented toggle --border-control and --accent on --bg-elev in ${theme.name} theme`, () => {
+      const borderControl = requireToken(theme.tokens, "--border-control");
+      const accent = requireToken(theme.tokens, "--accent");
+      const accentSoft = requireToken(theme.tokens, "--accent-soft");
+      const bgElev = requireToken(theme.tokens, "--bg-elev");
+      const compositedActiveBg = compositeOver(accentSoft, bgElev);
+
+      expect(
+        contrastRatio(borderControl, bgElev),
+        `${theme.name} .ws-seg --border-control vs --bg-elev`,
+      ).toBeGreaterThanOrEqual(3.0);
+      expect(
+        contrastRatio(accent, bgElev),
+        `${theme.name} .ws-seg-btn.active --accent vs --bg-elev`,
+      ).toBeGreaterThanOrEqual(3.0);
+      expect(
+        contrastRatio(accent, compositedActiveBg),
+        `${theme.name} .ws-seg-btn.active --accent vs composited --accent-soft`,
+      ).toBeGreaterThanOrEqual(3.0);
+    });
   }
 
-  it("uses var(--border-control) for default SVG map node strokes and includes companion focus/heading rules", () => {
+  it("uses var(--border-control) for default SVG map node strokes and includes companion focus/heading/placeholder/seg rules", () => {
     expect(nodeStroke("checkpoint", "upcoming")).toBe("var(--border-control)");
     expect(STYLES_CSS).toContain(".scrollable-region:focus-visible");
     expect(STYLES_CSS).toContain(".panel-head h2");
     expect(STYLES_CSS).toContain(".ws-map-panel .panel-head h2");
     expect(STYLES_CSS).toContain('.ws-pan-svg [data-map-node="true"] rect[role="button"]:focus-visible');
+    expect(STYLES_CSS).toMatch(
+      /input::placeholder,\s*textarea::placeholder\s*\{[^}]*color:\s*var\(--text-placeholder\);[^}]*opacity:\s*1;/,
+    );
+    expect(STYLES_CSS).toMatch(
+      /\.ws-seg\s*\{[^}]*border:\s*1px solid var\(--border-control\);/,
+    );
+    expect(STYLES_CSS).toMatch(
+      /\.ws-seg-btn\s*\{[^}]*border:\s*1px solid transparent;/,
+    );
+    expect(STYLES_CSS).toMatch(
+      /\.ws-seg-btn\.active\s*\{[^}]*border-color:\s*var\(--accent\);[^}]*font-weight:\s*600;/,
+    );
   });
 });
