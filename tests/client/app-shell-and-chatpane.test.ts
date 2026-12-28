@@ -655,4 +655,405 @@ describe("App shell overview hydration, abort cleanup, inline Sign-In, and auth 
       vi.resetModules();
     }
   });
+
+  it("discards out-of-order checkHealth and refreshMe responses, invalidates in-flight refreshMe on View As and logout, and aborts on unmount", async () => {
+    const harness = createHookHarness();
+    const healthDeferreds: Array<ReturnType<typeof createDeferred<Response>>> = [];
+    const healthSignals: Array<AbortSignal | null> = [];
+    const meDeferreds: Array<ReturnType<typeof createDeferred<Response>>> = [];
+    const meSignals: Array<AbortSignal | null> = [];
+
+    const originalFetch = globalThis.fetch;
+    const originalDocument = (globalThis as { document?: unknown }).document;
+    const originalWindow = (globalThis as { window?: unknown }).window;
+
+    (globalThis as { document?: unknown }).document = { cookie: "__Host-csrf=csrf-tok" };
+    (globalThis as { window?: unknown }).window = {
+      location: { href: "/", pathname: "/" },
+      sessionStorage: { getItem: () => null },
+      localStorage: { getItem: () => null },
+    };
+
+    const envelope = (data: unknown, requestId = "req_default") =>
+      new Response(
+        JSON.stringify({
+          success: true,
+          statusCode: 200,
+          responseCode: "OK",
+          message: "ok",
+          requestId,
+          timestamp: new Date().toISOString(),
+          error: null,
+          data,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/health") {
+        const d = createDeferred<Response>();
+        healthDeferreds.push(d);
+        healthSignals.push(init?.signal ?? null);
+        return d.promise;
+      }
+      if (url === "/api/me") {
+        const d = createDeferred<Response>();
+        meDeferreds.push(d);
+        meSignals.push(init?.signal ?? null);
+        return d.promise;
+      }
+      if (url === "/auth/providers") {
+        return envelope([{ id: "discord", displayName: "Discord", iconKey: "discord" }]);
+      }
+      if (url === "/api/admin/view-as" || url === "/auth/logout") {
+        return envelope({ ok: true });
+      }
+      return envelope([]);
+    }) as typeof fetch;
+
+    vi.resetModules();
+    await harness.mockReact();
+
+    try {
+      const { useAppSession } = await import("../../src/client/app/useAppSession.js");
+      const renderSession = () => {
+        harness.beginRender();
+        const res = useAppSession({ route: "diff", onSessionCleared: () => {} });
+        harness.flushEffects();
+        return res;
+      };
+
+      // Initial mount triggers health #1 and me #1.
+      let session = renderSession();
+      expect(healthDeferreds).toHaveLength(1);
+      expect(meDeferreds).toHaveLength(1);
+
+      // Trigger health #2 before health #1 settles; #1 must be aborted and ignored when it resolves later.
+      const health2Promise = session.checkHealth();
+      expect(healthDeferreds).toHaveLength(2);
+      expect(healthSignals[0]?.aborted).toBe(true);
+      expect(healthSignals[1]?.aborted).toBe(false);
+
+      healthDeferreds[1]?.resolve(envelope({ status: "ok" }, "req_health_2"));
+      await health2Promise;
+      healthDeferreds[0]?.resolve(envelope({ status: "ok" }, "req_health_1_stale"));
+      await new Promise((r) => setTimeout(r, 10));
+
+      session = renderSession();
+      expect(session.health.status).toBe("ok");
+      expect(session.health.requestId).toBe("req_health_2");
+
+      // Toggle View As while me #1 is still in flight -> me #1 must be aborted and ignored.
+      const togglePromise = session.handleToggleViewAs("enter");
+      expect(meSignals[0]?.aborted).toBe(true);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(meDeferreds).toHaveLength(2);
+
+      // Resolve me #2 (previewing user), then resolve stale me #1 (admin).
+      meDeferreds[1]?.resolve(
+        envelope({
+          user: { id: "u1", displayName: "Admin", avatarUrl: null },
+          actualRole: "admin",
+          effectiveRole: "user",
+          previewRole: "user",
+          features: { userAuditLogEnabled: true },
+        }),
+      );
+      await togglePromise;
+      meDeferreds[0]?.resolve(
+        envelope({
+          user: { id: "u1", displayName: "Admin", avatarUrl: null },
+          actualRole: "admin",
+          effectiveRole: "admin",
+          previewRole: null,
+          features: { userAuditLogEnabled: true },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+
+      session = renderSession();
+      expect(session.me?.effectiveRole).toBe("user");
+      expect(session.me?.previewRole).toBe("user");
+
+      // Start another refreshMe via handleToggleViewAs("exit"), then logout before it resolves.
+      const toggleExitPromise = session.handleToggleViewAs("exit");
+      await new Promise((r) => setTimeout(r, 10));
+      expect(meDeferreds).toHaveLength(3);
+
+      await session.handleLogout();
+      expect(meSignals[2]?.aborted).toBe(true);
+
+      // Even if me #3 resolves after logout, it must NOT restore `me`.
+      meDeferreds[2]?.resolve(
+        envelope({
+          user: { id: "u1", displayName: "Admin", avatarUrl: null },
+          actualRole: "admin",
+          effectiveRole: "admin",
+          previewRole: null,
+          features: { userAuditLogEnabled: true },
+        }),
+      );
+      await toggleExitPromise;
+      await new Promise((r) => setTimeout(r, 10));
+
+      session = renderSession();
+      expect(session.me).toBeNull();
+
+      // Start a new checkHealth and unmount -> controller must be aborted.
+      const health3Promise = session.checkHealth();
+      expect(healthSignals[2]?.aborted).toBe(false);
+      harness.cleanupAll();
+      expect(healthSignals[2]?.aborted).toBe(true);
+      healthDeferreds[2]?.reject(new DOMException("Aborted", "AbortError"));
+      await health3Promise;
+    } finally {
+      harness.cleanupAll();
+      globalThis.fetch = originalFetch;
+      if (originalDocument === undefined) {
+        delete (globalThis as { document?: unknown }).document;
+      } else {
+        (globalThis as { document?: unknown }).document = originalDocument;
+      }
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      }
+      vi.doUnmock("react");
+      vi.resetModules();
+    }
+  });
+
+  it("clears thread caches and invokes onSessionCleared when refreshMe encounters a non-abort network error", async () => {
+    const harness = createHookHarness();
+    let meCallCount = 0;
+
+    const originalFetch = globalThis.fetch;
+    const originalDocument = (globalThis as { document?: unknown }).document;
+    const originalWindow = (globalThis as { window?: unknown }).window;
+
+    (globalThis as { document?: unknown }).document = { cookie: "__Host-csrf=csrf-tok" };
+    (globalThis as { window?: unknown }).window = {
+      location: { href: "/", pathname: "/" },
+      sessionStorage: { getItem: () => null },
+      localStorage: { getItem: () => null },
+    };
+
+    const envelope = (data: unknown) =>
+      new Response(
+        JSON.stringify({
+          success: true,
+          statusCode: 200,
+          responseCode: "OK",
+          message: "ok",
+          requestId: "req_net_1",
+          timestamp: new Date().toISOString(),
+          error: null,
+          data,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+
+    globalThis.fetch = (async (input: RequestInfo | URL): Promise<Response> => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/health") return envelope({ status: "ok" });
+      if (url === "/auth/providers") return envelope([]);
+      if (url === "/api/admin/view-as") return envelope({ ok: true });
+      if (url === "/api/me") {
+        meCallCount += 1;
+        if (meCallCount === 1) {
+          return envelope({
+            user: { id: "u1", displayName: "Admin", avatarUrl: null },
+            actualRole: "admin",
+            effectiveRole: "admin",
+            previewRole: null,
+            features: { userAuditLogEnabled: true },
+          });
+        }
+        throw new TypeError("Failed to fetch");
+      }
+      return envelope([]);
+    }) as typeof fetch;
+
+    vi.resetModules();
+    await harness.mockReact();
+
+    try {
+      const { useAppSession } = await import("../../src/client/app/useAppSession.js");
+      let sessionClearedCount = 0;
+      const renderSession = () => {
+        harness.beginRender();
+        const res = useAppSession({
+          route: "workspace",
+          onSessionCleared: () => {
+            sessionClearedCount += 1;
+          },
+        });
+        harness.flushEffects();
+        return res;
+      };
+
+      renderSession();
+      await new Promise((r) => setTimeout(r, 15));
+
+      let session = renderSession();
+      expect(session.me?.user.id).toBe("u1");
+      session.handleWorkspaceThreadsLoaded([
+        { id: "t1", title: "Private thread", mode: "learn", lastActivityAt: 1_700_000_000_000 },
+      ]);
+      session = renderSession();
+      expect(session.workspaceThreads).toHaveLength(1);
+      expect(session.recentPaths).toHaveLength(1);
+      expect(sessionClearedCount).toBe(0);
+
+      // Trigger refreshMe via handleToggleViewAs("enter"); /api/me throws a network error.
+      await session.handleToggleViewAs("enter");
+      session = renderSession();
+      expect(session.me).toBeNull();
+      expect(session.recentPaths).toEqual([]);
+      expect(session.recentPathsLoaded).toBe(false);
+      expect(session.workspaceThreads).toEqual([]);
+      expect(session.workspaceThreadsLoaded).toBe(false);
+      expect(sessionClearedCount).toBe(1);
+    } finally {
+      harness.cleanupAll();
+      globalThis.fetch = originalFetch;
+      if (originalDocument === undefined) {
+        delete (globalThis as { document?: unknown }).document;
+      } else {
+        (globalThis as { document?: unknown }).document = originalDocument;
+      }
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      }
+      vi.doUnmock("react");
+      vi.resetModules();
+    }
+  });
+
+  it("retries loadWorkspaceViewModule after rejection, silences preload rejections, and cleans up starter loads and prefetch on unmount", async () => {
+    const harness = createHookHarness();
+    const startersDeferred = createDeferred<
+      Array<{
+        readonly id: string;
+        readonly title: string;
+        readonly mode: "guided_chat";
+        readonly summary: string;
+        readonly initialPrompt: string;
+        readonly milestones: readonly string[];
+      }>
+    >();
+    const cancelledFlags: boolean[] = [];
+    let chunkImportAttempts = 0;
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    vi.resetModules();
+    await harness.mockReact();
+    vi.doMock("../../src/client/components/WorkspaceView.js", () => {
+      chunkImportAttempts += 1;
+      if (chunkImportAttempts === 1) {
+        throw new Error("Chunk load failed");
+      }
+      return { WorkspaceView: () => null };
+    });
+    vi.doMock("../../src/client/components/workspace/workspace-prefetch.js", () => ({
+      createWorkspacePrefetch: () => {
+        const idx = cancelledFlags.length;
+        cancelledFlags.push(false);
+        return {
+          consumeThreads: () => null,
+          consumeModels: () => null,
+          consumeCredits: () => null,
+          consumePreferences: () => null,
+          consumeThreadDetail: () => null,
+          cancel: () => {
+            cancelledFlags[idx] = true;
+          },
+        };
+      },
+    }));
+    vi.doMock("../../src/client/starters.js", () => ({
+      fetchStarterBundles: () => startersDeferred.promise,
+      formatStarterLoadError: (err: unknown) => String(err),
+    }));
+
+    try {
+      const { loadWorkspaceViewModule } = await import(
+        "../../src/client/app/useWorkspaceLaunch.js"
+      );
+
+      // First load fails; cache must be cleared so the second load retries and succeeds.
+      await expect(loadWorkspaceViewModule()).rejects.toThrow();
+      const loadedMod = await loadWorkspaceViewModule();
+      expect(loadedMod).toHaveProperty("WorkspaceView");
+      expect(chunkImportAttempts).toBe(2);
+
+      // Re-test fire-and-forget preload with a failing module import in a fresh module instance.
+      vi.resetModules();
+      await harness.mockReact();
+      let failAlwaysAttempts = 0;
+      vi.doMock("../../src/client/components/WorkspaceView.js", () => {
+        failAlwaysAttempts += 1;
+        throw new Error("Transient preload failure");
+      });
+      const freshLaunchMod = await import("../../src/client/app/useWorkspaceLaunch.js");
+
+      harness.beginRender();
+      const launch = freshLaunchMod.useWorkspaceLaunch({
+        route: "workspace",
+        signedIn: true,
+        workspaceThreadsLoaded: false,
+        navigate: () => {},
+      });
+      harness.flushEffects();
+      launch.ensureWorkspacePrefetch();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(failAlwaysAttempts).toBeGreaterThanOrEqual(1);
+      expect(unhandled).toEqual([]);
+      expect(cancelledFlags).toEqual([false]);
+
+      // Unmount while on workspace: must cancel active prefetch and invalidate pending starter load.
+      harness.cleanupAll();
+      expect(cancelledFlags).toEqual([true]);
+
+      startersDeferred.resolve([
+        {
+          id: "starter-1",
+          title: "Starter 1",
+          mode: "guided_chat",
+          summary: "Summary",
+          initialPrompt: "Prompt",
+          milestones: [],
+        },
+      ]);
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Re-read hook state slot 0 (starters) via a fresh render check? Better: verify starters remained empty.
+      // Because cleanupAll invalidated starterLoadSeqRef, setStarters was never called.
+      harness.beginRender();
+      const afterUnmountState = freshLaunchMod.useWorkspaceLaunch({
+        route: "workspace",
+        signedIn: true,
+        workspaceThreadsLoaded: false,
+        navigate: () => {},
+      });
+      expect(afterUnmountState.starters).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      harness.cleanupAll();
+      vi.doUnmock("react");
+      vi.doUnmock("../../src/client/components/WorkspaceView.js");
+      vi.doUnmock("../../src/client/components/workspace/workspace-prefetch.js");
+      vi.doUnmock("../../src/client/starters.js");
+      vi.resetModules();
+    }
+  });
 });

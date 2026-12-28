@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { formatLocalTime } from "../../shared/format-time.js";
-import { apiFetch, readCookie } from "../api.js";
+import { apiFetch, isAbortError, readCookie } from "../api.js";
 import type { AuthProviderInfo } from "../components/AuthPopover.js";
 import type { RecentPathSummary } from "../components/BlueprintLanding.js";
 import { captureActiveInvokerElement } from "../focus-management.js";
@@ -73,6 +73,10 @@ export function useAppSession({
   const shellInitializedRef = useRef(false);
   const providersLoadedRef = useRef(false);
   const recentThreadsRequestedRef = useRef(false);
+  const healthSeqRef = useRef<number>(0);
+  const healthAbortRef = useRef<AbortController | null>(null);
+  const meSeqRef = useRef<number>(0);
+  const meAbortRef = useRef<AbortController | null>(null);
   const routeRef = useRef<RouteTab>(route);
   routeRef.current = route;
   const meRef = useRef<MePayload | null>(me);
@@ -81,6 +85,23 @@ export function useAppSession({
   onSessionClearedRef.current = onSessionCleared;
   const onInitialWorkspaceAuthRef = useRef(onInitialWorkspaceAuth);
   onInitialWorkspaceAuthRef.current = onInitialWorkspaceAuth;
+
+  const invalidateRefreshMe = useCallback((): void => {
+    meSeqRef.current += 1;
+    meAbortRef.current?.abort();
+    meAbortRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      healthSeqRef.current += 1;
+      healthAbortRef.current?.abort();
+      healthAbortRef.current = null;
+      meSeqRef.current += 1;
+      meAbortRef.current?.abort();
+      meAbortRef.current = null;
+    };
+  }, []);
 
   const resetThreadCaches = useCallback((): void => {
     setRecentPaths([]);
@@ -91,9 +112,18 @@ export function useAppSession({
   }, []);
 
   const checkHealth = useCallback(async (): Promise<void> => {
+    const seq = ++healthSeqRef.current;
+    healthAbortRef.current?.abort();
+    const controller = new AbortController();
+    healthAbortRef.current = controller;
     setHealth((prev) => ({ ...prev, status: "loading" }));
     try {
-      const res = await apiFetch("/api/health", parseHealthPayload);
+      const res = await apiFetch("/api/health", parseHealthPayload, {
+        signal: controller.signal,
+      });
+      if (seq !== healthSeqRef.current || controller.signal.aborted) {
+        return;
+      }
       if (res.envelope !== null) {
         setHealth({
           status: res.ok ? "ok" : "error",
@@ -107,18 +137,38 @@ export function useAppSession({
           checkedAt: formatLocalTime(Date.now()),
         });
       }
-    } catch {
+    } catch (err: unknown) {
+      if (
+        seq !== healthSeqRef.current ||
+        controller.signal.aborted ||
+        isAbortError(err, controller.signal)
+      ) {
+        return;
+      }
       setHealth({
         status: "error",
         requestId: null,
         checkedAt: formatLocalTime(Date.now()),
       });
+    } finally {
+      if (healthAbortRef.current === controller) {
+        healthAbortRef.current = null;
+      }
     }
   }, []);
 
   const refreshMe = useCallback(async (): Promise<MePayload | null> => {
+    const seq = ++meSeqRef.current;
+    meAbortRef.current?.abort();
+    const controller = new AbortController();
+    meAbortRef.current = controller;
     try {
-      const meRes = await apiFetch("/api/me", parseMePayload);
+      const meRes = await apiFetch("/api/me", parseMePayload, {
+        signal: controller.signal,
+      });
+      if (seq !== meSeqRef.current || controller.signal.aborted) {
+        return meRef.current;
+      }
       if (meRes.ok && meRes.envelope?.data !== null && meRes.envelope?.data !== undefined) {
         const activeMe = meRes.envelope.data;
         if (routeRef.current === "workspace" && meRef.current === null) {
@@ -133,10 +183,23 @@ export function useAppSession({
       resetThreadCaches();
       onSessionClearedRef.current();
       return null;
-    } catch {
+    } catch (err: unknown) {
+      if (
+        seq !== meSeqRef.current ||
+        controller.signal.aborted ||
+        isAbortError(err, controller.signal)
+      ) {
+        return meRef.current;
+      }
       meRef.current = null;
       setMe(null);
+      resetThreadCaches();
+      onSessionClearedRef.current();
       return null;
+    } finally {
+      if (meAbortRef.current === controller) {
+        meAbortRef.current = null;
+      }
     }
   }, [resetThreadCaches]);
 
@@ -158,7 +221,7 @@ export function useAppSession({
         setProviders(provRes.envelope.data);
         providersLoadedRef.current = true;
       }
-      if (activeMe === null) {
+      if (activeMe === null && meRef.current === null) {
         resetThreadCaches();
       }
     } catch {
@@ -222,6 +285,7 @@ export function useAppSession({
   }, [route, me, recentPathsLoaded]);
 
   const handleLogout = useCallback(async (): Promise<void> => {
+    invalidateRefreshMe();
     try {
       const csrf = typeof document !== "undefined" ? readCookie("__Host-csrf") : "";
       await fetch("/auth/logout", {
@@ -231,6 +295,7 @@ export function useAppSession({
     } catch {
       // Continue predictable local session reset even when logout network call fails.
     }
+    invalidateRefreshMe();
     onSessionClearedRef.current();
     meRef.current = null;
     setMe(null);
@@ -239,10 +304,11 @@ export function useAppSession({
     if (typeof window !== "undefined") {
       window.location.href = "/";
     }
-  }, [resetThreadCaches]);
+  }, [invalidateRefreshMe, resetThreadCaches]);
 
   const handleToggleViewAs = useCallback(
     async (nextAction: "enter" | "exit"): Promise<void> => {
+      invalidateRefreshMe();
       try {
         const csrf = typeof document !== "undefined" ? readCookie("__Host-csrf") : "";
         const path = nextAction === "enter" ? "/api/admin/view-as" : "/api/admin/view-as/exit";
@@ -257,7 +323,7 @@ export function useAppSession({
         // Ignore transient network errors to avoid unhandled rejections.
       }
     },
-    [refreshMe],
+    [invalidateRefreshMe, refreshMe],
   );
 
   const handleWorkspaceThreadsLoaded = useCallback((loaded: readonly RecentPathSummary[]): void => {
