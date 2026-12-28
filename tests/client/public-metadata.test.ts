@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -15,6 +15,35 @@ describe("public metadata, crawler rules, and legal disclosures", () => {
     expect(html).toMatch(
       /<meta\s+property="og:url"\s+content="https:\/\/prismoar\.simpnick6703\.dpdns\.org"/i,
     );
+    expect(html).toMatch(
+      /<meta\s+property="og:image"\s+content="https:\/\/prismoar\.simpnick6703\.dpdns\.org\/og-preview\.jpg"/i,
+    );
+    expect(html).toMatch(/<meta\s+property="og:image:type"\s+content="image\/jpeg"/i);
+    expect(html).toMatch(/<meta\s+property="og:image:width"\s+content="1200"/i);
+    expect(html).toMatch(/<meta\s+property="og:image:height"\s+content="630"/i);
+    expect(html).toMatch(/<meta\s+property="og:image:alt"\s+content="[^"]+"/i);
+    expect(html).toMatch(
+      /<meta\s+property="og:video"\s+content="https:\/\/prismoar\.simpnick6703\.dpdns\.org\/demo\/prismoar-demo\.mp4"/i,
+    );
+    expect(html).toMatch(
+      /<meta\s+property="og:video:secure_url"\s+content="https:\/\/prismoar\.simpnick6703\.dpdns\.org\/demo\/prismoar-demo\.mp4"/i,
+    );
+    expect(html).toMatch(/<meta\s+property="og:video:type"\s+content="video\/mp4"/i);
+    expect(html).toMatch(/<meta\s+property="og:video:width"\s+content="1920"/i);
+    expect(html).toMatch(/<meta\s+property="og:video:height"\s+content="1080"/i);
+    expect(html).toMatch(/<meta\s+name="twitter:card"\s+content="summary_large_image"/i);
+    expect(html).toMatch(/<meta\s+name="twitter:title"\s+content="PrismOar"/i);
+    expect(html).toMatch(/<meta\s+name="twitter:description"\s+content="[^"]+"/i);
+    expect(html).toMatch(
+      /<meta\s+name="twitter:image"\s+content="https:\/\/prismoar\.simpnick6703\.dpdns\.org\/og-preview\.jpg"/i,
+    );
+
+    const posterPath = resolve(ROOT, "public/og-preview.jpg");
+    const videoPath = resolve(ROOT, "public/demo/prismoar-demo.mp4");
+    expect(existsSync(posterPath)).toBe(true);
+    expect(existsSync(videoPath)).toBe(true);
+    // Cloudflare Workers Static Assets enforces a 25 MiB per-file ceiling.
+    expect(statSync(videoPath).size).toBeLessThan(25 * 1024 * 1024);
   });
 
   it("public/llms.md lists public routes, canonical URLs, and every starter bundle on disk", () => {
