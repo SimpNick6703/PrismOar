@@ -11,6 +11,7 @@ import {
   extractLowerExtension,
   isSupportedDocIntelLanguage,
   isSupportedTtsLanguage,
+  isValidDocIntelJobId,
   validateDocUpload,
 } from "../../src/shared/doc-intel.js";
 
@@ -141,5 +142,29 @@ describe("Document Intelligence magic-byte and limit checks", () => {
     });
     expect(empty.ok).toBe(false);
     if (!empty.ok) expect(empty.status).toBe(400);
+  });
+
+  it("validates Document Intelligence job IDs against length, charset, path traversal, and control chars", () => {
+    expect(isValidDocIntelJobId("ab12_3-4")).toBe(true);
+    expect(isValidDocIntelJobId("a".repeat(128))).toBe(true);
+
+    expect(isValidDocIntelJobId("")).toBe(false);
+    expect(isValidDocIntelJobId("ab12345")).toBe(false);
+    expect(isValidDocIntelJobId("a".repeat(129))).toBe(false);
+
+    for (const unsafeId of [
+      "../etc/passwd",
+      "job_1234/../other",
+      "job/12345678",
+      "job\\12345678",
+      "job_1234\n",
+      "job_1234\r\n",
+      "job_1234\x00",
+      "job_1234\t56",
+      "job 123456",
+      "job.123456",
+    ]) {
+      expect(isValidDocIntelJobId(unsafeId), `expected "${unsafeId}" to be rejected`).toBe(false);
+    }
   });
 });

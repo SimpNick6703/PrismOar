@@ -93,5 +93,13 @@ export function utcDateKey(nowMs: number): string {
   if (!isValidEpochMs(nowMs)) {
     return "1970-01-01";
   }
-  return new Date(nowMs).toISOString().slice(0, 10);
+  const date = new Date(nowMs);
+  const year = date.getUTCFullYear();
+  if (year < 0 || year > 9999) {
+    return "1970-01-01";
+  }
+  const yyyy = String(year).padStart(4, "0");
+  const mm = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(date.getUTCDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
 }

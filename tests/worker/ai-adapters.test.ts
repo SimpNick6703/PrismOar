@@ -14,7 +14,6 @@ import {
 } from "../../src/worker/providers/ai/sarvam-prism.js";
 import {
   decodeBase64Audio,
-  decodeBase64WithLookupTable,
   synthesizeSpeech,
 } from "../../src/worker/providers/ai/bulbul.js";
 
@@ -610,7 +609,7 @@ describe("bulbul TTS adapter", () => {
     ).rejects.toThrow("Unsupported audio content type");
   });
 
-  it("validates audio magic bytes in decodeBase64Audio, matches lookup-table fallback, and rejects oversized Bulbul responses", async () => {
+  it("validates audio magic bytes in decodeBase64Audio and rejects oversized Bulbul responses", async () => {
     const wavBytes = new Uint8Array([
       0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74,
     ]);
@@ -630,7 +629,6 @@ describe("bulbul TTS adapter", () => {
       const decoded = decodeBase64Audio(b64);
       expect(decoded.contentType).toBe(sample.mime);
       expect(new Uint8Array(decoded.bytes)).toEqual(sample.bytes);
-      expect(decodeBase64WithLookupTable(b64)).toEqual(sample.bytes);
     }
 
     // Truncated 8-byte RIFF header without WAVE must be rejected
@@ -679,16 +677,19 @@ describe("bulbul TTS adapter", () => {
     ).rejects.toThrow(/exceeds/i);
   });
 
-  it("enforces strict RFC 4648 base64 validation in decodeBase64WithLookupTable", () => {
+  it("enforces strict RFC 4648 base64 validation in decodeBase64Audio via Uint8Array.fromBase64", () => {
     const invalidInputs = ["===", "==", "AA=", "AAAA!=", "====", "A", "AAAAA", "AAAA!", "AA!=", "A==="];
     for (const bad of invalidInputs) {
-      expect(() => decodeBase64WithLookupTable(bad), `expected "${bad}" to throw`).toThrow(
+      expect(() => decodeBase64Audio(bad), `expected "${bad}" to throw`).toThrow(
         /invalid base64/i,
       );
     }
-    expect(Array.from(decodeBase64WithLookupTable("AA=="))).toEqual([0]);
-    expect(Array.from(decodeBase64WithLookupTable("AA"))).toEqual([0]);
-    expect(Array.from(decodeBase64WithLookupTable("AAA="))).toEqual([0, 0]);
-    expect(Array.from(decodeBase64WithLookupTable("AAA"))).toEqual([0, 0]);
+
+    const mp3Sync = new Uint8Array([0xff, 0xfb]);
+    const padded = Buffer.from(mp3Sync).toString("base64");
+    const unpadded = padded.replace(/=+$/, "");
+    expect(decodeBase64Audio(padded).contentType).toBe("audio/mpeg");
+    expect(new Uint8Array(decodeBase64Audio(unpadded).bytes)).toEqual(mp3Sync);
+    expect(decodeBase64Audio(`data:audio/mpeg;base64,${padded}`).contentType).toBe("audio/mpeg");
   });
 });
