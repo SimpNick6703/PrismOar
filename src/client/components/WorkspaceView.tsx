@@ -17,6 +17,7 @@ import { StarterNotesPanel } from "./workspace/StarterNotesPanel.js";
 import { ThreadSidebar } from "./workspace/ThreadSidebar.js";
 import { useGitSnapshot } from "./workspace/useGitSnapshot.js";
 import { useThreadActions } from "./workspace/useThreadActions.js";
+import { PENDING_THREAD_LOCK_KEY } from "./workspace/useTurnSubmission.js";
 import {
   buildLaunchTopicMessage,
   buildNewThreadMessage,
@@ -385,7 +386,7 @@ export function WorkspaceView({
               signedIn={signedIn}
               onSignInClick={onSignInClick}
               messages={messages}
-              sending={actions.sending}
+              sending={actions.sendingThreadIds.has(activeThreadId ?? PENDING_THREAD_LOCK_KEY)}
               streamingMessageId={actions.streamingMessageId}
               streamStatusMessage={actions.streamStatusMessage}
               prefillRequest={prefillRequest}

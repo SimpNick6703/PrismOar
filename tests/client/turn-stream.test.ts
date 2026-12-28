@@ -239,6 +239,90 @@ describe("streamWorkspaceTurn", () => {
       expect(jsonOkRes.data.assistantMessage.contentText).toBe("Fallback body");
     }
   });
+
+  it("forwards AbortSignal to fetchImpl and returns kind=aborted when pre-aborted or aborted during fetch", async () => {
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const fetchShouldNotRun = vi.fn<typeof fetch>();
+    const preResult = await streamWorkspaceTurn(
+      "thr_1",
+      samplePayload,
+      { onDelta: () => {} },
+      fetchShouldNotRun,
+      preAborted.signal,
+    );
+    expect(preResult).toEqual({ kind: "aborted", requestId: null });
+    expect(fetchShouldNotRun).not.toHaveBeenCalled();
+
+    const fetchController = new AbortController();
+    let capturedSignal: AbortSignal | null | undefined;
+    const abortingFetch = vi.fn<typeof fetch>(async (_input, init) => {
+      capturedSignal = init?.signal;
+      fetchController.abort();
+      throw new DOMException("The operation was aborted.", "AbortError");
+    });
+    const fetchAbortResult = await streamWorkspaceTurn(
+      "thr_1",
+      samplePayload,
+      { onDelta: () => {} },
+      abortingFetch,
+      fetchController.signal,
+    );
+    expect(capturedSignal).toBe(fetchController.signal);
+    expect(fetchAbortResult).toEqual({ kind: "aborted", requestId: null });
+  });
+
+  it("cancels the stream reader and returns kind=aborted with requestId on mid-stream abort", async () => {
+    const controller = new AbortController();
+    let streamCancelled = false;
+    let streamControllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
+
+    const controllableStream = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        streamControllerRef = ctrl;
+        ctrl.enqueue(
+          new TextEncoder().encode(
+            'event: start\ndata: {"requestId":"req-mid","threadId":"thr_1","userMessageId":"u1","assistantMessageId":"a1","model":"sarvam-105b"}\n\n' +
+              'event: delta\ndata: {"text":"Part 1"}\n\n',
+          ),
+        );
+      },
+      cancel() {
+        streamCancelled = true;
+      },
+    });
+
+    const deltas: string[] = [];
+    const resultPromise = streamWorkspaceTurn(
+      "thr_1",
+      samplePayload,
+      {
+        onDelta: (delta) => {
+          deltas.push(delta);
+          if (delta === "Part 1") {
+            controller.abort();
+          }
+        },
+      },
+      vi.fn<typeof fetch>(
+        async () =>
+          new Response(controllableStream, {
+            status: 200,
+            headers: {
+              "Content-Type": "text/event-stream",
+              "X-Request-Id": "req-mid",
+            },
+          }),
+      ),
+      controller.signal,
+    );
+
+    const result = await resultPromise;
+    expect(streamControllerRef).not.toBeNull();
+    expect(streamCancelled).toBe(true);
+    expect(deltas).toEqual(["Part 1"]);
+    expect(result).toEqual({ kind: "aborted", requestId: "req-mid" });
+  });
 });
 
 describe("ScrollableRegion ariaBusy forwarding", () => {
