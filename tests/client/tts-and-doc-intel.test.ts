@@ -89,6 +89,23 @@ describe("tts-prefs storage helpers", () => {
     localStorage.setItem(TTS_PREFS_STORAGE_KEY, JSON.stringify(["unexpected"]));
     expect(getTtsPreferences()).toEqual(DEFAULT_TTS_PREFERENCES);
 
+    for (const nonRecord of [null, 42, "bulbul:v3", true]) {
+      localStorage.setItem(TTS_PREFS_STORAGE_KEY, JSON.stringify(nonRecord));
+      expect(getTtsPreferences()).toEqual(DEFAULT_TTS_PREFERENCES);
+    }
+
+    localStorage.setItem(
+      TTS_PREFS_STORAGE_KEY,
+      JSON.stringify({
+        model: "unknown-model",
+        voice: 123,
+        language: null,
+        mode: "invalid-mode",
+        pace: "fast",
+      }),
+    );
+    expect(getTtsPreferences()).toEqual(DEFAULT_TTS_PREFERENCES);
+
     localStorage.setItem(
       TTS_PREFS_STORAGE_KEY,
       JSON.stringify({
