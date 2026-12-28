@@ -13,11 +13,11 @@ import {
   type AppVariables,
 } from "../../http-utils.js";
 import { DEFAULT_TTS_BASE_URL, synthesizeSpeech } from "../../providers/ai/bulbul.js";
-import { resolveAiCredentials } from "./ai-credentials.js";
 import {
   acquireHostedCreditReservation,
   estimateTtsInr,
   releaseHostedCreditReservation,
+  runHostedPreflight,
   settleHostedCreditReservation,
   type HostedCreditReservation,
 } from "./hosted-credits.js";
@@ -144,26 +144,17 @@ export function registerWorkspaceTtsRoute(
     }
 
     const now = Date.now();
-    const sessionKey = c.req.header("X-Sarvam-Key") ?? null;
-    const creds = await resolveAiCredentials(
-      auth.db,
-      c.env,
-      auth.session.userId,
-      sessionKey,
-      now,
-    );
-    if (creds === null) {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 503,
-          responseCode: "AI_PROVIDER_UNCONFIGURED",
-          message: "No hosted or BYOK API key is configured for speech synthesis.",
-          retryable: false,
-        }),
-      );
+    const preflight = await runHostedPreflight(auth.db, c.env, {
+      requestId,
+      userId: auth.session.userId,
+      sessionApiKey: c.req.header("X-Sarvam-Key") ?? null,
+      nowMs: now,
+      unconfiguredMessage: "No hosted or BYOK API key is configured for speech synthesis.",
+    });
+    if (!preflight.ok) {
+      return preflight.response;
     }
+    const { creds, policy } = preflight;
 
     let reservation: HostedCreditReservation | null = null;
     if (creds.source === "hosted") {
@@ -173,6 +164,7 @@ export function registerWorkspaceTtsRoute(
         userId: auth.session.userId,
         estimatedInr,
         nowMs: now,
+        ...(policy !== null ? { policy } : {}),
       });
       if (!reserveRes.ok) {
         return reserveRes.response;

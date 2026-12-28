@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DOC_INTEL_LIMITS } from "../../src/shared/doc-intel.js";
-import { sha256Hex } from "../../src/worker/crypto.js";
+import { encryptWithAad, sha256Hex } from "../../src/worker/crypto.js";
 import type { AppEnv } from "../../src/worker/env.js";
+import * as httpUtils from "../../src/worker/http-utils.js";
 import worker from "../../src/worker/index.js";
 import { expireTransientRecords } from "../../src/worker/maintenance.js";
 import { createSqliteD1Harness, type SqliteD1Harness } from "./helpers/sqlite-d1.js";
@@ -417,6 +418,15 @@ describe("Document AI Worker routes", () => {
       expect(((await exhaustedPost.json()) as { responseCode: string }).responseCode).toBe(
         "DAILY_CREDIT_LIMIT_REACHED",
       );
+      const exhaustedBal = harness.sqlite
+        .prepare(`SELECT spent_inr, reserved_inr FROM credit_balances WHERE user_id = ?`)
+        .get("usr_doc") as { spent_inr: number; reserved_inr: number };
+      expect(exhaustedBal.spent_inr).toBe(10);
+      expect(exhaustedBal.reserved_inr).toBe(0);
+      const orphanRes = harness.sqlite
+        .prepare(`SELECT COUNT(*) AS cnt FROM credit_reservations WHERE user_id = ?`)
+        .get("usr_doc") as { cnt: number };
+      expect(orphanRes.cnt).toBe(0);
       expect(fetchMock).not.toHaveBeenCalled();
 
       // 4. BYOK session key bypasses disabled/exhausted hosted credits on both POST and GET
@@ -890,7 +900,7 @@ describe("Document AI Worker routes", () => {
     }
   });
 
-  it("executes 7 D1 RPCs on hosted POST /api/doc-intel/jobs and rolls back reserved_inr atomically on forced batch failure", async () => {
+  it("executes 5 D1 RPCs on hosted POST /api/doc-intel/jobs and rolls back reserved_inr atomically on forced batch failure", async () => {
     const harness = createSqliteD1Harness();
     let d1RpcCount = 0;
     const rawStmtMap = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
@@ -974,7 +984,7 @@ describe("Document AI Worker routes", () => {
         env,
       );
       expect(submitRes.status).toBe(202);
-      expect(d1RpcCount).toBe(7);
+      expect(d1RpcCount).toBe(5);
 
       // Force failure on credit_reservations INSERT and verify zero reserved_inr leak.
       harness.sqlite.exec(`
@@ -1161,6 +1171,317 @@ describe("Document AI Worker routes", () => {
       const body = (await res.json()) as { responseCode: string };
       expect(body.responseCode).toBe("HOSTED_CREDITS_DISABLED");
       expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("batches doc-intel preflight reads, skips user_preferences on explicit provider, enforces BYOK/hosted parity, and streams multipart without readBoundedBytes", async () => {
+    const harness = createSqliteD1Harness();
+    const TEST_ENC_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let d1RpcCount = 0;
+    const executedSql: string[] = [];
+    const rawStmtMap = new WeakMap<D1PreparedStatement, { raw: D1PreparedStatement; sql: string }>();
+    const wrapStmt = (stmt: D1PreparedStatement, sql: string): D1PreparedStatement => {
+      const wrapped: D1PreparedStatement = {
+        bind(...values: unknown[]): D1PreparedStatement {
+          return wrapStmt(stmt.bind(...values), sql);
+        },
+        async first<T = unknown>(colName?: string): Promise<T | null> {
+          d1RpcCount += 1;
+          executedSql.push(sql);
+          return colName !== undefined ? stmt.first<T>(colName) : stmt.first<T>();
+        },
+        async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+          d1RpcCount += 1;
+          executedSql.push(sql);
+          return stmt.run<T>();
+        },
+        async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+          d1RpcCount += 1;
+          executedSql.push(sql);
+          return stmt.all<T>();
+        },
+        raw: (async (options?: { columnNames?: boolean }): Promise<unknown[]> => {
+          d1RpcCount += 1;
+          executedSql.push(sql);
+          return options?.columnNames
+            ? stmt.raw({ columnNames: true })
+            : stmt.raw({ columnNames: false });
+        }) as D1PreparedStatement["raw"],
+      };
+      rawStmtMap.set(wrapped, { raw: stmt, sql });
+      return wrapped;
+    };
+
+    const countingDb: D1Database = {
+      prepare(query: string): D1PreparedStatement {
+        return wrapStmt(harness.db.prepare(query), query);
+      },
+      async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+        d1RpcCount += 1;
+        return harness.db.batch<T>(
+          statements.map((s) => {
+            const entry = rawStmtMap.get(s);
+            if (entry !== undefined) {
+              executedSql.push(entry.sql);
+              return entry.raw;
+            }
+            return s;
+          }),
+        );
+      },
+      async exec(query: string): Promise<D1ExecResult> {
+        d1RpcCount += 1;
+        executedSql.push(query);
+        return harness.db.exec(query);
+      },
+      withSession(): D1DatabaseSession {
+        return harness.db.withSession();
+      },
+      async dump(): Promise<ArrayBuffer> {
+        return harness.db.dump();
+      },
+    };
+
+    const resetCounters = (): void => {
+      d1RpcCount = 0;
+      executedSql.length = 0;
+    };
+
+    try {
+      await seedUserSession(harness);
+      const env: AppEnv = {
+        DB: countingDb,
+        APP_ORIGIN: ORIGIN,
+        SARVAM_API_KEY: "sk_hosted_secret_9876",
+        CREDENTIAL_ENCRYPTION_KEY: TEST_ENC_KEY,
+      };
+      const baseHeaders = {
+        Cookie: `__Host-session=${SESSION_TOKEN}; __Host-csrf=${CSRF_TOKEN}`,
+        Origin: ORIGIN,
+        "X-CSRF-Token": CSRF_TOKEN,
+      };
+
+      const readBoundedBytesSpy = vi.spyOn(httpUtils, "readBoundedBytes");
+
+      let nextSarvamJobId = "sarvam_batch_0001";
+      let seenSarvamKey = "";
+      globalThis.fetch = vi.fn<typeof fetch>(async (url, init) => {
+        const target = String(url);
+        seenSarvamKey = new Headers(init?.headers).get("api-subscription-key") ?? "";
+        if (target.endsWith("/parse")) {
+          return new Response(JSON.stringify({ job_id: nextSarvamJobId, status: "pending" }), {
+            status: 202,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (target.endsWith("/status")) {
+          return new Response(
+            JSON.stringify({ job_id: nextSarvamJobId, status: "completed" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (target.includes("cognitiveservices.azure.com")) {
+          if (init?.method === "POST") {
+            return new Response(null, {
+              status: 202,
+              headers: {
+                "Operation-Location":
+                  "https://contoso.cognitiveservices.azure.com/documentintelligence/documentModels/prebuilt-layout/analyzeResults/azure_pref_job_1?api-version=2024-11-30",
+              },
+            });
+          }
+          return new Response(
+            JSON.stringify({ status: "succeeded", analyzeResult: { content: "Azure Pref Content" } }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ markdown: "Batched Markdown" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      });
+
+      // 1. Hosted POST with explicit provider=sarvam skips user_preferences, uses 5 total D1 RPCs,
+      // and streams multipart directly without calling readBoundedBytes.
+      resetCounters();
+      const explicitForm = new FormData();
+      explicitForm.append("file", new File([PDF_BYTES], "explicit.pdf", { type: "application/pdf" }));
+      explicitForm.append("provider", "sarvam");
+      const explicitPost = await callWorker(
+        "/api/doc-intel/jobs",
+        { method: "POST", headers: baseHeaders, body: explicitForm },
+        env,
+      );
+      expect(explicitPost.status).toBe(202);
+      expect(d1RpcCount).toBe(5);
+      expect(executedSql.some((sql) => sql.includes("user_preferences"))).toBe(false);
+      expect(readBoundedBytesSpy).not.toHaveBeenCalled();
+
+      // 2. Hosted GET with explicit provider=sarvam uses exactly 2 D1 RPCs (session + 1 batch)
+      // and 0 user_preferences reads.
+      resetCounters();
+      const explicitPoll = await callWorker(
+        "/api/doc-intel/jobs/sarvam_batch_0001?provider=sarvam",
+        { method: "GET", headers: { Cookie: `__Host-session=${SESSION_TOKEN}` } },
+        env,
+      );
+      expect(explicitPoll.status).toBe(200);
+      expect(d1RpcCount).toBe(2);
+      expect(executedSql.some((sql) => sql.includes("user_preferences"))).toBe(false);
+
+      // 3. Invalid provider on POST and GET returns 400 INVALID_PROVIDER with 0 user_preferences reads.
+      resetCounters();
+      const badPostForm = new FormData();
+      badPostForm.append("file", new File([PDF_BYTES], "bad.pdf", { type: "application/pdf" }));
+      badPostForm.append("provider", "invalid_prov");
+      const badPost = await callWorker(
+        "/api/doc-intel/jobs",
+        { method: "POST", headers: baseHeaders, body: badPostForm },
+        env,
+      );
+      expect(badPost.status).toBe(400);
+      expect(d1RpcCount).toBe(1);
+      expect(executedSql.some((sql) => sql.includes("user_preferences"))).toBe(false);
+
+      resetCounters();
+      const badGet = await callWorker(
+        "/api/doc-intel/jobs/sarvam_batch_0001?provider=invalid_prov",
+        { method: "GET", headers: { Cookie: `__Host-session=${SESSION_TOKEN}` } },
+        env,
+      );
+      expect(badGet.status).toBe(400);
+      expect(d1RpcCount).toBe(1);
+      expect(executedSql.some((sql) => sql.includes("user_preferences"))).toBe(false);
+
+      // 4. Omitted provider on GET batches user_preferences + doc_intel_jobs + auth in 2 total D1 RPCs.
+      resetCounters();
+      const omittedPoll = await callWorker(
+        "/api/doc-intel/jobs/sarvam_batch_0001",
+        { method: "GET", headers: { Cookie: `__Host-session=${SESSION_TOKEN}` } },
+        env,
+      );
+      expect(omittedPoll.status).toBe(200);
+      expect(d1RpcCount).toBe(2);
+      expect(executedSql.some((sql) => sql.includes("user_preferences"))).toBe(true);
+
+      // 5. Omitted provider with user_preferences.doc_intel_provider = 'azure' routes POST and GET to Azure.
+      harness.sqlite
+        .prepare(
+          `INSERT INTO user_preferences (user_id, doc_intel_provider, updated_at)
+           VALUES (?, 'azure', ?)
+           ON CONFLICT(user_id) DO UPDATE SET doc_intel_provider = 'azure'`,
+        )
+        .run("usr_doc", Date.now());
+      const azureHeaders = {
+        "X-Azure-Doc-Endpoint": "https://contoso.cognitiveservices.azure.com",
+        "X-Azure-Doc-Key": "azure_secret_key_12345",
+      };
+      resetCounters();
+      const omittedAzureForm = new FormData();
+      omittedAzureForm.append("file", new File([PDF_BYTES], "az.pdf", { type: "application/pdf" }));
+      const omittedAzurePost = await callWorker(
+        "/api/doc-intel/jobs",
+        { method: "POST", headers: { ...baseHeaders, ...azureHeaders }, body: omittedAzureForm },
+        env,
+      );
+      expect(omittedAzurePost.status).toBe(202);
+      expect(d1RpcCount).toBe(3); // session + preflight batch + recordDocIntelJobOwnership
+
+      resetCounters();
+      const omittedAzurePoll = await callWorker(
+        "/api/doc-intel/jobs/azure_pref_job_1",
+        { method: "GET", headers: { Cookie: `__Host-session=${SESSION_TOKEN}`, ...azureHeaders } },
+        env,
+      );
+      expect(omittedAzurePoll.status).toBe(200);
+      expect(d1RpcCount).toBe(2);
+
+      // 6. Explicit azure GET queries only doc_intel_jobs (0 user_preferences, 0 byok_credentials, 0 app_settings).
+      resetCounters();
+      const explicitAzurePoll = await callWorker(
+        "/api/doc-intel/jobs/azure_pref_job_1?provider=azure",
+        { method: "GET", headers: { Cookie: `__Host-session=${SESSION_TOKEN}`, ...azureHeaders } },
+        env,
+      );
+      expect(explicitAzurePoll.status).toBe(200);
+      expect(d1RpcCount).toBe(2);
+      expect(executedSql.some((sql) => sql.includes("user_preferences"))).toBe(false);
+      expect(executedSql.some((sql) => sql.includes("byok_credentials"))).toBe(false);
+      expect(executedSql.some((sql) => sql.includes("app_settings"))).toBe(false);
+
+      // 7. Explicit sarvam with byok_session skips byok_credentials and app_settings on both POST and GET.
+      nextSarvamJobId = "sarvam_byok_sess_1";
+      resetCounters();
+      const sessionByokForm = new FormData();
+      sessionByokForm.append("file", new File([PDF_BYTES], "byok.pdf", { type: "application/pdf" }));
+      sessionByokForm.append("provider", "sarvam");
+      const sessionByokPost = await callWorker(
+        "/api/doc-intel/jobs",
+        {
+          method: "POST",
+          headers: { ...baseHeaders, "X-Sarvam-Key": "byok_session_doc_key" },
+          body: sessionByokForm,
+        },
+        env,
+      );
+      expect(sessionByokPost.status).toBe(202);
+      expect(d1RpcCount).toBe(2); // session + recordDocIntelJobOwnership
+      expect(executedSql.some((sql) => sql.includes("byok_credentials"))).toBe(false);
+      expect(executedSql.some((sql) => sql.includes("app_settings"))).toBe(false);
+
+      resetCounters();
+      const sessionByokPoll = await callWorker(
+        "/api/doc-intel/jobs/sarvam_byok_sess_1?provider=sarvam",
+        {
+          method: "GET",
+          headers: {
+            Cookie: `__Host-session=${SESSION_TOKEN}`,
+            "X-Sarvam-Key": "byok_session_doc_key",
+          },
+        },
+        env,
+      );
+      expect(sessionByokPoll.status).toBe(200);
+      expect(d1RpcCount).toBe(2);
+      expect(executedSql.some((sql) => sql.includes("byok_credentials"))).toBe(false);
+      expect(executedSql.some((sql) => sql.includes("app_settings"))).toBe(false);
+
+      // 8. Saved BYOK decrypts with AAD and bypasses disabled hosted credits on POST and GET.
+      seedCreditPolicy(harness, 0, "2020-01-01T00:00:00Z");
+      const encrypted = await encryptWithAad("byok_saved_doc_key_99", TEST_ENC_KEY, "usr_doc");
+      const now = Date.now();
+      harness.sqlite
+        .prepare(
+          `INSERT INTO byok_credentials (user_id, ciphertext, iv, key_version, plan_tier, max_output_tokens, preferred_model, expires_at, updated_at)
+           VALUES (?, ?, ?, 'v1', 'payg', 4096, 'sarvam-105b', ?, ?)`,
+        )
+        .run("usr_doc", encrypted.ciphertext, encrypted.iv, now + 86_400_000, now);
+
+      nextSarvamJobId = "sarvam_byok_saved_1";
+      resetCounters();
+      const savedByokForm = new FormData();
+      savedByokForm.append("file", new File([PDF_BYTES], "saved.pdf", { type: "application/pdf" }));
+      savedByokForm.append("provider", "sarvam");
+      const savedByokPost = await callWorker(
+        "/api/doc-intel/jobs",
+        { method: "POST", headers: baseHeaders, body: savedByokForm },
+        env,
+      );
+      expect(savedByokPost.status).toBe(202);
+      expect(seenSarvamKey).toBe("byok_saved_doc_key_99");
+      expect(d1RpcCount).toBe(3); // session + preflight batch + recordDocIntelJobOwnership
+
+      resetCounters();
+      const savedByokPoll = await callWorker(
+        "/api/doc-intel/jobs/sarvam_byok_saved_1?provider=sarvam",
+        { method: "GET", headers: { Cookie: `__Host-session=${SESSION_TOKEN}` } },
+        env,
+      );
+      expect(savedByokPoll.status).toBe(200);
+      expect(seenSarvamKey).toBe("byok_saved_doc_key_99");
+      expect(d1RpcCount).toBe(2);
     } finally {
       harness.close();
     }

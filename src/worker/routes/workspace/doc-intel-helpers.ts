@@ -1,10 +1,65 @@
 import { errorEnvelope } from "../../../shared/api-envelope.js";
 import type { DocIntelProviderId } from "../../../shared/doc-intel.js";
+import { isNullableString, parseRecord } from "../../../shared/runtime-guards.js";
 import { jsonResponse, setDebugInfo, type AppContext } from "../../http-utils.js";
 import { assertSafeHttpsUrl } from "../../security.js";
 
 export const DOC_INTEL_JOB_TTL_MS = 2 * 60 * 60 * 1000;
 export const AZURE_CREDENTIAL_SOURCE = "azure_byok";
+
+export type ExplicitProviderParseResult =
+  | { readonly ok: true; readonly provider: DocIntelProviderId | null }
+  | { readonly ok: false };
+
+/**
+ * Parses an explicit provider parameter without querying user_preferences.
+ * Returns { ok: true, provider: null } when omitted or blank, and { ok: false } when invalid.
+ */
+export function parseExplicitProviderParam(raw: string | undefined): ExplicitProviderParseResult {
+  if (raw === undefined) {
+    return { ok: true, provider: null };
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized.length === 0) {
+    return { ok: true, provider: null };
+  }
+  if (normalized === "azure") {
+    return { ok: true, provider: "azure" };
+  }
+  if (normalized === "sarvam") {
+    return { ok: true, provider: "sarvam" };
+  }
+  return { ok: false };
+}
+
+export interface UserPreferredDocProviderRow {
+  readonly doc_intel_provider: string | null;
+}
+
+export function parseUserPreferredDocProviderRow(
+  value: unknown,
+): UserPreferredDocProviderRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const provider = rec["doc_intel_provider"];
+  if (!isNullableString(provider)) return null;
+  return { doc_intel_provider: provider };
+}
+
+export function buildUserPreferredDocProviderStatement(
+  db: D1Database,
+  userId: string,
+): D1PreparedStatement {
+  return db
+    .prepare(`SELECT doc_intel_provider FROM user_preferences WHERE user_id = ?1 LIMIT 1`)
+    .bind(userId);
+}
+
+export function resolvePreferredDocProvider(
+  row: UserPreferredDocProviderRow | null | undefined,
+): DocIntelProviderId {
+  return row?.doc_intel_provider === "azure" ? "azure" : "sarvam";
+}
 
 export async function recordDocIntelJobOwnership(
   db: D1Database,

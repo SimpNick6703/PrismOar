@@ -1,8 +1,18 @@
 import { errorEnvelope } from "../../../shared/api-envelope.js";
 import { utcDateKey } from "../../../shared/format-time.js";
 import { evaluateCreditPolicy, type CreditPolicy } from "../../credits.js";
+import { readBatchRows } from "../../d1-rows.js";
+import type { AppEnv } from "../../env.js";
 import { jsonResponse } from "../../http-utils.js";
-import { getCreditPolicy } from "../../settings-store.js";
+import { getCreditPolicy, parseCreditPolicyRows } from "../../settings-store.js";
+import {
+  buildSavedByokStatement,
+  normalizeSessionApiKey,
+  parseAppSettingRow,
+  parseSavedByokRow,
+  resolveAiCredentialsFromSavedRow,
+  type ResolvedAiCreds,
+} from "./ai-credentials.js";
 import { buildSettleReservationStatements } from "./turn-credits.js";
 
 const DEFAULT_RESERVATION_TTL_MS = 120_000;
@@ -16,6 +26,14 @@ export interface HostedCreditReservation {
 
 export type HostedCreditPolicyResult =
   | { readonly ok: true; readonly policy: CreditPolicy }
+  | { readonly ok: false; readonly response: Response };
+
+export type HostedPreflightResult =
+  | {
+      readonly ok: true;
+      readonly creds: ResolvedAiCreds;
+      readonly policy: CreditPolicy | null;
+    }
   | { readonly ok: false; readonly response: Response };
 
 export type AcquireHostedCreditResult =
@@ -40,14 +58,26 @@ export function estimateDocIntelInr(fileSizeBytes: number): number {
 }
 
 /**
- * Evaluates the dynamic D1 hosted credit policy and returns HTTP 402 when disabled or expired.
+ * Builds the bounded D1 statement to fetch hosted credit policy rows from app_settings.
  */
-export async function checkHostedCreditPolicy(
-  db: D1Database,
+export function buildCreditPolicyStatement(db: D1Database): D1PreparedStatement {
+  return db
+    .prepare(
+      `SELECT key, value_json
+       FROM app_settings
+       WHERE key IN (?1, ?2)
+       LIMIT 2`,
+    )
+    .bind("credits.daily_limit_inr", "credits.expires_at");
+}
+
+/**
+ * Evaluates a pre-fetched CreditPolicy in memory and returns HTTP 402 when disabled or expired.
+ */
+export function evaluateHostedCreditPolicy(
+  policy: CreditPolicy,
   requestId: string,
-  nowMs = Date.now(),
-): Promise<HostedCreditPolicyResult> {
-  const policy = await getCreditPolicy(db, nowMs);
+): HostedCreditPolicyResult {
   const check = evaluateCreditPolicy(policy);
   if (!check.allowed) {
     return {
@@ -68,6 +98,117 @@ export async function checkHostedCreditPolicy(
 }
 
 /**
+ * Evaluates the dynamic D1 hosted credit policy and returns HTTP 402 when disabled or expired.
+ */
+export async function checkHostedCreditPolicy(
+  db: D1Database,
+  requestId: string,
+  nowMs = Date.now(),
+): Promise<HostedCreditPolicyResult> {
+  const policy = await getCreditPolicy(db, nowMs);
+  return evaluateHostedCreditPolicy(policy, requestId);
+}
+
+/**
+ * Executes Wave 1 hosted preflight in at most one D1 db.batch() call:
+ * - Returns byok_session immediately with 0 D1 reads when X-Sarvam-Key is present.
+ * - Otherwise batches byok_credentials (LIMIT 1) and app_settings credit policy (LIMIT 2).
+ * - Evaluates credit policy in memory when hosted credentials are selected.
+ */
+export async function runHostedPreflight(
+  db: D1Database,
+  env: AppEnv,
+  params: {
+    readonly requestId: string;
+    readonly userId: string;
+    readonly sessionApiKey: string | null;
+    readonly nowMs?: number;
+    readonly unconfiguredMessage?: string;
+  },
+): Promise<HostedPreflightResult> {
+  const now = params.nowMs ?? Date.now();
+  const normalizedSessionKey = normalizeSessionApiKey(params.sessionApiKey);
+  if (normalizedSessionKey !== null) {
+    const creds = await resolveAiCredentialsFromSavedRow(env, params.userId, normalizedSessionKey, null);
+    if (creds !== null) {
+      return { ok: true, creds, policy: null };
+    }
+  }
+
+  const hasEncryptionKey =
+    env.CREDENTIAL_ENCRYPTION_KEY !== undefined && env.CREDENTIAL_ENCRYPTION_KEY.length > 0;
+  const hasHostedKey = env.SARVAM_API_KEY !== undefined && env.SARVAM_API_KEY.length > 0;
+
+  if (!hasEncryptionKey && !hasHostedKey) {
+    return {
+      ok: false,
+      response: jsonResponse<null>(
+        params.requestId,
+        errorEnvelope({
+          requestId: params.requestId,
+          statusCode: 503,
+          responseCode: "AI_PROVIDER_UNCONFIGURED",
+          message:
+            params.unconfiguredMessage ?? "No hosted or BYOK API key is configured.",
+          retryable: false,
+        }),
+      ),
+    };
+  }
+
+  const batchStmts: D1PreparedStatement[] = [];
+  let byokBatchIndex = -1;
+  let policyBatchIndex = -1;
+
+  if (hasEncryptionKey) {
+    byokBatchIndex = batchStmts.length;
+    batchStmts.push(buildSavedByokStatement(db, params.userId, now));
+  }
+  if (hasHostedKey) {
+    policyBatchIndex = batchStmts.length;
+    batchStmts.push(buildCreditPolicyStatement(db));
+  }
+
+  const batchResults = await db.batch(batchStmts);
+  const savedRow =
+    byokBatchIndex >= 0
+      ? (readBatchRows(batchResults[byokBatchIndex], parseSavedByokRow)[0] ?? null)
+      : null;
+
+  const creds = await resolveAiCredentialsFromSavedRow(env, params.userId, null, savedRow);
+  if (creds === null) {
+    return {
+      ok: false,
+      response: jsonResponse<null>(
+        params.requestId,
+        errorEnvelope({
+          requestId: params.requestId,
+          statusCode: 503,
+          responseCode: "AI_PROVIDER_UNCONFIGURED",
+          message:
+            params.unconfiguredMessage ?? "No hosted or BYOK API key is configured.",
+          retryable: false,
+        }),
+      ),
+    };
+  }
+
+  if (creds.source === "byok_saved") {
+    return { ok: true, creds, policy: null };
+  }
+
+  const policyRows =
+    policyBatchIndex >= 0 ? readBatchRows(batchResults[policyBatchIndex], parseAppSettingRow) : [];
+  const policy = parseCreditPolicyRows(policyRows, now);
+  const policyRes = evaluateHostedCreditPolicy(policy, params.requestId);
+  if (!policyRes.ok) {
+    return policyRes;
+  }
+
+  return { ok: true, creds, policy: policyRes.policy };
+}
+
+/**
  * Enforces hosted credit policy (402) and atomically reserves estimated INR spend in
  * credit_balances + credit_reservations (429 when daily limit is reached).
  */
@@ -79,10 +220,14 @@ export async function acquireHostedCreditReservation(
     readonly estimatedInr: number;
     readonly nowMs?: number;
     readonly ttlMs?: number;
+    readonly policy?: CreditPolicy | undefined;
   },
 ): Promise<AcquireHostedCreditResult> {
   const now = params.nowMs ?? Date.now();
-  const policyRes = await checkHostedCreditPolicy(db, params.requestId, now);
+  const policyRes =
+    params.policy !== undefined
+      ? evaluateHostedCreditPolicy(params.policy, params.requestId)
+      : await checkHostedCreditPolicy(db, params.requestId, now);
   if (!policyRes.ok) {
     return policyRes;
   }
