@@ -4,6 +4,7 @@ interface ScrollableRegionBaseProps {
   readonly label: string;
   readonly role?: "region" | "log";
   readonly ariaLive?: "polite" | "assertive" | "off";
+  readonly ariaBusy?: boolean;
   readonly className?: string;
   readonly children?: ReactNode;
 }
@@ -32,6 +33,7 @@ export function ScrollableRegion(props: ScrollableRegionProps): ReactElement {
     label,
     role = "region",
     ariaLive,
+    ariaBusy,
     className,
     children,
   } = props;
@@ -50,6 +52,7 @@ export function ScrollableRegion(props: ScrollableRegionProps): ReactElement {
         role={role}
         aria-label={label}
         aria-live={ariaLive}
+        aria-busy={ariaBusy ? true : undefined}
         onScroll={props.onScroll}
       >
         {children}
@@ -65,6 +68,7 @@ export function ScrollableRegion(props: ScrollableRegionProps): ReactElement {
       role={role}
       aria-label={label}
       aria-live={ariaLive}
+      aria-busy={ariaBusy ? true : undefined}
       onScroll={props.onScroll}
     >
       {children}

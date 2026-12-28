@@ -11,6 +11,7 @@ import { formatLocalDateTime } from "../../../shared/format-time.js";
 import type { WorkspaceMessage } from "../../workspace-state.js";
 import { getTtsPreferences } from "../../tts-prefs.js";
 import { FormField } from "../FormField.js";
+import { LiveAnnouncer } from "../LiveAnnouncer.js";
 import { PanelHeader } from "../PanelHeader.js";
 import { SafeMarkdown } from "../SafeMarkdown.js";
 import { ScrollableRegion } from "../ScrollableRegion.js";
@@ -106,6 +107,7 @@ const ChatComposer = memo(function ChatComposer({
 interface MessageListProps {
   readonly messages: readonly WorkspaceMessage[];
   readonly signedIn: boolean;
+  readonly ariaBusy: boolean;
   readonly activeTtsMessageId: string | null;
   readonly ttsStatus: TtsStatus;
   readonly ttsErrorMessage: string | null;
@@ -121,6 +123,7 @@ interface MessageListProps {
 const MessageList = memo(function MessageList({
   messages,
   signedIn,
+  ariaBusy,
   activeTtsMessageId,
   ttsStatus,
   ttsErrorMessage,
@@ -141,6 +144,7 @@ const MessageList = memo(function MessageList({
       className="msg-list ws-msg-scroll"
       role="log"
       ariaLive="polite"
+      ariaBusy={ariaBusy}
       label="Conversation history"
     >
       {compaction !== null && (
@@ -213,7 +217,7 @@ const MessageList = memo(function MessageList({
             </div>
             {msg.role === "assistant" ? (
               msg.text.length === 0 ? (
-                <div className="starter-meta" role="status">
+                <div className="starter-meta" aria-hidden="true">
                   Streaming response...
                 </div>
               ) : (
@@ -267,6 +271,8 @@ export interface ChatPaneProps {
   readonly onSignInClick?: (() => void) | undefined;
   readonly messages: readonly WorkspaceMessage[];
   readonly sending: boolean;
+  readonly streamingMessageId?: string | null;
+  readonly streamStatusMessage?: string | null;
   readonly prefillRequest: PrefillRequest | null;
   readonly onSubmitMessage: (trimmedText: string) => Promise<boolean>;
   readonly onCollapse?: () => void;
@@ -285,6 +291,8 @@ export function ChatPane({
   onSignInClick,
   messages,
   sending,
+  streamingMessageId = null,
+  streamStatusMessage = null,
   prefillRequest,
   onSubmitMessage,
   onCollapse,
@@ -379,9 +387,15 @@ export function ChatPane({
             )}
           </div>
         )}
+        <LiveAnnouncer
+          message={streamStatusMessage ?? (sending ? "Streaming response..." : null)}
+          tone="polite"
+          visuallyHidden
+        />
         <MessageList
           messages={messages}
           signedIn={signedIn}
+          ariaBusy={streamingMessageId !== null || sending}
           activeTtsMessageId={activeMessageId}
           ttsStatus={status}
           ttsErrorMessage={errorMessage}

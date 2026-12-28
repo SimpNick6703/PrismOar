@@ -30,9 +30,9 @@ export async function preloadSafeMath(): Promise<void> {
 function MathFallback({ tex, display }: SafeMathProps): ReactElement {
   if (display) {
     return (
-      <div className="md-math-block">
+      <ScrollableRegion className="md-math-block" label="Mathematical equation">
         <code className="md-code">{tex}</code>
-      </div>
+      </ScrollableRegion>
     );
   }
   return <code className="md-code">{tex}</code>;

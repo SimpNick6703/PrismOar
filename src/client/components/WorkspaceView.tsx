@@ -382,6 +382,8 @@ export function WorkspaceView({
               onSignInClick={onSignInClick}
               messages={messages}
               sending={actions.sending}
+              streamingMessageId={actions.streamingMessageId}
+              streamStatusMessage={actions.streamStatusMessage}
               prefillRequest={prefillRequest}
               onSubmitMessage={actions.handleSubmitMessage}
               compaction={actions.activeCompaction}

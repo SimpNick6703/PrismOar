@@ -70,7 +70,11 @@ describe("SafeMarkdown LaTeX MathML rendering", () => {
     expect(html).toContain("<math");
     expect(html).not.toContain("<img");
     expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
-    expect(html).not.toContain("aria-label=");
+    const mathTag = html.match(/<math[^>]*>/)?.[0] ?? "";
+    expect(mathTag).not.toContain("aria-label=");
+    expect(html).toContain(
+      '<div class="scrollable-region md-math-block" tabindex="0" role="region" aria-label="Mathematical equation">',
+    );
     expect(html).toContain(
       '<annotation encoding="application/x-tex">\\text{&lt;img src=x onerror=alert(1)&gt;}</annotation>',
     );
@@ -80,6 +84,8 @@ describe("SafeMarkdown LaTeX MathML rendering", () => {
     const inlineHtml = renderMath("\\frac{a + b}{\\sqrt{c}}", false);
     expect(inlineHtml).toContain('<math display="inline" class="md-math-inline">');
     expect(inlineHtml).not.toContain("aria-label=");
+    expect(inlineHtml).not.toContain("scrollable-region");
+    expect(inlineHtml).not.toContain('tabindex="0"');
     expect(inlineHtml).toContain("<semantics><mfrac>");
     expect(inlineHtml).toContain("<msqrt>");
     expect(inlineHtml).toContain(
@@ -87,8 +93,12 @@ describe("SafeMarkdown LaTeX MathML rendering", () => {
     );
 
     const displayHtml = renderMath("\\begin{bmatrix} 1 & 0 \\\\ 0 & 1 \\end{bmatrix}", true);
+    expect(displayHtml).toContain(
+      '<div class="scrollable-region md-math-block" tabindex="0" role="region" aria-label="Mathematical equation">',
+    );
     expect(displayHtml).toContain('<math display="block" class="md-math-display">');
-    expect(displayHtml).not.toContain("aria-label=");
+    const displayMathTag = displayHtml.match(/<math[^>]*>/)?.[0] ?? "";
+    expect(displayMathTag).not.toContain("aria-label=");
     expect(displayHtml).toContain("<semantics>");
     expect(displayHtml).toContain("<mtable>");
     expect(displayHtml).toContain(
