@@ -4,6 +4,7 @@ import {
   parseRecord,
   parseString,
 } from "../../../shared/runtime-guards.js";
+import { createSseFrameParser, type SseFrame } from "../../../shared/sse-frame-reader.js";
 import { getSessionByokKey, readCookie } from "../../api.js";
 import { parseTurnResponse, type TurnResponseData } from "./parsers.js";
 
@@ -54,27 +55,13 @@ export interface ParsedSseEvent {
  * and joined data payload.
  */
 export function parseSseEventBlock(rawBlock: string): ParsedSseEvent | null {
-  let eventName = "message";
-  const dataLines: string[] = [];
-
-  for (const rawLine of rawBlock.split(/\r?\n/)) {
-    if (rawLine.length === 0 || rawLine.startsWith(":")) {
-      continue;
-    }
-    if (rawLine.startsWith("event:")) {
-      const nextName = rawLine.slice(6).trim();
-      if (nextName.length > 0) {
-        eventName = nextName;
-      }
-    } else if (rawLine.startsWith("data:")) {
-      dataLines.push(rawLine.slice(5).trimStart());
-    }
-  }
-
-  if (dataLines.length === 0) {
+  const parser = createSseFrameParser();
+  const frames = [...parser.push(rawBlock), ...parser.flush()];
+  const first = frames[0];
+  if (first === undefined) {
     return null;
   }
-  return { event: eventName, data: dataLines.join("\n") };
+  return { event: first.event, data: first.data };
 }
 
 function parseStartPayload(raw: unknown): StreamStartPayload | null {
@@ -246,26 +233,22 @@ export async function streamWorkspaceTurn(
 
   const reader = stream.getReader();
   const decoder = new TextDecoder();
-  let buffer = "";
+  const parser = createSseFrameParser();
   let requestId: string | null = response.headers.get("X-Request-Id");
   let completedData: TurnResponseData | null = null;
   let streamError: StreamTurnResult | null = null;
 
-  const handleEvent = (rawBlock: string): void => {
+  const handleFrame = (frame: SseFrame): void => {
     if (isAborted()) {
-      return;
-    }
-    const evt = parseSseEventBlock(rawBlock);
-    if (evt === null) {
       return;
     }
     let parsed: unknown;
     try {
-      parsed = JSON.parse(evt.data) as unknown;
+      parsed = JSON.parse(frame.data) as unknown;
     } catch {
       return;
     }
-    if (evt.event === "start") {
+    if (frame.event === "start") {
       const start = parseStartPayload(parsed);
       if (start !== null) {
         requestId = start.requestId;
@@ -273,7 +256,7 @@ export async function streamWorkspaceTurn(
       }
       return;
     }
-    if (evt.event === "delta") {
+    if (frame.event === "delta") {
       const rec = parseRecord(parsed);
       const text = parseString(rec?.["text"]);
       if (text !== null && text.length > 0) {
@@ -281,7 +264,7 @@ export async function streamWorkspaceTurn(
       }
       return;
     }
-    if (evt.event === "done") {
+    if (frame.event === "done") {
       const doneData = parseTurnResponse(parsed);
       const doneReqId = parseDoneRequestId(parsed);
       if (doneReqId !== null) {
@@ -299,7 +282,7 @@ export async function streamWorkspaceTurn(
       }
       return;
     }
-    if (evt.event === "error") {
+    if (frame.event === "error") {
       const err = parseErrorPayload(parsed);
       streamError = {
         kind: "error",
@@ -336,30 +319,23 @@ export async function streamWorkspaceTurn(
       if (value === undefined || value.byteLength === 0) {
         continue;
       }
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
-      let sepIdx = buffer.indexOf("\n\n");
-      while (sepIdx !== -1) {
-        const block = buffer.slice(0, sepIdx);
-        buffer = buffer.slice(sepIdx + 2);
-        handleEvent(block);
+      const decoded = decoder.decode(value, { stream: true });
+      for (const frame of parser.push(decoded)) {
+        handleFrame(frame);
         if (isAborted()) {
           return { kind: "aborted", requestId };
         }
-        sepIdx = buffer.indexOf("\n\n");
       }
     }
     if (isAborted()) {
       return { kind: "aborted", requestId };
     }
-    buffer += decoder.decode().replace(/\r\n/g, "\n");
-    if (buffer.trim().length > 0) {
-      for (const tailBlock of buffer.split("\n\n")) {
-        if (isAborted()) {
-          return { kind: "aborted", requestId };
-        }
-        if (tailBlock.trim().length > 0) {
-          handleEvent(tailBlock);
-        }
+    const tailText = decoder.decode();
+    const tailFrames = [...parser.push(tailText), ...parser.flush()];
+    for (const frame of tailFrames) {
+      handleFrame(frame);
+      if (isAborted()) {
+        return { kind: "aborted", requestId };
       }
     }
   } catch (err: unknown) {
