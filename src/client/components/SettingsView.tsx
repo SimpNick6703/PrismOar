@@ -90,6 +90,10 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
     setSaveToD1,
     statusMsg,
     setStatusMsg,
+    isSavingPrefs,
+    isSavingByok,
+    isDeletingByok,
+    unlinkingProvider,
     handleSavePrefs,
     handleSaveByok,
     handleDeleteSavedByok,
@@ -181,6 +185,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
               <button
                 type="button"
                 className="btn btn-sm"
+                disabled={isDeletingByok || isSavingByok}
                 onClick={() => void handleDeleteSavedByok()}
               >
                 Delete saved D1 BYOK key
@@ -201,6 +206,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
                   type="password"
                   className="text-input"
                   value={byokInput}
+                  disabled={isSavingByok || isDeletingByok}
                   onChange={(e) => setByokInput(e.target.value)}
                   placeholder="Paste provider API key..."
                   autoComplete="off"
@@ -211,11 +217,12 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
               <input
                 type="checkbox"
                 checked={saveToD1}
+                disabled={isSavingByok || isDeletingByok}
                 onChange={(e) => setSaveToD1(e.target.checked)}
               />
               <span>Opt in to save encrypted in D1 (AES-256-GCM, 15d TTL)</span>
             </label>
-            <button type="submit" className="btn btn-sm btn-primary">
+            <button type="submit" className="btn btn-sm btn-primary" disabled={isSavingByok || isDeletingByok}>
               {saveToD1 ? "Save Encrypted Key" : "Use For This Tab"}
             </button>
           </form>
@@ -228,9 +235,8 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
               <input
                 type="checkbox"
                 checked={prefs.moderationOptOut}
-                onChange={(e) =>
-                  void handleSavePrefs({ ...prefs, moderationOptOut: e.target.checked })
-                }
+                disabled={isSavingPrefs}
+                onChange={(e) => void handleSavePrefs({ moderationOptOut: e.target.checked })}
               />
               <span>Opt out of input moderation screening</span>
             </label>
@@ -265,9 +271,9 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
               id="doc-intel-select"
               className="text-input"
               value={prefs.docIntelProvider}
+              disabled={isSavingPrefs}
               onChange={(e) =>
                 void handleSavePrefs({
-                  ...prefs,
                   docIntelProvider: e.target.value === "azure" ? "azure" : "sarvam",
                 })
               }
@@ -352,7 +358,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
                     type="button"
                     className="btn btn-sm"
                     aria-label={`Unlink ${id.provider}`}
-                    disabled={identities.length <= 1}
+                    disabled={identities.length <= 1 || unlinkingProvider !== null}
                     onClick={() => void handleUnlinkIdentity(id.provider, identityKey, index)}
                   >
                     Unlink

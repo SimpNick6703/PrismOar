@@ -1,48 +1,51 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { apiFetch, getSessionByokKey, setSessionByokKey } from "../../api.js";
-import {
-  parseAuditEntries,
-  parseCreditsData,
-  parseDeletedFlag,
-  parseIdentityItems,
-  parsePreferencesData,
-  parseSavedByok,
-  parseUnlinkedFlag,
-  type AuditEntry,
-  type CreditsData,
-  type IdentityItem,
-  type PreferencesData,
+import { getSessionByokKey, setSessionByokKey } from "../../api.js";
+import type {
+  AuditEntry,
+  CreditsData,
+  IdentityItem,
+  PreferencesData,
 } from "./parsers.js";
+import {
+  deleteSavedByok,
+  fetchInitialSettingsData,
+  refreshAuditLogs,
+  saveByokToD1,
+  savePreferences,
+  unlinkIdentity,
+} from "./settings-api.js";
 
-export interface SettingsInitialSetters {
+export * from "./settings-api.js";
+
+const DEFAULT_PREFS: PreferencesData = {
+  moderationOptOut: false,
+  docIntelProvider: "sarvam",
+};
+
+export type SettingsSlice = "credits" | "prefs" | "identities" | "auditLogs";
+
+export interface SettingsControllerSinks {
   readonly setCredits: (value: CreditsData) => void;
   readonly setPrefs: (value: PreferencesData) => void;
   readonly setIdentities: (value: readonly IdentityItem[]) => void;
   readonly setAuditLogs: (value: readonly AuditEntry[]) => void;
-}
-
-export interface MutationBaseOptions {
-  readonly userAuditLogEnabled: boolean;
-  readonly setAuditLogs: (value: readonly AuditEntry[]) => void;
+  readonly setByokInput: (value: string) => void;
+  readonly setSessionByokActive: (value: boolean) => void;
   readonly setStatusMsg: (value: string | null) => void;
-  readonly signal?: AbortSignal | undefined;
+  readonly setIsSavingPrefs: (value: boolean) => void;
+  readonly setIsSavingByok: (value: boolean) => void;
+  readonly setIsDeletingByok: (value: boolean) => void;
+  readonly setUnlinkingProvider: (value: string | null) => void;
 }
 
-export interface SavePrefsOptions extends MutationBaseOptions {
-  readonly setPrefs: (value: PreferencesData) => void;
-}
-
-export interface SaveByokOptions extends MutationBaseOptions {
-  readonly setCredits: (value: CreditsData) => void;
-  readonly onSaved?: (() => void) | undefined;
-}
-
-export interface DeleteByokOptions extends MutationBaseOptions {
-  readonly setCredits: (value: CreditsData) => void;
-}
-
-export interface UnlinkIdentityOptions extends MutationBaseOptions {
-  readonly setIdentities: (value: readonly IdentityItem[]) => void;
+export interface SettingsController {
+  readonly mount: () => Promise<void>;
+  readonly syncAuditLogEnabled: (enabled: boolean) => Promise<void>;
+  readonly dispose: () => void;
+  readonly savePrefs: (patch: Partial<PreferencesData>) => Promise<void>;
+  readonly saveByok: (rawInput: string, saveToD1: boolean) => Promise<void>;
+  readonly deleteSavedByok: () => Promise<void>;
+  readonly unlink: (provider: string) => Promise<boolean>;
 }
 
 export interface UseSettingsDataResult {
@@ -57,251 +60,241 @@ export interface UseSettingsDataResult {
   readonly setSaveToD1: (value: boolean) => void;
   readonly statusMsg: string | null;
   readonly setStatusMsg: (value: string | null) => void;
-  readonly handleSavePrefs: (next: PreferencesData) => Promise<void>;
+  readonly isSavingPrefs: boolean;
+  readonly isSavingByok: boolean;
+  readonly isDeletingByok: boolean;
+  readonly unlinkingProvider: string | null;
+  readonly handleSavePrefs: (patch: Partial<PreferencesData>) => Promise<void>;
   readonly handleSaveByok: (e: FormEvent) => Promise<void>;
   readonly handleDeleteSavedByok: () => Promise<void>;
   readonly handleUnlink: (provider: string) => Promise<boolean>;
 }
 
 /**
- * Returns true when an error represents an intentional fetch abort.
+ * Pure, DOM-free controller backing useSettingsData with per-slice monotonic
+ * sequence guards, latest-state preference merging, pending flags, and
+ * AbortController lifecycles.
  */
-export function isAbortError(err: unknown): boolean {
-  if (err instanceof DOMException && err.name === "AbortError") {
-    return true;
-  }
-  if (err instanceof Error && err.name === "AbortError") {
-    return true;
-  }
-  return false;
-}
+export function createSettingsController(
+  initialAuditLogEnabled: boolean,
+  sinks: SettingsControllerSinks,
+): SettingsController {
+  const sequences: Record<SettingsSlice, number> = {
+    credits: 0,
+    prefs: 0,
+    identities: 0,
+    auditLogs: 0,
+  };
 
-function buildRequestInit(signal: AbortSignal | undefined, base: RequestInit = {}): RequestInit {
-  return signal !== undefined ? { ...base, signal } : base;
-}
+  let userAuditLogEnabled = initialAuditLogEnabled;
+  let committedPrefs: PreferencesData = DEFAULT_PREFS;
+  let latestPrefs: PreferencesData = DEFAULT_PREFS;
+  let mountController: AbortController | null = null;
+  let initialLoadController: AbortController | null = null;
+  let auditLoadController: AbortController | null = null;
+  const pending = { prefs: 0, saveByok: 0, deleteByok: 0 };
+  let activeUnlinkProvider: string | null = null;
 
-/**
- * Fetches credits, preferences, identities, and conditional audit logs
- * concurrently in a single Promise.all round-trip.
- */
-export async function fetchInitialSettingsData(
-  userAuditLogEnabled: boolean,
-  setters: SettingsInitialSetters,
-  signal?: AbortSignal,
-): Promise<void> {
-  const init = buildRequestInit(signal);
-  try {
-    const [credRes, prefRes, idRes, logRes] = await Promise.all([
-      apiFetch("/api/me/credits", parseCreditsData, init),
-      apiFetch("/api/me/preferences", parsePreferencesData, init),
-      apiFetch("/api/me/identities", parseIdentityItems, init),
-      userAuditLogEnabled
-        ? apiFetch("/api/me/audit-logs", parseAuditEntries, init)
-        : Promise.resolve(null),
-    ]);
-    if (signal?.aborted) {
-      return;
-    }
-    if (credRes.ok && credRes.envelope?.data) setters.setCredits(credRes.envelope.data);
-    if (prefRes.ok && prefRes.envelope?.data) setters.setPrefs(prefRes.envelope.data);
-    if (idRes.ok && idRes.envelope?.data) setters.setIdentities(idRes.envelope.data);
-    if (logRes !== null && logRes.ok && logRes.envelope?.data) {
-      setters.setAuditLogs(logRes.envelope.data);
-    }
-  } catch (err: unknown) {
-    if (isAbortError(err) || signal?.aborted) {
-      return;
+  const nextSeq = (slice: SettingsSlice): number => {
+    sequences[slice] += 1;
+    return sequences[slice];
+  };
+  const isCurrent = (slice: SettingsSlice, seq: number): boolean => sequences[slice] === seq;
+  const guarded = <T>(slice: SettingsSlice, seq: number, fn: (value: T) => void) => (value: T): void => {
+    if (isCurrent(slice, seq)) fn(value);
+  };
+
+  async function withPending<K extends keyof typeof pending>(
+    key: K,
+    setFlag: (value: boolean) => void,
+    task: () => Promise<void>,
+  ): Promise<void> {
+    pending[key] += 1;
+    setFlag(true);
+    try {
+      await task();
+    } finally {
+      pending[key] -= 1;
+      if (pending[key] === 0) setFlag(false);
     }
   }
-}
 
-/**
- * Refreshes only hosted credits and D1 BYOK status.
- */
-export async function refreshCredits(
-  setCredits: (value: CreditsData) => void,
-  signal?: AbortSignal,
-): Promise<void> {
-  try {
-    const res = await apiFetch("/api/me/credits", parseCreditsData, buildRequestInit(signal));
-    if (signal?.aborted) return;
-    if (res.ok && res.envelope?.data) setCredits(res.envelope.data);
-  } catch (err: unknown) {
-    if (isAbortError(err) || signal?.aborted) return;
-  }
-}
+  async function mount(): Promise<void> {
+    mountController?.abort();
+    mountController = new AbortController();
+    initialLoadController?.abort();
+    const loadController = new AbortController();
+    initialLoadController = loadController;
 
-/**
- * Refreshes only connected OAuth identities.
- */
-export async function refreshIdentities(
-  setIdentities: (value: readonly IdentityItem[]) => void,
-  signal?: AbortSignal,
-): Promise<void> {
-  try {
-    const res = await apiFetch("/api/me/identities", parseIdentityItems, buildRequestInit(signal));
-    if (signal?.aborted) return;
-    if (res.ok && res.envelope?.data) setIdentities(res.envelope.data);
-  } catch (err: unknown) {
-    if (isAbortError(err) || signal?.aborted) return;
-  }
-}
+    const creditsSeq = nextSeq("credits");
+    const prefsSeq = nextSeq("prefs");
+    const identitiesSeq = nextSeq("identities");
+    const auditSeq = userAuditLogEnabled ? nextSeq("auditLogs") : 0;
 
-/**
- * Refreshes only the personal activity log.
- */
-export async function refreshAuditLogs(
-  setAuditLogs: (value: readonly AuditEntry[]) => void,
-  signal?: AbortSignal,
-): Promise<void> {
-  try {
-    const res = await apiFetch("/api/me/audit-logs", parseAuditEntries, buildRequestInit(signal));
-    if (signal?.aborted) return;
-    if (res.ok && res.envelope?.data) setAuditLogs(res.envelope.data);
-  } catch (err: unknown) {
-    if (isAbortError(err) || signal?.aborted) return;
-  }
-}
-
-/**
- * Persists user preferences, applies the PATCH response directly, and refreshes
- * only personal audit logs when enabled.
- */
-export async function savePreferences(
-  next: PreferencesData,
-  options: SavePrefsOptions,
-): Promise<void> {
-  try {
-    const res = await apiFetch(
-      "/api/me/preferences",
-      parsePreferencesData,
-      buildRequestInit(options.signal, {
-        method: "PATCH",
-        body: JSON.stringify(next),
-      }),
+    await fetchInitialSettingsData(
+      userAuditLogEnabled,
+      {
+        setCredits: guarded("credits", creditsSeq, sinks.setCredits),
+        setPrefs: guarded("prefs", prefsSeq, (value) => {
+          committedPrefs = value;
+          latestPrefs = value;
+          sinks.setPrefs(value);
+        }),
+        setIdentities: guarded("identities", identitiesSeq, sinks.setIdentities),
+        setAuditLogs: guarded("auditLogs", auditSeq, sinks.setAuditLogs),
+        setStatusMsg: sinks.setStatusMsg,
+      },
+      loadController.signal,
     );
-    if (options.signal?.aborted) return;
-    if (res.ok && res.envelope?.data) {
-      options.setPrefs(res.envelope.data);
-      options.setStatusMsg(`Preferences saved (${res.envelope.requestId.slice(0, 8)}).`);
-      if (options.userAuditLogEnabled) {
-        await refreshAuditLogs(options.setAuditLogs, options.signal);
+  }
+
+  async function syncAuditLogEnabled(enabled: boolean): Promise<void> {
+    if (enabled === userAuditLogEnabled) return;
+    userAuditLogEnabled = enabled;
+    auditLoadController?.abort();
+    auditLoadController = null;
+
+    const auditSeq = nextSeq("auditLogs");
+    if (!enabled) {
+      sinks.setAuditLogs([]);
+      return;
+    }
+
+    const controller = new AbortController();
+    auditLoadController = controller;
+    await refreshAuditLogs(guarded("auditLogs", auditSeq, sinks.setAuditLogs), controller.signal);
+  }
+
+  function dispose(): void {
+    initialLoadController?.abort();
+    initialLoadController = null;
+    auditLoadController?.abort();
+    auditLoadController = null;
+    mountController?.abort();
+    mountController = null;
+  }
+
+  async function savePrefs(patch: Partial<PreferencesData>): Promise<void> {
+    const next: PreferencesData = { ...latestPrefs, ...patch };
+    latestPrefs = next;
+    const prefsSeq = nextSeq("prefs");
+    const auditSeq = userAuditLogEnabled ? nextSeq("auditLogs") : 0;
+
+    await withPending("prefs", sinks.setIsSavingPrefs, async () => {
+      let saved = false;
+      await savePreferences(next, {
+        userAuditLogEnabled,
+        setPrefs: (data) => {
+          saved = true;
+          if (isCurrent("prefs", prefsSeq)) {
+            committedPrefs = data;
+            latestPrefs = data;
+            sinks.setPrefs(data);
+          }
+        },
+        setAuditLogs: guarded("auditLogs", auditSeq, sinks.setAuditLogs),
+        setStatusMsg: guarded("prefs", prefsSeq, sinks.setStatusMsg),
+        isCurrent: () => isCurrent("prefs", prefsSeq),
+        signal: mountController?.signal,
+      });
+      if (!saved && isCurrent("prefs", prefsSeq)) {
+        latestPrefs = committedPrefs;
       }
-    } else {
-      options.setStatusMsg(res.envelope?.message ?? "Could not save preferences.");
-    }
-  } catch (err: unknown) {
-    if (isAbortError(err) || options.signal?.aborted) return;
-    options.setStatusMsg("Could not save preferences.");
+    });
   }
+
+  async function saveByok(rawInput: string, saveToD1: boolean): Promise<void> {
+    const trimmed = rawInput.trim();
+    if (!saveToD1) {
+      setSessionByokKey(trimmed);
+      sinks.setSessionByokActive(trimmed.length > 0);
+      sinks.setStatusMsg(
+        trimmed.length > 0
+          ? "Key stored in this tab's session only (clears when tab closes)."
+          : "Session key cleared.",
+      );
+      return;
+    }
+    if (trimmed.length < 8) {
+      sinks.setStatusMsg("Enter a valid API key before saving to D1.");
+      return;
+    }
+
+    const creditsSeq = nextSeq("credits");
+    const auditSeq = userAuditLogEnabled ? nextSeq("auditLogs") : 0;
+    await withPending("saveByok", sinks.setIsSavingByok, async () => {
+      await saveByokToD1(trimmed, {
+        userAuditLogEnabled,
+        setCredits: guarded("credits", creditsSeq, sinks.setCredits),
+        setAuditLogs: guarded("auditLogs", auditSeq, sinks.setAuditLogs),
+        setStatusMsg: guarded("credits", creditsSeq, sinks.setStatusMsg),
+        onSaved: () => {
+          setSessionByokKey("");
+          sinks.setSessionByokActive(false);
+          sinks.setByokInput("");
+        },
+        isCurrent: () => isCurrent("credits", creditsSeq),
+        signal: mountController?.signal,
+      });
+    });
+  }
+
+  async function handleDeleteSavedByok(): Promise<void> {
+    const creditsSeq = nextSeq("credits");
+    const auditSeq = userAuditLogEnabled ? nextSeq("auditLogs") : 0;
+    await withPending("deleteByok", sinks.setIsDeletingByok, async () => {
+      await deleteSavedByok({
+        userAuditLogEnabled,
+        setCredits: guarded("credits", creditsSeq, sinks.setCredits),
+        setAuditLogs: guarded("auditLogs", auditSeq, sinks.setAuditLogs),
+        setStatusMsg: guarded("credits", creditsSeq, sinks.setStatusMsg),
+        isCurrent: () => isCurrent("credits", creditsSeq),
+        signal: mountController?.signal,
+      });
+    });
+  }
+
+  async function unlink(provider: string): Promise<boolean> {
+    const identitiesSeq = nextSeq("identities");
+    const auditSeq = userAuditLogEnabled ? nextSeq("auditLogs") : 0;
+
+    activeUnlinkProvider = provider;
+    sinks.setUnlinkingProvider(provider);
+    try {
+      return await unlinkIdentity(provider, {
+        userAuditLogEnabled,
+        setIdentities: guarded("identities", identitiesSeq, sinks.setIdentities),
+        setAuditLogs: guarded("auditLogs", auditSeq, sinks.setAuditLogs),
+        setStatusMsg: guarded("identities", identitiesSeq, sinks.setStatusMsg),
+        isCurrent: () => isCurrent("identities", identitiesSeq),
+        signal: mountController?.signal,
+      });
+    } finally {
+      if (activeUnlinkProvider === provider) {
+        activeUnlinkProvider = null;
+        sinks.setUnlinkingProvider(null);
+      }
+    }
+  }
+
+  return {
+    mount,
+    syncAuditLogEnabled,
+    dispose,
+    savePrefs,
+    saveByok,
+    deleteSavedByok: handleDeleteSavedByok,
+    unlink,
+  };
 }
 
 /**
- * Saves an encrypted BYOK key to D1 and refreshes only credits and conditional
- * audit logs in parallel.
- */
-export async function saveByokToD1(apiKey: string, options: SaveByokOptions): Promise<void> {
-  try {
-    const res = await apiFetch(
-      "/api/settings/sarvam",
-      parseSavedByok,
-      buildRequestInit(options.signal, {
-        method: "POST",
-        body: JSON.stringify({ apiKey, planTier: "payg", maxOutputTokens: 4096 }),
-      }),
-    );
-    if (options.signal?.aborted) return;
-    if (res.ok && res.envelope?.data) {
-      options.onSaved?.();
-      options.setStatusMsg(`Encrypted key saved (ending ${res.envelope.data.last4}, 15d TTL).`);
-      await Promise.all([
-        refreshCredits(options.setCredits, options.signal),
-        options.userAuditLogEnabled
-          ? refreshAuditLogs(options.setAuditLogs, options.signal)
-          : Promise.resolve(),
-      ]);
-    } else {
-      options.setStatusMsg(res.envelope?.message ?? "Failed to save encrypted key.");
-    }
-  } catch (err: unknown) {
-    if (isAbortError(err) || options.signal?.aborted) return;
-    options.setStatusMsg("Failed to save encrypted key.");
-  }
-}
-
-/**
- * Removes a saved D1 BYOK key, surfaces explicit error status on failure, and
- * refreshes only credits and conditional audit logs in parallel on success.
- */
-export async function deleteSavedByok(options: DeleteByokOptions): Promise<void> {
-  try {
-    const res = await apiFetch(
-      "/api/settings/sarvam",
-      parseDeletedFlag,
-      buildRequestInit(options.signal, { method: "DELETE" }),
-    );
-    if (options.signal?.aborted) return;
-    if (res.ok) {
-      options.setStatusMsg("Saved BYOK key removed from D1.");
-      await Promise.all([
-        refreshCredits(options.setCredits, options.signal),
-        options.userAuditLogEnabled
-          ? refreshAuditLogs(options.setAuditLogs, options.signal)
-          : Promise.resolve(),
-      ]);
-    } else {
-      options.setStatusMsg(res.envelope?.message ?? "Failed to delete saved BYOK key.");
-    }
-  } catch (err: unknown) {
-    if (isAbortError(err) || options.signal?.aborted) return;
-    options.setStatusMsg("Failed to delete saved BYOK key.");
-  }
-}
-
-/**
- * Unlinks an OAuth identity and refreshes only identities and conditional audit
- * logs in parallel on success.
- */
-export async function unlinkIdentity(
-  provider: string,
-  options: UnlinkIdentityOptions,
-): Promise<boolean> {
-  try {
-    const res = await apiFetch(
-      `/api/me/identities/${encodeURIComponent(provider)}`,
-      parseUnlinkedFlag,
-      buildRequestInit(options.signal, { method: "DELETE" }),
-    );
-    if (options.signal?.aborted) return false;
-    if (res.ok) {
-      options.setStatusMsg(`Unlinked ${provider}.`);
-      await Promise.all([
-        refreshIdentities(options.setIdentities, options.signal),
-        options.userAuditLogEnabled
-          ? refreshAuditLogs(options.setAuditLogs, options.signal)
-          : Promise.resolve(),
-      ]);
-      return true;
-    }
-    options.setStatusMsg(res.envelope?.message ?? "Cannot unlink last identity.");
-    return false;
-  } catch (err: unknown) {
-    if (isAbortError(err) || options.signal?.aborted) return false;
-    options.setStatusMsg("Cannot unlink last identity.");
-    return false;
-  }
-}
-
-/**
- * Manages settings data loading, unmount AbortController cleanup, and scoped
- * post-mutation refreshes for SettingsView.
+ * Manages settings data loading, unmount AbortController cleanup, per-slice
+ * request sequencing, and pending mutation flags for SettingsView.
  */
 export function useSettingsData(userAuditLogEnabled: boolean): UseSettingsDataResult {
   const [credits, setCredits] = useState<CreditsData | null>(null);
-  const [prefs, setPrefs] = useState<PreferencesData>({
-    moderationOptOut: false,
-    docIntelProvider: "sarvam",
-  });
+  const [prefs, setPrefs] = useState<PreferencesData>(DEFAULT_PREFS);
   const [identities, setIdentities] = useState<readonly IdentityItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<readonly AuditEntry[]>([]);
   const [byokInput, setByokInput] = useState<string>(() => getSessionByokKey());
@@ -310,98 +303,51 @@ export function useSettingsData(userAuditLogEnabled: boolean): UseSettingsDataRe
   );
   const [saveToD1, setSaveToD1] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const mountAbortRef = useRef<AbortController | null>(null);
+  const [isSavingPrefs, setIsSavingPrefs] = useState(false);
+  const [isSavingByok, setIsSavingByok] = useState(false);
+  const [isDeletingByok, setIsDeletingByok] = useState(false);
+  const [unlinkingProvider, setUnlinkingProvider] = useState<string | null>(null);
+
+  const controllerRef = useRef<SettingsController | null>(null);
+  if (controllerRef.current === null) {
+    controllerRef.current = createSettingsController(userAuditLogEnabled, {
+      setCredits,
+      setPrefs,
+      setIdentities,
+      setAuditLogs,
+      setByokInput,
+      setSessionByokActive,
+      setStatusMsg,
+      setIsSavingPrefs,
+      setIsSavingByok,
+      setIsDeletingByok,
+      setUnlinkingProvider,
+    });
+  }
+  const controller = controllerRef.current;
 
   useEffect(() => {
-    const mountController = new AbortController();
-    mountAbortRef.current = mountController;
-    return () => {
-      mountController.abort();
-      mountAbortRef.current = null;
-    };
-  }, []);
+    void controller.mount();
+    return () => controller.dispose();
+  }, [controller]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void fetchInitialSettingsData(
-      userAuditLogEnabled,
-      { setCredits, setPrefs, setIdentities, setAuditLogs },
-      controller.signal,
-    );
-    return () => {
-      controller.abort();
-    };
-  }, [userAuditLogEnabled]);
+    void controller.syncAuditLogEnabled(userAuditLogEnabled);
+  }, [controller, userAuditLogEnabled]);
 
   const handleSavePrefs = useCallback(
-    async (next: PreferencesData): Promise<void> => {
-      await savePreferences(next, {
-        userAuditLogEnabled,
-        setPrefs,
-        setAuditLogs,
-        setStatusMsg,
-        signal: mountAbortRef.current?.signal,
-      });
-    },
-    [userAuditLogEnabled],
+    (patch: Partial<PreferencesData>) => controller.savePrefs(patch),
+    [controller],
   );
-
   const handleSaveByok = useCallback(
     async (e: FormEvent): Promise<void> => {
       e.preventDefault();
-      const trimmed = byokInput.trim();
-      if (!saveToD1) {
-        setSessionByokKey(trimmed);
-        setSessionByokActive(trimmed.length > 0);
-        setStatusMsg(
-          trimmed.length > 0
-            ? "Key stored in this tab's session only (clears when tab closes)."
-            : "Session key cleared.",
-        );
-        return;
-      }
-      if (trimmed.length < 8) {
-        setStatusMsg("Enter a valid API key before saving to D1.");
-        return;
-      }
-      await saveByokToD1(trimmed, {
-        userAuditLogEnabled,
-        setCredits,
-        setAuditLogs,
-        setStatusMsg,
-        onSaved: () => {
-          setSessionByokKey("");
-          setSessionByokActive(false);
-          setByokInput("");
-        },
-        signal: mountAbortRef.current?.signal,
-      });
+      await controller.saveByok(byokInput, saveToD1);
     },
-    [byokInput, saveToD1, userAuditLogEnabled],
+    [byokInput, controller, saveToD1],
   );
-
-  const handleDeleteSavedByok = useCallback(async (): Promise<void> => {
-    await deleteSavedByok({
-      userAuditLogEnabled,
-      setCredits,
-      setAuditLogs,
-      setStatusMsg,
-      signal: mountAbortRef.current?.signal,
-    });
-  }, [userAuditLogEnabled]);
-
-  const handleUnlink = useCallback(
-    async (provider: string): Promise<boolean> => {
-      return unlinkIdentity(provider, {
-        userAuditLogEnabled,
-        setIdentities,
-        setAuditLogs,
-        setStatusMsg,
-        signal: mountAbortRef.current?.signal,
-      });
-    },
-    [userAuditLogEnabled],
-  );
+  const handleDeleteSavedByok = useCallback(() => controller.deleteSavedByok(), [controller]);
+  const handleUnlink = useCallback((provider: string) => controller.unlink(provider), [controller]);
 
   return {
     credits,
@@ -415,6 +361,10 @@ export function useSettingsData(userAuditLogEnabled: boolean): UseSettingsDataRe
     setSaveToD1,
     statusMsg,
     setStatusMsg,
+    isSavingPrefs,
+    isSavingByok,
+    isDeletingByok,
+    unlinkingProvider,
     handleSavePrefs,
     handleSaveByok,
     handleDeleteSavedByok,
