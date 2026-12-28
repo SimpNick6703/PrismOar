@@ -114,8 +114,39 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
       return false;
     }
   });
+  const hostedCreditsFallbackRef = useRef<HTMLDivElement | null>(null);
   const connectedAccountsFallbackRef = useRef<HTMLDivElement | null>(null);
   const unlinkButtonRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
+
+  const savedByokKeys = useMemo(
+    () => (credits?.byokSaved ? ["saved-byok"] : []),
+    [credits?.byokSaved],
+  );
+
+  const focusSavedByokItem = useCallback((_key: string): void => {
+    // Single-item list: removing the saved BYOK key always falls back to hostedCreditsFallbackRef.
+  }, []);
+
+  const focusHostedCreditsFallback = useCallback((): void => {
+    hostedCreditsFallbackRef.current?.focus();
+  }, []);
+
+  const {
+    recordRemoval: recordByokRemoval,
+    clearPendingRemoval: clearPendingByokRemoval,
+  } = useListRemovalFocus({
+    itemKeys: savedByokKeys,
+    focusItemByKey: focusSavedByokItem,
+    focusFallback: focusHostedCreditsFallback,
+  });
+
+  async function handleDeleteByokKey(): Promise<void> {
+    recordByokRemoval("saved-byok", 0);
+    const ok = await handleDeleteSavedByok();
+    if (!ok) {
+      clearPendingByokRemoval();
+    }
+  }
 
   const identityKeys = useMemo(
     () => identities.map((id) => `${id.provider}-${id.providerUserId}`),
@@ -165,7 +196,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
       </div>
 
       <div className="settings-grid">
-        <div className="panel">
+        <div ref={hostedCreditsFallbackRef} className="panel" tabIndex={-1}>
           <PanelHeader title="Hosted Credits">
             <span className="tile-tag">
               {buildCreditMeterProps(credits, sessionByokActive).valueText}
@@ -186,7 +217,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
                 type="button"
                 className="btn btn-sm"
                 disabled={isDeletingByok || isSavingByok}
-                onClick={() => void handleDeleteSavedByok()}
+                onClick={() => void handleDeleteByokKey()}
               >
                 Delete saved D1 BYOK key
               </button>

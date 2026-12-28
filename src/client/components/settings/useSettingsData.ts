@@ -44,7 +44,7 @@ export interface SettingsController {
   readonly dispose: () => void;
   readonly savePrefs: (patch: Partial<PreferencesData>) => Promise<void>;
   readonly saveByok: (rawInput: string, saveToD1: boolean) => Promise<void>;
-  readonly deleteSavedByok: () => Promise<void>;
+  readonly deleteSavedByok: () => Promise<boolean>;
   readonly unlink: (provider: string) => Promise<boolean>;
 }
 
@@ -66,7 +66,7 @@ export interface UseSettingsDataResult {
   readonly unlinkingProvider: string | null;
   readonly handleSavePrefs: (patch: Partial<PreferencesData>) => Promise<void>;
   readonly handleSaveByok: (e: FormEvent) => Promise<void>;
-  readonly handleDeleteSavedByok: () => Promise<void>;
+  readonly handleDeleteSavedByok: () => Promise<boolean>;
   readonly handleUnlink: (provider: string) => Promise<boolean>;
 }
 
@@ -104,15 +104,15 @@ export function createSettingsController(
     if (isCurrent(slice, seq)) fn(value);
   };
 
-  async function withPending<K extends keyof typeof pending>(
+  async function withPending<K extends keyof typeof pending, T>(
     key: K,
     setFlag: (value: boolean) => void,
-    task: () => Promise<void>,
-  ): Promise<void> {
+    task: () => Promise<T>,
+  ): Promise<T> {
     pending[key] += 1;
     setFlag(true);
     try {
-      await task();
+      return await task();
     } finally {
       pending[key] -= 1;
       if (pending[key] === 0) setFlag(false);
@@ -239,19 +239,19 @@ export function createSettingsController(
     });
   }
 
-  async function handleDeleteSavedByok(): Promise<void> {
+  async function handleDeleteSavedByok(): Promise<boolean> {
     const creditsSeq = nextSeq("credits");
     const auditSeq = userAuditLogEnabled ? nextSeq("auditLogs") : 0;
-    await withPending("deleteByok", sinks.setIsDeletingByok, async () => {
-      await deleteSavedByok({
+    return withPending("deleteByok", sinks.setIsDeletingByok, () =>
+      deleteSavedByok({
         userAuditLogEnabled,
         setCredits: guarded("credits", creditsSeq, sinks.setCredits),
         setAuditLogs: guarded("auditLogs", auditSeq, sinks.setAuditLogs),
         setStatusMsg: guarded("credits", creditsSeq, sinks.setStatusMsg),
         isCurrent: () => isCurrent("credits", creditsSeq),
         signal: mountController?.signal,
-      });
-    });
+      }),
+    );
   }
 
   async function unlink(provider: string): Promise<boolean> {
