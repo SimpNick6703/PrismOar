@@ -18,7 +18,16 @@ function parseStrictIsoWithTimezone(value: string): number | null {
   const fractional = match[7];
   const millisecond = fractional === undefined ? 0 : Number(fractional.padEnd(3, "0").slice(0, 3));
 
-  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+  if (
+    year < 1 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
     return null;
   }
 
@@ -54,7 +63,7 @@ function parseStrictIsoWithTimezone(value: string): number | null {
   return utcMs;
 }
 
-function roundInr4(value: number): number {
+export function roundInr4(value: number): number {
   if (!Number.isFinite(value) || Math.abs(value) >= 1e15) {
     return value;
   }
