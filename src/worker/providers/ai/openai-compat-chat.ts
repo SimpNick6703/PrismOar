@@ -213,16 +213,27 @@ export async function streamChatCompletion(
         throw new Error("Upstream SSE stream ended without content or completion marker.");
       }
 
-      let content = "";
+      const contentParts: string[] = [];
+      let contentLength = 0;
+      const batchDeltas: string[] = [];
       let model = input.model;
       let finishReason = "stop";
       let usage: ChatUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
       let sawDone = false;
       let sawFinishReason = false;
 
+      const flushBatchDeltas = (): void | Promise<void> => {
+        if (batchDeltas.length === 0) {
+          return;
+        }
+        const combined = batchDeltas.length === 1 ? (batchDeltas[0] ?? "") : batchDeltas.join("");
+        batchDeltas.length = 0;
+        return onDelta(combined);
+      };
+
       await readSseFrames(
         stream,
-        async (frame) => {
+        (frame) => {
           if (frame.event.toLowerCase() === "error") {
             throw new Error(describeUpstreamSseError(frame.data));
           }
@@ -257,13 +268,14 @@ export async function streamChatCompletion(
             const delta = parseRecord(firstChoice?.["delta"]);
             const deltaText = typeof delta?.["content"] === "string" ? delta["content"] : "";
             if (deltaText.length > 0) {
-              if (content.length + deltaText.length > MAX_SSE_CONTENT_CHARS) {
+              if (contentLength + deltaText.length > MAX_SSE_CONTENT_CHARS) {
                 throw new Error(
                   `SSE content exceeds the ${MAX_SSE_CONTENT_CHARS}-character limit.`,
                 );
               }
-              content += deltaText;
-              await onDelta(deltaText);
+              contentLength += deltaText.length;
+              contentParts.push(deltaText);
+              batchDeltas.push(deltaText);
             }
             const reason = asNonEmptyString(firstChoice?.["finish_reason"]);
             if (reason !== undefined) {
@@ -280,9 +292,11 @@ export async function streamChatCompletion(
           maxBytes: MAX_SSE_STREAM_BYTES,
           maxLineChars: MAX_SSE_LINE_CHARS,
           maxEventDataChars: MAX_SSE_CONTENT_CHARS,
+          onChunkEnd: flushBatchDeltas,
         },
       );
 
+      const content = contentParts.join("");
       if (!sawDone && !sawFinishReason && content.length === 0) {
         throw new Error("Upstream SSE stream ended without content or completion marker.");
       }

@@ -2,6 +2,7 @@ import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope, type ApiEnvelope } from "../../../shared/api-envelope.js";
 import { utcDateKey } from "../../../shared/format-time.js";
 import { COMPACTION_PRECHECK_SQL, estimateTokens } from "../../compaction.js";
+import { evaluateCreditPolicy } from "../../credits.js";
 import type { AppEnv } from "../../env.js";
 import {
   jsonResponse,
@@ -13,8 +14,9 @@ import {
 } from "../../http-utils.js";
 import { buildActivePromptsStatement } from "../../prompts.js";
 import { createChatCompletion, streamChatCompletion } from "../../providers/ai/openai-compat.js";
+import { parseCreditPolicyRows } from "../../settings-store.js";
 import { parseJsonRecord, runWithOptionalIdempotency } from "./ai-credentials.js";
-import { reserveHostedCredits } from "./turn-credits.js";
+import { buildReserveHostedCreditsStatements } from "./turn-credits.js";
 import {
   executePreparedTurn,
   persistStreamFailureLog,
@@ -24,6 +26,7 @@ import {
 import { runTurnPreflight } from "./turn-preflight.js";
 
 const ESTIMATED_HOSTED_TURN_INR = 0.5;
+const SSE_ENCODER = new TextEncoder();
 
 type PrepareTurnResult =
   | { readonly ok: true; readonly prepared: PreparedTurn }
@@ -66,24 +69,29 @@ async function prepareTurnExecution(params: {
 
   const estimatedInr = ESTIMATED_HOSTED_TURN_INR;
   let reservationId: string | null = null;
+  let dailyLimitInr = 0;
   if (creds.source === "hosted") {
-    const reserveRes = await reserveHostedCredits(
-      db,
-      requestId,
-      userId,
-      usageDate,
-      estimatedInr,
-      policyRows,
-      now,
-    );
-    if (!reserveRes.ok) {
-      return { ok: false, envelope: reserveRes.envelope };
+    const policy = parseCreditPolicyRows(policyRows, now);
+    const policyCheck = evaluateCreditPolicy(policy);
+    if (!policyCheck.allowed) {
+      return {
+        ok: false,
+        envelope: errorEnvelope({
+          requestId,
+          statusCode: 402,
+          responseCode: policyCheck.responseCode ?? "HOSTED_CREDITS_DISABLED",
+          message: "Hosted credits unavailable.",
+          retryable: false,
+        }),
+      };
     }
-    reservationId = reserveRes.reservationId;
+    dailyLimitInr = policy.dailyLimitInr;
+    reservationId = `res_${crypto.randomUUID()}`;
   }
 
-  // Wave 2: Record hosted credit reservation (if hosted), persist user message,
-  // load needed active prompts, run compaction aggregate pre-check, and fetch recent window.
+  // Wave 2: Atomically reserve hosted credits (if hosted), persist user message
+  // (guarded by reservation existence on hosted turns), load needed active prompts,
+  // run compaction aggregate pre-check, and fetch bounded recent window.
   const userMsgId = `msg_${crypto.randomUUID()}`;
   const promptSlugs = [`mode.${thread.mode}`, "chat.system", "compaction.summarize"];
   if (thread.title_source === "pending") {
@@ -92,24 +100,42 @@ async function prepareTurnExecution(params: {
   const promptsStmt = buildActivePromptsStatement(db, promptSlugs);
 
   const wave2Stmts: D1PreparedStatement[] = [];
+  let reservationInsertBatchIndex = -1;
   if (reservationId !== null) {
+    reservationInsertBatchIndex = wave2Stmts.length + 1;
+    wave2Stmts.push(
+      ...buildReserveHostedCreditsStatements(db, {
+        userId,
+        usageDate,
+        reservationId,
+        estimatedInr,
+        dailyLimitInr,
+        expiresAtMs: now + 120_000,
+        nowMs: now,
+      }),
+    );
     wave2Stmts.push(
       db
         .prepare(
-          `INSERT INTO credit_reservations (id, user_id, usage_date, estimated_inr, status, expires_at, created_at)
-           VALUES (?1, ?2, ?3, ?4, 'reserved', ?5, ?6)`,
+          `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
+           SELECT ?1, ?2, 'user', ?3, ?4, ?5
+           WHERE EXISTS (
+             SELECT 1 FROM credit_reservations
+             WHERE id = ?6 AND status = 'reserved'
+           )`,
         )
-        .bind(reservationId, userId, usageDate, estimatedInr, now + 120_000, now),
+        .bind(userMsgId, threadId, messageText, estimateTokens(messageText), now, reservationId),
+    );
+  } else {
+    wave2Stmts.push(
+      db
+        .prepare(
+          `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
+           VALUES (?1, ?2, 'user', ?3, ?4, ?5)`,
+        )
+        .bind(userMsgId, threadId, messageText, estimateTokens(messageText), now),
     );
   }
-  wave2Stmts.push(
-    db
-      .prepare(
-        `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
-         VALUES (?1, ?2, 'user', ?3, ?4, ?5)`,
-      )
-      .bind(userMsgId, threadId, messageText, estimateTokens(messageText), now),
-  );
   const promptsBatchIndex = promptsStmt !== null ? wave2Stmts.length : -1;
   if (promptsStmt !== null) {
     wave2Stmts.push(promptsStmt);
@@ -132,16 +158,6 @@ async function prepareTurnExecution(params: {
     wave2Results = await db.batch(wave2Stmts);
   } catch (err: unknown) {
     recordUpstreamDebugError(c, reservationStage, selectedModel, creds.source, err);
-    if (reservationId !== null) {
-      await db
-        .prepare(
-          `UPDATE credit_balances
-           SET reserved_inr = ROUND(MAX(0, reserved_inr - ?1), 4), updated_at = ?2
-           WHERE user_id = ?3 AND usage_date = ?4`,
-        )
-        .bind(estimatedInr, Date.now(), userId, usageDate)
-        .run();
-    }
     return {
       ok: false,
       envelope: errorEnvelope({
@@ -150,6 +166,22 @@ async function prepareTurnExecution(params: {
         responseCode: "CREDIT_RESERVATION_FAILED",
         message: "Could not reserve hosted credits.",
         retryable: true,
+      }),
+    };
+  }
+
+  if (
+    reservationInsertBatchIndex >= 0 &&
+    (wave2Results[reservationInsertBatchIndex]?.meta.changes ?? 0) !== 1
+  ) {
+    return {
+      ok: false,
+      envelope: errorEnvelope({
+        requestId,
+        statusCode: 429,
+        responseCode: "DAILY_CREDIT_LIMIT_REACHED",
+        message: "Daily hosted credit limit reached.",
+        retryable: false,
       }),
     };
   }
@@ -225,9 +257,9 @@ export function registerWorkspaceTurnRoutes(
         return jsonResponse(requestId, prep.envelope);
       }
 
-      const encoder = new TextEncoder();
       const streamAbort = new AbortController();
-      let writerClosed = false;
+      let streamClosed = false;
+      let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
       const abortStream = (): void => {
         if (!streamAbort.signal.aborted) {
           streamAbort.abort();
@@ -241,32 +273,43 @@ export function registerWorkspaceTurnRoutes(
         reqSignal.addEventListener("abort", abortStream, { once: true });
       }
 
-      const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>({
+      const readable = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+        },
         cancel() {
-          writerClosed = true;
+          streamClosed = true;
+          streamController = null;
           abortStream();
         },
       });
-      const writer = writable.getWriter();
 
-      const emit = async (event: string, data: unknown): Promise<void> => {
-        if (writerClosed || streamAbort.signal.aborted) {
+      const emit = (event: string, data: unknown): void => {
+        if (streamClosed || streamAbort.signal.aborted || streamController === null) {
           return;
         }
         try {
-          await writer.write(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+          streamController.enqueue(
+            SSE_ENCODER.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
+          );
         } catch {
-          writerClosed = true;
+          streamClosed = true;
+          streamController = null;
           abortStream();
         }
       };
-      const closeWriter = async (): Promise<void> => {
-        if (writerClosed) {
+      const closeStream = (): void => {
+        if (streamClosed) {
           return;
         }
-        writerClosed = true;
+        streamClosed = true;
+        const controller = streamController;
+        streamController = null;
+        if (controller === null) {
+          return;
+        }
         try {
-          await writer.close();
+          controller.close();
         } catch {
           // Ignore close errors if client already disconnected.
         }
@@ -277,15 +320,15 @@ export function registerWorkspaceTurnRoutes(
           await executePreparedTurn(prep.prepared, {
             mode: "stream",
             signal: streamAbort.signal,
-            onStart: async (startPayload) => {
-              await emit("start", startPayload);
+            onStart: (startPayload) => {
+              emit("start", startPayload);
             },
             runCompletion: (config, input) =>
-              streamChatCompletion(config, input, async (deltaText) => {
-                await emit("delta", { text: deltaText });
+              streamChatCompletion(config, input, (deltaText) => {
+                emit("delta", { text: deltaText });
               }),
-            onComplete: async (payload) => {
-              await emit("done", {
+            onComplete: (payload) => {
+              emit("done", {
                 requestId,
                 threadId: payload.threadId,
                 title: payload.title,
@@ -299,7 +342,7 @@ export function registerWorkspaceTurnRoutes(
               });
             },
             onError: async () => {
-              await emit("error", {
+              emit("error", {
                 requestId,
                 responseCode: "TURN_UPSTREAM_FAILED",
                 message: "Could not generate a response.",
@@ -316,7 +359,7 @@ export function registerWorkspaceTurnRoutes(
           });
         } finally {
           reqSignal.removeEventListener("abort", abortStream);
-          await closeWriter();
+          closeStream();
         }
       };
 

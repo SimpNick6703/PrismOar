@@ -8,6 +8,16 @@ export interface SseFrameReaderOptions {
   readonly maxBytes?: number | undefined;
   readonly maxLineChars?: number | undefined;
   readonly maxEventDataChars?: number | undefined;
+  readonly onChunkEnd?: (() => void | Promise<void>) | undefined;
+}
+
+function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "then" in value &&
+    typeof value.then === "function"
+  );
 }
 
 export interface SseFrameParser {
@@ -157,6 +167,7 @@ export async function readSseFrames(
   options: SseFrameReaderOptions = {},
 ): Promise<ReadSseFramesResult> {
   const maxBytes = options.maxBytes;
+  const onChunkEnd = options.onChunkEnd;
   const reader = stream.getReader();
   const decoder = new TextDecoder();
   const parser = createSseFrameParser(options);
@@ -181,10 +192,23 @@ export async function readSseFrames(
       const decoded = decoder.decode(value, { stream: true });
       const frames = parser.push(decoded);
       for (const frame of frames) {
-        const keepGoing = await onFrame(frame);
+        const rawKeepGoing = onFrame(frame);
+        const keepGoing = isPromiseLike(rawKeepGoing) ? await rawKeepGoing : rawKeepGoing;
         if (keepGoing === false) {
+          if (onChunkEnd !== undefined) {
+            const endRes = onChunkEnd();
+            if (isPromiseLike(endRes)) {
+              await endRes;
+            }
+          }
           stoppedEarly = true;
           return { totalBytes, stoppedEarly };
+        }
+      }
+      if (onChunkEnd !== undefined) {
+        const endRes = onChunkEnd();
+        if (isPromiseLike(endRes)) {
+          await endRes;
         }
       }
     }
@@ -192,10 +216,23 @@ export async function readSseFrames(
     const tailText = decoder.decode();
     const tailFrames = [...parser.push(tailText), ...parser.flush()];
     for (const frame of tailFrames) {
-      const keepGoing = await onFrame(frame);
+      const rawKeepGoing = onFrame(frame);
+      const keepGoing = isPromiseLike(rawKeepGoing) ? await rawKeepGoing : rawKeepGoing;
       if (keepGoing === false) {
+        if (onChunkEnd !== undefined) {
+          const endRes = onChunkEnd();
+          if (isPromiseLike(endRes)) {
+            await endRes;
+          }
+        }
         stoppedEarly = true;
         return { totalBytes, stoppedEarly };
+      }
+    }
+    if (onChunkEnd !== undefined) {
+      const endRes = onChunkEnd();
+      if (isPromiseLike(endRes)) {
+        await endRes;
       }
     }
     return { totalBytes, stoppedEarly };

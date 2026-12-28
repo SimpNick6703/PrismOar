@@ -282,6 +282,76 @@ describe("streamChatCompletion", () => {
       ),
     ).rejects.toThrow("status 503");
   });
+
+  it("coalesces multiple deltas per reader.read() chunk, flushes before mid-chunk [DONE], and flushes trailing tail lines", async () => {
+    const encoder = new TextEncoder();
+
+    // Case 1: Multiple delta frames in one chunk coalesce into one onDelta call,
+    // and mid-chunk [DONE] flushes pending deltas before returning.
+    const coalescedChunks = [
+      encoder.encode(
+        [
+          'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"Alpha "}}]}',
+          'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"Beta "}}]}',
+          'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"Gamma"}}]}',
+          "",
+        ].join("\n\n"),
+      ),
+      encoder.encode(
+        [
+          'data: {"model":"sarvam-105b","choices":[{"delta":{"content":" Delta"}}]}',
+          'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"!"},"finish_reason":"stop"}]}',
+          "data: [DONE]",
+          'data: {"model":"sarvam-105b","choices":[{"delta":{"content":" IGNORED"}}]}',
+          "",
+        ].join("\n\n"),
+      ),
+    ];
+    const coalescedFetch = vi.fn<typeof fetch>(
+      async () =>
+        new Response(createByteStream(coalescedChunks), {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+    );
+
+    const coalescedDeltas: string[] = [];
+    const coalescedRes = await streamChatCompletion(
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "sk-test" },
+      { model: "sarvam-105b", messages: [{ role: "user", content: "Hi" }] },
+      (delta) => {
+        coalescedDeltas.push(delta);
+      },
+      coalescedFetch,
+    );
+    expect(coalescedDeltas).toEqual(["Alpha Beta Gamma", " Delta!"]);
+    expect(coalescedRes.content).toBe("Alpha Beta Gamma Delta!");
+
+    // Case 2: Trailing tail line without a trailing blank line is flushed on EOF.
+    const tailFetch = vi.fn<typeof fetch>(
+      async () =>
+        new Response(
+          createByteStream([
+            encoder.encode(
+              'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"Tail ok"},"finish_reason":"stop"}]}',
+            ),
+          ]),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        ),
+    );
+    const tailDeltas: string[] = [];
+    const tailRes = await streamChatCompletion(
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "sk-test" },
+      { model: "sarvam-105b", messages: [{ role: "user", content: "Hi" }] },
+      async (delta) => {
+        await Promise.resolve();
+        tailDeltas.push(delta);
+      },
+      tailFetch,
+    );
+    expect(tailDeltas).toEqual(["Tail ok"]);
+    expect(tailRes.content).toBe("Tail ok");
+  });
 });
 
 describe("POST /api/threads/:id/turn SSE streaming", () => {
@@ -323,17 +393,21 @@ describe("POST /api/threads/:id/turn SSE streaming", () => {
 
       const reqBody = JSON.parse(String(init?.body ?? "{}")) as { stream?: boolean };
       expect(reqBody.stream).toBe(true);
-      const sse = [
-        'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"First "}}]}',
+      const encoder = new TextEncoder();
+      const firstChunk = 'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"First "}}]}\n\n';
+      const secondChunk = [
         'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"chunk"},"finish_reason":"stop"}]}',
         'data: {"model":"sarvam-105b","choices":[],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}}',
         "data: [DONE]",
         "",
       ].join("\n\n");
-      return new Response(createByteStream([new TextEncoder().encode(sse)]), {
-        status: 200,
-        headers: { "Content-Type": "text/event-stream" },
-      });
+      return new Response(
+        createByteStream([encoder.encode(firstChunk), encoder.encode(secondChunk)]),
+        {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        },
+      );
     });
 
     const { ctx, flush } = makeWaitUntilCtx();
@@ -479,6 +553,23 @@ describe("POST /api/threads/:id/turn SSE streaming", () => {
       .prepare(`SELECT response_code FROM request_logs WHERE request_id = ?`)
       .get(exhaustedRes.headers.get("X-Request-Id") ?? "") as { response_code: string } | undefined;
     expect(logRow?.response_code).toBe("DAILY_CREDIT_LIMIT_REACHED");
+
+    const reservationCount = harness.sqlite
+      .prepare(`SELECT COUNT(*) AS cnt FROM credit_reservations WHERE user_id = ?`)
+      .get(harness.userId) as { cnt: number };
+    const messageCount = harness.sqlite
+      .prepare(`SELECT COUNT(*) AS cnt FROM messages WHERE thread_id = ?`)
+      .get(harness.threadId) as { cnt: number };
+    const ftsCount = harness.sqlite
+      .prepare(`SELECT COUNT(*) AS cnt FROM messages_fts WHERE thread_id = ?`)
+      .get(harness.threadId) as { cnt: number };
+    const balance = harness.sqlite
+      .prepare(`SELECT reserved_inr FROM credit_balances WHERE user_id = ? LIMIT 1`)
+      .get(harness.userId) as { reserved_inr: number } | undefined;
+    expect(reservationCount.cnt).toBe(0);
+    expect(messageCount.cnt).toBe(0);
+    expect(ftsCount.cnt).toBe(0);
+    expect(balance?.reserved_inr ?? 0).toBe(0);
   });
 
   it("keeps standard JSON ApiEnvelope when caller omits stream/Accept or supplies Idempotency-Key", async () => {
@@ -831,7 +922,7 @@ describe("POST /api/threads/:id/turn disconnect aborts and shared pipeline parit
     expect(reservation?.status).toBe("released");
   });
 
-  it("rolls back reserved credits when Wave 2 D1 batch fails on both SSE and JSON paths", async () => {
+  it("rolls back Wave 2 atomically on D1 failure without manual compensating UPDATE on both SSE and JSON paths", async () => {
     for (const wantsStream of [true, false]) {
       const harness = await createStreamHarness();
       const baseDb = harness.env.DB;
@@ -839,13 +930,23 @@ describe("POST /api/threads/:id/turn disconnect aborts and shared pipeline parit
         throw new Error("Expected DB in stream harness");
       }
       const origBatch = baseDb.batch.bind(baseDb);
+      const origPrepare = baseDb.prepare.bind(baseDb);
       let batchCalls = 0;
+      let manualCompensationUpdates = 0;
       const wrappedDb = {
-        prepare: baseDb.prepare.bind(baseDb),
+        prepare(sql: string) {
+          if (
+            sql.includes("UPDATE credit_balances") &&
+            sql.includes("MAX(0, reserved_inr - ?1)")
+          ) {
+            manualCompensationUpdates += 1;
+          }
+          return origPrepare(sql);
+        },
         async batch(stmts: D1PreparedStatement[]) {
           batchCalls += 1;
-          // Batch 1 = preflight, Batch 2 = reserveHostedCredits, Batch 3 = Wave 2
-          if (batchCalls === 3) {
+          // Batch 1 = preflight, Batch 2 = Wave 2 (credit reservation + user message + prompts + precheck + recent)
+          if (batchCalls === 2) {
             throw new Error("Simulated Wave 2 D1 failure");
           }
           return origBatch(stmts);
@@ -877,11 +978,20 @@ describe("POST /api/threads/:id/turn disconnect aborts and shared pipeline parit
       expect(res.status).toBe(500);
       const body = (await res.json()) as { responseCode: string };
       expect(body.responseCode).toBe("CREDIT_RESERVATION_FAILED");
+      expect(manualCompensationUpdates).toBe(0);
 
       const balance = harness.sqlite
         .prepare(`SELECT reserved_inr FROM credit_balances WHERE user_id = ? LIMIT 1`)
         .get(harness.userId) as { reserved_inr: number } | undefined;
-      expect(balance?.reserved_inr).toBe(0);
+      expect(balance?.reserved_inr ?? 0).toBe(0);
+      const reservationCount = harness.sqlite
+        .prepare(`SELECT COUNT(*) AS cnt FROM credit_reservations WHERE user_id = ?`)
+        .get(harness.userId) as { cnt: number };
+      const messageCount = harness.sqlite
+        .prepare(`SELECT COUNT(*) AS cnt FROM messages WHERE thread_id = ?`)
+        .get(harness.threadId) as { cnt: number };
+      expect(reservationCount.cnt).toBe(0);
+      expect(messageCount.cnt).toBe(0);
     }
   });
 
@@ -967,8 +1077,8 @@ describe("POST /api/threads/:id/turn disconnect aborts and shared pipeline parit
       prepare: baseDb.prepare.bind(baseDb),
       async batch(stmts: D1PreparedStatement[]) {
         batchCalls += 1;
-        // Batch 1 = preflight, Batch 2 = reserveHostedCredits, Batch 3 = Wave 2, Batch 4 = settleOrReleaseOnTurnFailure
-        if (batchCalls === 4) {
+        // Batch 1 = preflight, Batch 2 = Wave 2, Batch 3 = settleOrReleaseOnTurnFailure
+        if (batchCalls === 3) {
           throw new Error("Simulated D1 failure during credit release");
         }
         return origBatch(stmts);
