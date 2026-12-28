@@ -847,4 +847,159 @@ describe("D1IdempotencyStore", () => {
       db.close();
     }
   });
+
+  it("executes 1 D1 RPC for fresh and reclaimed claims and 2 D1 RPCs for replays or conflicts", async () => {
+    const baseDb = createSqliteD1();
+    let rpcCount = 0;
+    const wrapStmt = (stmt: D1PreparedStatement): D1PreparedStatement => ({
+      bind(...values: unknown[]): D1PreparedStatement {
+        return wrapStmt(stmt.bind(...values));
+      },
+      async first<T = unknown>(colName?: string): Promise<T | null> {
+        rpcCount += 1;
+        return colName !== undefined ? stmt.first<T>(colName) : stmt.first<T>();
+      },
+      async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+        rpcCount += 1;
+        return stmt.run<T>();
+      },
+      async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+        rpcCount += 1;
+        return stmt.all<T>();
+      },
+      raw: (async (options?: { columnNames?: boolean }): Promise<unknown[]> => {
+        rpcCount += 1;
+        return options?.columnNames
+          ? stmt.raw({ columnNames: true })
+          : stmt.raw({ columnNames: false });
+      }) as D1PreparedStatement["raw"],
+    });
+
+    const countingDb: D1Database = {
+      prepare(query: string): D1PreparedStatement {
+        return wrapStmt(baseDb.prepare(query));
+      },
+      async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+        rpcCount += 1;
+        return baseDb.batch<T>(statements);
+      },
+      async exec(query: string): Promise<D1ExecResult> {
+        rpcCount += 1;
+        return baseDb.exec(query);
+      },
+      withSession(): D1DatabaseSession {
+        return baseDb.withSession();
+      },
+      async dump(): Promise<ArrayBuffer> {
+        return baseDb.dump();
+      },
+    };
+
+    try {
+      const session = await seedUserSession(baseDb, { nowMs: 1_000 });
+      const store = new D1IdempotencyStore(countingDb);
+      const key = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+      // 1. Fresh claim: 1 D1 RPC
+      rpcCount = 0;
+      const fresh = await store.tryClaim({
+        scope: "thread.turn",
+        userId: session.userId,
+        key,
+        requestHash: "hash-a",
+        nowMs: 1_000,
+        leaseMs: 60_000,
+      });
+      expect(fresh).toEqual({ kind: "claimed" });
+      expect(rpcCount).toBe(1);
+
+      // 2. Active in_progress conflict: 2 D1 RPCs
+      rpcCount = 0;
+      const inProgress = await store.tryClaim({
+        scope: "thread.turn",
+        userId: session.userId,
+        key,
+        requestHash: "hash-a",
+        nowMs: 5_000,
+        leaseMs: 60_000,
+      });
+      expect(inProgress).toEqual({ kind: "in_progress" });
+      expect(rpcCount).toBe(2);
+
+      // 3. Hash mismatch while in_progress: 2 D1 RPCs
+      rpcCount = 0;
+      const mismatch = await store.tryClaim({
+        scope: "thread.turn",
+        userId: session.userId,
+        key,
+        requestHash: "hash-other",
+        nowMs: 5_000,
+        leaseMs: 60_000,
+      });
+      expect(mismatch).toEqual({ kind: "hash_mismatch" });
+      expect(rpcCount).toBe(2);
+
+      // 4. Reclaim expired in_progress lease: 1 D1 RPC
+      rpcCount = 0;
+      const reclaimedLease = await store.tryClaim({
+        scope: "thread.turn",
+        userId: session.userId,
+        key,
+        requestHash: "hash-a",
+        nowMs: 62_000,
+        leaseMs: 60_000,
+      });
+      expect(reclaimedLease).toEqual({ kind: "claimed" });
+      expect(rpcCount).toBe(1);
+
+      // 5. Reclaim failed_retryable: 1 D1 RPC
+      await store.failRetryable("thread.turn", session.userId, key);
+      rpcCount = 0;
+      const reclaimedRetryable = await store.tryClaim({
+        scope: "thread.turn",
+        userId: session.userId,
+        key,
+        requestHash: "hash-a",
+        nowMs: 63_000,
+        leaseMs: 60_000,
+      });
+      expect(reclaimedRetryable).toEqual({ kind: "claimed" });
+      expect(rpcCount).toBe(1);
+
+      // 6. Replay completed envelope: 2 D1 RPCs
+      await store.complete(
+        "thread.turn",
+        session.userId,
+        key,
+        okEnvelope({ requestId: "req-rpc-1", data: { ok: true }, message: "OK" }),
+        64_000,
+      );
+      rpcCount = 0;
+      const replay = await store.tryClaim({
+        scope: "thread.turn",
+        userId: session.userId,
+        key,
+        requestHash: "hash-a",
+        nowMs: 65_000,
+        leaseMs: 60_000,
+      });
+      expect(replay.kind).toBe("replay");
+      expect(rpcCount).toBe(2);
+
+      // 7. Reclaim expired 24h TTL with different hash: 1 D1 RPC
+      rpcCount = 0;
+      const reclaimedExpired = await store.tryClaim({
+        scope: "thread.turn",
+        userId: session.userId,
+        key,
+        requestHash: "hash-brand-new",
+        nowMs: 64_000 + 86_400_000 + 1,
+        leaseMs: 60_000,
+      });
+      expect(reclaimedExpired).toEqual({ kind: "claimed" });
+      expect(rpcCount).toBe(1);
+    } finally {
+      baseDb.close();
+    }
+  });
 });

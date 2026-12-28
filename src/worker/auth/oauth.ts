@@ -1,7 +1,7 @@
 import { parseRecord } from "../../shared/runtime-guards.js";
 import { generateOpaqueToken } from "../crypto.js";
 import type { AppEnv } from "../env.js";
-import { safeFetch } from "../outbound-fetch.js";
+import { readBoundedResponseJson, safeFetch } from "../outbound-fetch.js";
 import { discordAuthProvider } from "../providers/auth/discord.js";
 import { githubAuthProvider } from "../providers/auth/github.js";
 import type {
@@ -11,6 +11,8 @@ import type {
 } from "../providers/auth/provider.js";
 import { createAuthRegistry } from "../providers/auth/registry.js";
 import { assertSafeHttpsUrl } from "../security.js";
+
+const MAX_OAUTH_RESPONSE_BYTES = 64 * 1024;
 
 const BUILTIN_PROVIDERS: readonly AuthProvider[] = [
   discordAuthProvider,
@@ -150,7 +152,10 @@ export async function exchangeOAuthCode(
       if (!tokenRes.ok) {
         throw new Error(`OAuth token exchange failed (${tokenRes.status}).`);
       }
-      const rawTokenJson: unknown = await tokenRes.json();
+      const rawTokenJson: unknown = await readBoundedResponseJson(
+        tokenRes,
+        MAX_OAUTH_RESPONSE_BYTES,
+      );
       const parsedTokenJson = parseRecord(rawTokenJson);
       if (parsedTokenJson === null) {
         throw new Error("OAuth provider returned a non-object token response.");
@@ -180,7 +185,10 @@ export async function exchangeOAuthCode(
       if (!infoRes.ok) {
         throw new Error(`OAuth profile fetch failed (${infoRes.status}).`);
       }
-      const rawProfileJson: unknown = await infoRes.json();
+      const rawProfileJson: unknown = await readBoundedResponseJson(
+        infoRes,
+        MAX_OAUTH_RESPONSE_BYTES,
+      );
       const profileJson = parseRecord(rawProfileJson);
       if (profileJson === null) {
         throw new Error("OAuth provider returned a non-object profile response.");

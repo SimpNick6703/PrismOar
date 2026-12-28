@@ -329,22 +329,27 @@ describe("Git Smart HTTP packfile builder and pusher", () => {
       return new Response(stream, { status: 200 });
     });
     await expect(pushInitialCommitToArtifacts(baseParams, oversizedFetch)).rejects.toThrow(
-      /exceeded/i,
+      /exceeds/i,
     );
     expect(cancelled).toBe(true);
 
-    // Synthetic response with null body falls back to bounded arrayBuffer read.
+    // Synthetic response with null body returns empty bytes without calling unbounded arrayBuffer().
+    const arrayBufferSpy = vi.fn(async () =>
+      new TextEncoder().encode("000eunpack ok\n0017ok refs/heads/main\n0000").buffer,
+    );
     const nullBodyResponse = {
       ok: true,
       status: 200,
       headers: new Headers(),
       body: null,
-      arrayBuffer: async () =>
-        new TextEncoder().encode("000eunpack ok\n0017ok refs/heads/main\n0000").buffer,
+      bodyUsed: false,
+      arrayBuffer: arrayBufferSpy,
     } as unknown as Response;
     const nullBodyFetch = vi.fn<typeof fetch>(async () => nullBodyResponse);
-    const nullBodyRes = await pushInitialCommitToArtifacts(baseParams, nullBodyFetch);
-    expect(nullBodyRes.commitSha).toMatch(/^[0-9a-f]{40}$/);
+    await expect(pushInitialCommitToArtifacts(baseParams, nullBodyFetch)).rejects.toThrow(
+      /unpack ok/i,
+    );
+    expect(arrayBufferSpy).not.toHaveBeenCalled();
 
     // Invalid reserved pkt-line length (< 4 and non-zero) is rejected.
     expect(() => parsePktLineLines(new TextEncoder().encode("0003"))).toThrow(/pkt-line/i);

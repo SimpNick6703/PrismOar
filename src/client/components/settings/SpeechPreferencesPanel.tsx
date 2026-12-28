@@ -1,5 +1,5 @@
 import type { ReactElement } from "react";
-import { TTS_LANGUAGES } from "../../../shared/doc-intel.js";
+import { TTS_LANGUAGES } from "../../doc-intel-languages.js";
 import {
   voicePresetsForModel,
   type TtsModelId,

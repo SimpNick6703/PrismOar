@@ -6,8 +6,8 @@ import {
   type ReactElement,
   type RefObject,
 } from "react";
-import { TTS_LANGUAGES } from "../../../shared/doc-intel.js";
 import { formatLocalDateTime } from "../../../shared/format-time.js";
+import { TTS_LANGUAGES } from "../../doc-intel-languages.js";
 import type { WorkspaceMessage } from "../../workspace-state.js";
 import { getTtsPreferences } from "../../tts-prefs.js";
 import { FormField } from "../FormField.js";
