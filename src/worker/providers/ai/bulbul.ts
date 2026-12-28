@@ -65,16 +65,19 @@ export function decodeBase64WithLookupTable(raw: string): Uint8Array<ArrayBuffer
   if (len === 0) {
     return new Uint8Array(0);
   }
-  if (len % 4 === 1) {
-    throw new Error("TTS response contained invalid base64 audio data.");
-  }
   let padding = 0;
   if (cleaned.endsWith("==")) {
     padding = 2;
   } else if (cleaned.endsWith("=")) {
     padding = 1;
   }
+  if (padding > 0 && len % 4 !== 0) {
+    throw new Error("TTS response contained invalid base64 audio data.");
+  }
   const effectiveLen = len - padding;
+  if (effectiveLen === 0 || effectiveLen % 4 === 1) {
+    throw new Error("TTS response contained invalid base64 audio data.");
+  }
   const outLen = Math.floor((effectiveLen * 3) / 4);
   if (outLen > MAX_TTS_AUDIO_BYTES) {
     throw new Error(`TTS decoded audio exceeds the ${MAX_TTS_AUDIO_BYTES}-byte limit.`);

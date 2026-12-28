@@ -10,6 +10,7 @@ import {
   parseThreadUpdatedResult,
   parseTranscriptSearchHits,
   parseTurnResponse,
+  wrapNodeLabel,
 } from "../../src/client/components/workspace/parsers.js";
 
 describe("workspace client parsers", () => {
@@ -213,6 +214,35 @@ describe("workspace client parsers", () => {
         deduplicated: false,
       });
       expect(parseThreadImportResult({ id: "t-2" })).toBeNull();
+    });
+  });
+
+  describe("wrapNodeLabel", () => {
+    it("never exceeds maxCharsPerLine or emits double-truncated ellipsis on narrow widths", () => {
+      const wrapped = wrapNodeLabel("a bbbbb", 3, 2);
+      expect(wrapped.truncated).toBe(true);
+      expect(wrapped.lines.length).toBeLessThanOrEqual(2);
+      for (const line of wrapped.lines) {
+        expect(line.length).toBeLessThanOrEqual(3);
+        expect(line).not.toBe("....");
+      }
+    });
+
+    it("wraps long single words across all available maxLines", () => {
+      const fitsInThree = wrapNodeLabel("a".repeat(50), 20, 3);
+      expect(fitsInThree.lines).toHaveLength(3);
+      expect(fitsInThree.truncated).toBe(false);
+      for (const line of fitsInThree.lines) {
+        expect(line.length).toBeLessThanOrEqual(20);
+      }
+
+      const overflowsThree = wrapNodeLabel("a".repeat(65), 20, 3);
+      expect(overflowsThree.lines).toHaveLength(3);
+      expect(overflowsThree.truncated).toBe(true);
+      expect(overflowsThree.lines[2]?.endsWith("...")).toBe(true);
+      for (const line of overflowsThree.lines) {
+        expect(line.length).toBeLessThanOrEqual(20);
+      }
     });
   });
 });

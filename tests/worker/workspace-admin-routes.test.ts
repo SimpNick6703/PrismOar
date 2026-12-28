@@ -668,3 +668,170 @@ describe("atomic last-admin and last-identity delete guards", () => {
     }
   });
 });
+
+describe("admin OTLP atomicity and missing-delete 404 guards", () => {
+  it("leaves zero rows in otlp_destinations, encrypted_secrets, and audit_logs when OTLP secret encryption fails", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      const creds = await seedAuthenticatedUser(
+        harness.db,
+        "usr_otlp_atom",
+        [{ provider: "github", providerUserId: "otlp_admin" }],
+        [{ provider: "github", providerUserId: "otlp_admin" }],
+      );
+      const env = {
+        DB: harness.db,
+        APP_ORIGIN: TEST_ORIGIN,
+        ENVIRONMENT: "production",
+        // Invalid key length (decodes to 5 bytes instead of 32) causes encryptWithAad to throw.
+        CREDENTIAL_ENCRYPTION_KEY: "c2hvcnQ=",
+      };
+
+      const res = await worker.fetch(
+        new Request(`${TEST_ORIGIN}/api/admin/observability/destinations`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: TEST_ORIGIN,
+            Cookie: `__Host-session=${creds.sessionToken}; __Host-csrf=${creds.csrfToken}`,
+            "X-CSRF-Token": creds.csrfToken,
+          },
+          body: JSON.stringify({
+            name: "Broken Enc OTLP",
+            endpointUrl: "https://otlp.example.com/v1/traces",
+            authorization: "Bearer super-secret-value",
+          }),
+        }),
+        env,
+      );
+      expect(res.status).toBe(500);
+
+      const destCount = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM otlp_destinations")
+        .get() as { cnt: number };
+      expect(destCount.cnt).toBe(0);
+
+      const secretCount = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM encrypted_secrets")
+        .get() as { cnt: number };
+      expect(secretCount.cnt).toBe(0);
+
+      const auditCount = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'otlp.create'")
+        .get() as { cnt: number };
+      expect(auditCount.cnt).toBe(0);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("commits otlp_destinations and encrypted_secrets together and returns 404 without audit logs on missing deletes", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      const creds = await seedAuthenticatedUser(
+        harness.db,
+        "usr_admin_del_404",
+        [{ provider: "github", providerUserId: "del_admin" }],
+        [{ provider: "github", providerUserId: "del_admin" }],
+      );
+      const validKey = btoa("0123456789abcdef0123456789abcdef");
+      const env = {
+        DB: harness.db,
+        APP_ORIGIN: TEST_ORIGIN,
+        ENVIRONMENT: "production",
+        CREDENTIAL_ENCRYPTION_KEY: validKey,
+      };
+
+      // Deleting a nonexistent OTLP destination returns 404 and writes 0 audit logs.
+      const missingDestRes = await worker.fetch(
+        buildDeleteRequest("/api/admin/observability/destinations/otlp_does_not_exist", creds),
+        env,
+      );
+      expect(missingDestRes.status).toBe(404);
+      const missingDestBody = (await missingDestRes.json()) as ApiEnvelope<null>;
+      expect(missingDestBody.responseCode).toBe("DESTINATION_NOT_FOUND");
+
+      const otlpDeleteAuditsBefore = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'otlp.delete'")
+        .get() as { cnt: number };
+      expect(otlpDeleteAuditsBefore.cnt).toBe(0);
+
+      // Deleting a nonexistent secret returns 404 and writes 0 audit logs.
+      const missingSecretRes = await worker.fetch(
+        buildDeleteRequest("/api/admin/secrets/NONEXISTENT_KEY", creds),
+        env,
+      );
+      expect(missingSecretRes.status).toBe(404);
+      const missingSecretBody = (await missingSecretRes.json()) as ApiEnvelope<null>;
+      expect(missingSecretBody.responseCode).toBe("SECRET_NOT_FOUND");
+
+      const secretDeleteAuditsBefore = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'secret.delete'")
+        .get() as { cnt: number };
+      expect(secretDeleteAuditsBefore.cnt).toBe(0);
+
+      // Creating an OTLP destination with authorization commits both rows atomically.
+      const createRes = await worker.fetch(
+        new Request(`${TEST_ORIGIN}/api/admin/observability/destinations`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: TEST_ORIGIN,
+            Cookie: `__Host-session=${creds.sessionToken}; __Host-csrf=${creds.csrfToken}`,
+            "X-CSRF-Token": creds.csrfToken,
+          },
+          body: JSON.stringify({
+            name: "Valid OTLP",
+            endpointUrl: "https://otlp.example.com/v1/traces",
+            authorization: "Bearer valid-token-1234",
+          }),
+        }),
+        env,
+      );
+      expect(createRes.status).toBe(201);
+      const createBody = (await createRes.json()) as ApiEnvelope<{ id: string; hasAuth: boolean }>;
+      expect(createBody.data?.hasAuth).toBe(true);
+      const createdId = createBody.data?.id ?? "";
+      expect(createdId.startsWith("otlp_")).toBe(true);
+
+      // Deleting the existing destination succeeds with 200 and writes 1 audit log.
+      const deleteDestRes = await worker.fetch(
+        buildDeleteRequest(`/api/admin/observability/destinations/${createdId}`, creds),
+        env,
+      );
+      expect(deleteDestRes.status).toBe(200);
+      const otlpDeleteAuditsAfter = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'otlp.delete'")
+        .get() as { cnt: number };
+      expect(otlpDeleteAuditsAfter.cnt).toBe(1);
+
+      // Upserting and deleting an existing secret succeeds with 200 and writes 1 audit log.
+      const upsertRes = await worker.fetch(
+        new Request(`${TEST_ORIGIN}/api/admin/secrets/TEST_SECRET_KEY`, {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: TEST_ORIGIN,
+            Cookie: `__Host-session=${creds.sessionToken}; __Host-csrf=${creds.csrfToken}`,
+            "X-CSRF-Token": creds.csrfToken,
+          },
+          body: JSON.stringify({ value: "secret-value-9999" }),
+        }),
+        env,
+      );
+      expect(upsertRes.status).toBe(200);
+
+      const deleteSecretRes = await worker.fetch(
+        buildDeleteRequest("/api/admin/secrets/TEST_SECRET_KEY", creds),
+        env,
+      );
+      expect(deleteSecretRes.status).toBe(200);
+      const secretDeleteAuditsAfter = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'secret.delete'")
+        .get() as { cnt: number };
+      expect(secretDeleteAuditsAfter.cnt).toBe(1);
+    } finally {
+      harness.close();
+    }
+  });
+});

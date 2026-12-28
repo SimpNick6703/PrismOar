@@ -12,7 +12,6 @@ import type { LearningMap as LearningMapModel } from "../../../shared/learning-m
 import { apiFetch } from "../../api.js";
 import {
   formatSubmitError,
-  rollbackFailedMessage,
   type WorkspaceMessage,
   type WorkspaceModelItem,
 } from "../../workspace-state.js";
@@ -23,14 +22,13 @@ import {
   parseThreadDetail,
   parseThreadImportResult,
   parseThreadSummaries,
-  parseThreadSummary,
   parseThreadUpdatedResult,
   parseTranscriptSearchHits,
   type CreditsSummary,
   type ThreadCompactionSummary,
   type ThreadSummary,
 } from "./parsers.js";
-import { streamWorkspaceTurn } from "./turn-stream.js";
+import { PENDING_THREAD_LOCK_KEY, useTurnSubmission } from "./useTurnSubmission.js";
 import type { WorkspacePrefetch } from "./workspace-prefetch.js";
 
 /**
@@ -49,9 +47,7 @@ export function createCreditsRefresher(deps: {
     const token = ++seq;
     try {
       const credRes = await fetchApi("/api/me/credits", parseCreditsSummary);
-      if (!deps.isMounted() || token !== seq) {
-        return;
-      }
+      if (!deps.isMounted() || token !== seq) return;
       if (credRes.ok && credRes.envelope?.data) {
         deps.onCredits(credRes.envelope.data);
       }
@@ -59,6 +55,26 @@ export function createCreditsRefresher(deps: {
       // Non-blocking background refresh: retain prior credits pill on transient errors.
     }
   };
+}
+
+interface ThreadDetailMessageRecord {
+  readonly id: string;
+  readonly role: string;
+  readonly contentText: string;
+  readonly createdAt: number;
+}
+
+function toWorkspaceMessages(messages: readonly ThreadDetailMessageRecord[]): WorkspaceMessage[] {
+  return messages.map((m) => ({
+    id: m.id,
+    role: m.role === "user" ? "user" : m.role === "assistant" ? "assistant" : "system",
+    text: m.contentText,
+    createdAtMs: m.createdAt,
+  }));
+}
+
+function isAbortDomError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === "AbortError";
 }
 
 export interface UseThreadActionsParams {
@@ -89,6 +105,7 @@ export interface UseThreadActionsParams {
 
 export interface UseThreadActionsResult {
   readonly sending: boolean;
+  readonly sendingThreadIds: ReadonlySet<string>;
   readonly streamingMessageId: string | null;
   readonly streamStatusMessage: string | null;
   readonly renaming: boolean;
@@ -111,38 +128,19 @@ export interface UseThreadActionsResult {
 }
 
 /**
- * Orchestrates workspace thread CRUD, cursor pagination, turn submission,
- * transcript search, JSON import, and non-blocking credits refresh with
- * AbortController, monotonic sequence tokens, and active-thread race guards.
+ * Orchestrates workspace thread CRUD, cursor pagination, turn submission
+ * (delegated to `useTurnSubmission`), transcript search, JSON import, and
+ * non-blocking credits refresh with AbortController, monotonic sequence tokens,
+ * mount guards, and active-thread race guards.
  */
-export function useThreadActions({
-  signedIn,
-  activeBundle,
-  activeThreadIdRef,
-  activeTopicTitle,
-  learningMap,
-  models,
-  selectedModel,
-  selectedNodeId,
-  workspacePrefetch,
-  onThreadsLoaded,
-  setThreads,
-  setActiveThreadId,
-  setUsingStarterPreview,
-  setActiveTopicTitle,
-  setSelectedNodeId,
-  setMessages,
-  setLastRequestId,
-  setExportStatus,
-  setWorkspaceError,
-  setCredits,
-  requestViewReset,
-  requestComposerText,
-  clearGitSnapshot,
-}: UseThreadActionsParams): UseThreadActionsResult {
-  const [sending, setSending] = useState(false);
-  const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
-  const [streamStatusMessage, setStreamStatusMessage] = useState<string | null>(null);
+export function useThreadActions(params: UseThreadActionsParams): UseThreadActionsResult {
+  const {
+    signedIn, activeThreadIdRef, workspacePrefetch, onThreadsLoaded, setThreads,
+    setActiveThreadId, setUsingStarterPreview, setActiveTopicTitle, setSelectedNodeId,
+    setMessages, setLastRequestId, setExportStatus, setWorkspaceError, setCredits,
+    requestViewReset, requestComposerText, clearGitSnapshot,
+  } = params;
+
   const [renaming, setRenaming] = useState(false);
   const [renameError, setRenameError] = useState<string | null>(null);
   const [deletingThread, setDeletingThread] = useState(false);
@@ -170,6 +168,31 @@ export function useThreadActions({
     });
   }
 
+  const turn = useTurnSubmission({
+    mountedRef,
+    signedIn,
+    activeBundle: params.activeBundle,
+    activeThreadIdRef,
+    activeTopicTitle: params.activeTopicTitle,
+    learningMap: params.learningMap,
+    models: params.models,
+    selectedModel: params.selectedModel,
+    selectedNodeId: params.selectedNodeId,
+    setThreads,
+    setActiveThreadId,
+    setActiveTopicTitle,
+    setMessages,
+    setLastRequestId,
+    setExportStatus,
+    setWorkspaceError,
+    onRefreshCredits: () => {
+      void refreshCreditsRef.current?.();
+    },
+  });
+
+  const { abortThreadTurn, abortAllTurns, resetStreamUiState } = turn;
+  const sending = turn.sendingThreadIds.has(activeThreadIdRef.current ?? PENDING_THREAD_LOCK_KEY);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -177,8 +200,9 @@ export function useThreadActions({
       openAbortRef.current?.abort();
       earlierAbortRef.current?.abort();
       searchAbortRef.current?.abort();
+      abortAllTurns();
     };
-  }, []);
+  }, [abortAllTurns]);
 
   const resetThreadLocalState = useCallback((): void => {
     openSeqRef.current += 1;
@@ -190,6 +214,7 @@ export function useThreadActions({
     earlierAbortRef.current = null;
     searchAbortRef.current?.abort();
     searchAbortRef.current = null;
+    abortAllTurns();
     setRenameError(null);
     setDeleteThreadError(null);
     setSearchNote(null);
@@ -197,13 +222,15 @@ export function useThreadActions({
     setHasMoreMessages(false);
     setNextBeforeCursor(null);
     setLoadingEarlier(false);
-    setStreamingMessageId(null);
-    setStreamStatusMessage(null);
+    resetStreamUiState();
     clearGitSnapshot();
-  }, [clearGitSnapshot]);
+  }, [abortAllTurns, clearGitSnapshot, resetStreamUiState]);
 
   const handleOpenThread = useCallback(
     async (threadId: string): Promise<void> => {
+      if (activeThreadIdRef.current !== threadId) {
+        abortThreadTurn(activeThreadIdRef.current);
+      }
       openAbortRef.current?.abort();
       earlierAbortRef.current?.abort();
       const controller = new AbortController();
@@ -211,17 +238,13 @@ export function useThreadActions({
       const seq = ++openSeqRef.current;
 
       try {
-        const prefetchedPromise =
-          workspacePrefetch?.consumeThreadDetail(threadId, parseThreadDetail) ?? null;
-        const res =
-          prefetchedPromise !== null
-            ? await prefetchedPromise
-            : await apiFetch(`/api/threads/${encodeURIComponent(threadId)}`, parseThreadDetail, {
-                signal: controller.signal,
-              });
-        if (!mountedRef.current || controller.signal.aborted || seq !== openSeqRef.current) {
-          return;
-        }
+        const prefetched = workspacePrefetch?.consumeThreadDetail(threadId, parseThreadDetail) ?? null;
+        const res = prefetched !== null
+          ? await prefetched
+          : await apiFetch(`/api/threads/${encodeURIComponent(threadId)}`, parseThreadDetail, {
+              signal: controller.signal,
+            });
+        if (!mountedRef.current || controller.signal.aborted || seq !== openSeqRef.current) return;
         if (res.ok && res.envelope?.data) {
           const detail = res.envelope.data;
           activeThreadIdRef.current = threadId;
@@ -238,17 +261,9 @@ export function useThreadActions({
           setHasMoreMessages(detail.pagination?.hasMore ?? false);
           setNextBeforeCursor(detail.pagination?.nextBefore ?? null);
           setLoadingEarlier(false);
-          setStreamingMessageId(null);
-          setStreamStatusMessage(null);
+          resetStreamUiState();
           requestViewReset();
-          setMessages(
-            detail.messages.map((m) => ({
-              id: m.id,
-              role: m.role === "user" ? "user" : m.role === "assistant" ? "assistant" : "system",
-              text: m.contentText,
-              createdAtMs: m.createdAt,
-            })),
-          );
+          setMessages(toWorkspaceMessages(detail.messages));
         } else {
           setLastRequestId(res.envelope?.requestId ?? null);
           setExportStatus(res.envelope?.message ?? "Could not open thread.");
@@ -261,29 +276,16 @@ export function useThreadActions({
           }
         }
       } catch (err: unknown) {
-        if (
-          !mountedRef.current ||
-          controller.signal.aborted ||
-          seq !== openSeqRef.current ||
-          (err instanceof DOMException && err.name === "AbortError")
-        ) {
+        if (!mountedRef.current || controller.signal.aborted || seq !== openSeqRef.current || isAbortDomError(err)) {
           return;
         }
         setExportStatus(formatSubmitError(err, "Could not open thread."));
       }
     },
     [
-      activeThreadIdRef,
-      clearGitSnapshot,
-      requestViewReset,
-      setActiveThreadId,
-      setActiveTopicTitle,
-      setExportStatus,
-      setLastRequestId,
-      setMessages,
-      setThreads,
-      setUsingStarterPreview,
-      workspacePrefetch,
+      abortThreadTurn, activeThreadIdRef, clearGitSnapshot, requestViewReset,
+      resetStreamUiState, setActiveThreadId, setActiveTopicTitle, setExportStatus,
+      setLastRequestId, setMessages, setThreads, setUsingStarterPreview, workspacePrefetch,
     ],
   );
 
@@ -296,6 +298,8 @@ export function useThreadActions({
     const controller = new AbortController();
     earlierAbortRef.current = controller;
     const seq = ++earlierSeqRef.current;
+    const isStale = (): boolean =>
+      !mountedRef.current || controller.signal.aborted || seq !== earlierSeqRef.current || activeThreadIdRef.current !== targetThreadId;
     setLoadingEarlier(true);
 
     try {
@@ -304,26 +308,13 @@ export function useThreadActions({
         parseThreadDetail,
         { signal: controller.signal },
       );
-      if (
-        !mountedRef.current ||
-        controller.signal.aborted ||
-        seq !== earlierSeqRef.current ||
-        activeThreadIdRef.current !== targetThreadId
-      ) {
-        return;
-      }
+      if (isStale()) return;
       if (res.ok && res.envelope?.data) {
         const detail = res.envelope.data;
-        const olderMessages: WorkspaceMessage[] = detail.messages.map((m) => ({
-          id: m.id,
-          role: m.role === "user" ? "user" : m.role === "assistant" ? "assistant" : "system",
-          text: m.contentText,
-          createdAtMs: m.createdAt,
-        }));
+        const olderMessages = toWorkspaceMessages(detail.messages);
         setMessages((prev) => {
           const seen = new Set(prev.map((m) => m.id));
-          const uniqueOlder = olderMessages.filter((m) => !seen.has(m.id));
-          return [...uniqueOlder, ...prev];
+          return [...olderMessages.filter((m) => !seen.has(m.id)), ...prev];
         });
         setHasMoreMessages(detail.pagination?.hasMore ?? false);
         setNextBeforeCursor(detail.pagination?.nextBefore ?? null);
@@ -331,262 +322,14 @@ export function useThreadActions({
         setWorkspaceError(res.envelope?.message ?? "Could not load earlier messages.");
       }
     } catch (err: unknown) {
-      if (
-        !mountedRef.current ||
-        controller.signal.aborted ||
-        seq !== earlierSeqRef.current ||
-        activeThreadIdRef.current !== targetThreadId
-      ) {
-        return;
-      }
+      if (isStale()) return;
       setWorkspaceError(formatSubmitError(err, "Network error while loading earlier messages."));
     } finally {
       if (mountedRef.current && seq === earlierSeqRef.current) {
         setLoadingEarlier(false);
       }
     }
-  }, [
-    activeThreadIdRef,
-    hasMoreMessages,
-    loadingEarlier,
-    nextBeforeCursor,
-    setMessages,
-    setWorkspaceError,
-    signedIn,
-  ]);
-
-  const handleSubmitMessage = useCallback(
-    async (trimmed: string): Promise<boolean> => {
-      if (trimmed.length === 0 || sending) {
-        return false;
-      }
-      const now = Date.now();
-      if (!signedIn) {
-        setMessages((prev) => [
-          ...prev,
-          { id: `u-${now}`, role: "user", text: trimmed, createdAtMs: now },
-          {
-            id: `s-${now + 1}`,
-            role: "system",
-            text: "Recorded locally. Sign in for live AI replies and automatic checkpoints.",
-            createdAtMs: now + 1,
-          },
-        ]);
-        return true;
-      }
-
-      setExportStatus(null);
-      setSending(true);
-      setWorkspaceError(null);
-      let optimisticId: string | null = null;
-      let liveAssistantId: string | null = null;
-      let targetThreadId = activeThreadIdRef.current;
-
-      try {
-        if (targetThreadId === null) {
-          const created = await apiFetch("/api/threads", parseThreadSummary, {
-            method: "POST",
-            body: JSON.stringify({
-              mode: activeBundle?.mode ?? "guided_chat",
-              starterId: activeBundle?.id ?? null,
-            }),
-          });
-          if (!created.ok || !created.envelope?.data) {
-            if (mountedRef.current && activeThreadIdRef.current === null) {
-              setWorkspaceError(created.envelope?.message ?? "Could not create thread.");
-            }
-            return false;
-          }
-          const createdThread = created.envelope.data;
-          setThreads((prev) => [createdThread, ...prev]);
-          if (activeThreadIdRef.current !== null) {
-            return false;
-          }
-          targetThreadId = createdThread.id;
-          activeThreadIdRef.current = targetThreadId;
-          setActiveThreadId(targetThreadId);
-          setActiveTopicTitle(trimmed.slice(0, 48));
-        }
-
-        const boundThreadId = targetThreadId;
-        optimisticId = `u-${now}`;
-        const currentOptimisticId = optimisticId;
-        setMessages((prev) => [
-          ...prev,
-          { id: currentOptimisticId, role: "user", text: trimmed, createdAtMs: now },
-        ]);
-        const chosenMeta = models.find((m) => m.id === selectedModel);
-        const activeNode = learningMap.nodes.find((n) => n.id === selectedNodeId);
-        let assistantMsgId = `a-stream-${now}`;
-        let insertedAssistantBubble = false;
-
-        const streamResult = await streamWorkspaceTurn(
-          boundThreadId,
-          {
-            message: trimmed,
-            model: selectedModel,
-            contextLength: chosenMeta?.contextLength ?? 128000,
-            activeNodeContext: `${activeNode?.kind ?? "start"}: ${activeNode?.label ?? activeTopicTitle}`,
-          },
-          {
-            onStart: (start) => {
-              if (!mountedRef.current || activeThreadIdRef.current !== boundThreadId) {
-                return;
-              }
-              setLastRequestId(start.requestId);
-              assistantMsgId = start.assistantMessageId;
-              liveAssistantId = assistantMsgId;
-              insertedAssistantBubble = true;
-              setStreamingMessageId(assistantMsgId);
-              setStreamStatusMessage("Assistant is responding");
-              setMessages((prev) => [
-                ...prev,
-                {
-                  id: assistantMsgId,
-                  role: "assistant",
-                  text: "",
-                  createdAtMs: Date.now(),
-                },
-              ]);
-            },
-            onDelta: (deltaText) => {
-              if (!mountedRef.current || activeThreadIdRef.current !== boundThreadId) {
-                return;
-              }
-              if (!insertedAssistantBubble) {
-                insertedAssistantBubble = true;
-                liveAssistantId = assistantMsgId;
-                setStreamingMessageId(assistantMsgId);
-                setStreamStatusMessage("Assistant is responding");
-                setMessages((prev) => [
-                  ...prev,
-                  {
-                    id: assistantMsgId,
-                    role: "assistant",
-                    text: deltaText,
-                    createdAtMs: Date.now(),
-                  },
-                ]);
-                return;
-              }
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === assistantMsgId ? { ...m, text: `${m.text}${deltaText}` } : m,
-                ),
-              );
-            },
-          },
-        );
-
-        const stillSameThread = mountedRef.current && activeThreadIdRef.current === boundThreadId;
-        if (stillSameThread) {
-          setLastRequestId(streamResult.requestId);
-        }
-
-        let succeeded = false;
-        if (streamResult.kind === "completed") {
-          // Clear optimisticId immediately once the turn commits so background steps never roll it back.
-          optimisticId = null;
-          liveAssistantId = null;
-          const nextTitle = streamResult.data.title;
-          setThreads((prev) =>
-            prev.map((t) => (t.id === boundThreadId ? { ...t, title: nextTitle } : t)),
-          );
-          if (stillSameThread) {
-            const assistant = streamResult.data.assistantMessage;
-            const decision = streamResult.data.decision ?? null;
-            const classifiedOffTopic =
-              decision !== null
-                ? decision.route === "detour" || decision.offTopicProb >= 0.65
-                : undefined;
-            const finalizedAssistant: WorkspaceMessage = {
-              id: assistant.id,
-              role: "assistant",
-              text: assistant.contentText,
-              createdAtMs: assistant.createdAt,
-              ...(decision !== null ? { prismDecision: decision } : {}),
-            };
-            setMessages((prev) => {
-              const updatedUser = prev.map((m) =>
-                m.id === currentOptimisticId && classifiedOffTopic !== undefined
-                  ? { ...m, offTopic: classifiedOffTopic }
-                  : m,
-              );
-              const hasLive = updatedUser.some((m) => m.id === assistantMsgId);
-              if (hasLive) {
-                return updatedUser.map((m) =>
-                  m.id === assistantMsgId ? finalizedAssistant : m,
-                );
-              }
-              return [...updatedUser, finalizedAssistant];
-            });
-            setActiveTopicTitle(nextTitle);
-            setStreamingMessageId(null);
-            setStreamStatusMessage("Assistant response complete");
-          }
-          succeeded = true;
-        } else if (stillSameThread) {
-          setMessages((prev) => {
-            const withoutUser = rollbackFailedMessage(prev, currentOptimisticId);
-            return insertedAssistantBubble
-              ? rollbackFailedMessage(withoutUser, assistantMsgId)
-              : withoutUser;
-          });
-          setWorkspaceError(streamResult.message);
-          setStreamingMessageId(null);
-          setStreamStatusMessage("Assistant response failed");
-        }
-
-        void refreshCreditsRef.current?.();
-        return succeeded;
-      } catch (err: unknown) {
-        if (
-          mountedRef.current &&
-          optimisticId !== null &&
-          activeThreadIdRef.current === targetThreadId
-        ) {
-          const failedUserId = optimisticId;
-          const failedAssistantId = liveAssistantId;
-          setMessages((prev) => {
-            const withoutUser = rollbackFailedMessage(prev, failedUserId);
-            return failedAssistantId !== null
-              ? rollbackFailedMessage(withoutUser, failedAssistantId)
-              : withoutUser;
-          });
-        }
-        if (mountedRef.current && activeThreadIdRef.current === targetThreadId) {
-          setWorkspaceError(formatSubmitError(err, "Network error while sending message."));
-          setStreamingMessageId(null);
-          setStreamStatusMessage("Assistant response failed");
-        }
-        return false;
-      } finally {
-        if (mountedRef.current) {
-          setSending(false);
-          setStreamingMessageId(null);
-        }
-      }
-    },
-    [
-      activeBundle?.id,
-      activeBundle?.mode,
-      activeThreadIdRef,
-      activeTopicTitle,
-      learningMap.nodes,
-      models,
-      selectedModel,
-      selectedNodeId,
-      sending,
-      setActiveThreadId,
-      setActiveTopicTitle,
-      setExportStatus,
-      setLastRequestId,
-      setMessages,
-      setThreads,
-      setWorkspaceError,
-      signedIn,
-    ],
-  );
+  }, [activeThreadIdRef, hasMoreMessages, loadingEarlier, nextBeforeCursor, setMessages, setWorkspaceError, signedIn]);
 
   const handleSearchTranscript = useCallback(
     async (query: string): Promise<void> => {
@@ -599,6 +342,8 @@ export function useThreadActions({
       const controller = new AbortController();
       searchAbortRef.current = controller;
       const seq = ++searchSeqRef.current;
+      const isStale = (): boolean =>
+        !mountedRef.current || controller.signal.aborted || seq !== searchSeqRef.current || activeThreadIdRef.current !== targetThreadId;
 
       try {
         const res = await apiFetch(
@@ -606,29 +351,10 @@ export function useThreadActions({
           parseTranscriptSearchHits,
           { signal: controller.signal },
         );
-        if (
-          !mountedRef.current ||
-          controller.signal.aborted ||
-          seq !== searchSeqRef.current ||
-          activeThreadIdRef.current !== targetThreadId
-        ) {
-          return;
-        }
-        if (res.ok && res.envelope?.data) {
-          setSearchNote(`${res.envelope.data.length} match(es)`);
-        } else {
-          setSearchNote("Search unavailable.");
-        }
+        if (isStale()) return;
+        setSearchNote(res.ok && res.envelope?.data ? `${res.envelope.data.length} match(es)` : "Search unavailable.");
       } catch (err: unknown) {
-        if (
-          !mountedRef.current ||
-          controller.signal.aborted ||
-          seq !== searchSeqRef.current ||
-          activeThreadIdRef.current !== targetThreadId ||
-          (err instanceof DOMException && err.name === "AbortError")
-        ) {
-          return;
-        }
+        if (isStale() || isAbortDomError(err)) return;
         setSearchNote("Search unavailable.");
       }
     },
@@ -638,9 +364,7 @@ export function useThreadActions({
   const handleRenameThread = useCallback(
     async (rawTitle: string): Promise<boolean> => {
       const targetThreadId = activeThreadIdRef.current;
-      if (!signedIn || targetThreadId === null || renaming) {
-        return false;
-      }
+      if (!signedIn || targetThreadId === null || renaming) return false;
       const trimmed = rawTitle.trim();
       if (trimmed.length === 0) {
         setRenameError("Thread title cannot be empty.");
@@ -652,23 +376,15 @@ export function useThreadActions({
         const res = await apiFetch(
           `/api/threads/${encodeURIComponent(targetThreadId)}`,
           parseThreadUpdatedResult,
-          {
-            method: "PATCH",
-            body: JSON.stringify({ title: trimmed }),
-          },
+          { method: "PATCH", body: JSON.stringify({ title: trimmed }) },
         );
-        const stillSameThread = mountedRef.current && activeThreadIdRef.current === targetThreadId;
-        if (stillSameThread) {
-          setLastRequestId(res.envelope?.requestId ?? null);
-        }
+        if (!mountedRef.current) return false;
+        const stillSameThread = activeThreadIdRef.current === targetThreadId;
+        if (stillSameThread) setLastRequestId(res.envelope?.requestId ?? null);
         if (res.ok && res.envelope?.data?.updated === true) {
           const nextTitle = res.envelope.data.title ?? trimmed;
-          setThreads((prev) =>
-            prev.map((t) => (t.id === targetThreadId ? { ...t, title: nextTitle } : t)),
-          );
-          if (stillSameThread) {
-            setActiveTopicTitle(nextTitle);
-          }
+          setThreads((prev) => prev.map((t) => (t.id === targetThreadId ? { ...t, title: nextTitle } : t)));
+          if (stillSameThread) setActiveTopicTitle(nextTitle);
           return true;
         }
         if (res.status === 404) {
@@ -680,9 +396,7 @@ export function useThreadActions({
           }
           return false;
         }
-        if (stillSameThread) {
-          setRenameError(res.envelope?.message ?? "Could not rename thread.");
-        }
+        if (stillSameThread) setRenameError(res.envelope?.message ?? "Could not rename thread.");
         return false;
       } catch (err: unknown) {
         if (mountedRef.current && activeThreadIdRef.current === targetThreadId) {
@@ -690,27 +404,16 @@ export function useThreadActions({
         }
         return false;
       } finally {
-        if (mountedRef.current) {
-          setRenaming(false);
-        }
+        if (mountedRef.current) setRenaming(false);
       }
     },
-    [
-      activeThreadIdRef,
-      renaming,
-      setActiveThreadId,
-      setActiveTopicTitle,
-      setLastRequestId,
-      setThreads,
-      signedIn,
-    ],
+    [activeThreadIdRef, renaming, setActiveThreadId, setActiveTopicTitle, setLastRequestId, setThreads, signedIn],
   );
 
   const handleDeleteThread = useCallback(async (): Promise<boolean> => {
     const targetId = activeThreadIdRef.current;
-    if (!signedIn || targetId === null || deletingThread) {
-      return false;
-    }
+    if (!signedIn || targetId === null || deletingThread) return false;
+    abortThreadTurn(targetId);
     setDeletingThread(true);
     setDeleteThreadError(null);
     try {
@@ -719,10 +422,9 @@ export function useThreadActions({
         parseThreadDeletedResult,
         { method: "DELETE" },
       );
-      const stillSameThread = mountedRef.current && activeThreadIdRef.current === targetId;
-      if (stillSameThread) {
-        setLastRequestId(res.envelope?.requestId ?? null);
-      }
+      if (!mountedRef.current) return false;
+      const stillSameThread = activeThreadIdRef.current === targetId;
+      if (stillSameThread) setLastRequestId(res.envelope?.requestId ?? null);
       if ((res.ok && res.envelope?.data?.deleted === true) || res.status === 404) {
         setThreads((prev) => {
           const next = prev.filter((t) => t.id !== targetId);
@@ -738,21 +440,17 @@ export function useThreadActions({
           resetThreadLocalState();
           requestViewReset();
           requestComposerText("");
-          setMessages([
-            {
-              id: `deleted-${Date.now()}`,
-              role: "system",
-              text: "Thread deleted. Type a new topic below to start another path.",
-              createdAtMs: Date.now(),
-            },
-          ]);
+          setMessages([{
+            id: `deleted-${Date.now()}`,
+            role: "system",
+            text: "Thread deleted. Type a new topic below to start another path.",
+            createdAtMs: Date.now(),
+          }]);
           setExportStatus(res.status === 404 ? "Thread was already removed." : "Thread deleted.");
         }
         return true;
       }
-      if (stillSameThread) {
-        setDeleteThreadError(res.envelope?.message ?? "Could not delete thread.");
-      }
+      if (stillSameThread) setDeleteThreadError(res.envelope?.message ?? "Could not delete thread.");
       return false;
     } catch (err: unknown) {
       if (mountedRef.current && activeThreadIdRef.current === targetId) {
@@ -760,33 +458,18 @@ export function useThreadActions({
       }
       return false;
     } finally {
-      if (mountedRef.current) {
-        setDeletingThread(false);
-      }
+      if (mountedRef.current) setDeletingThread(false);
     }
   }, [
-    activeThreadIdRef,
-    deletingThread,
-    onThreadsLoaded,
-    requestComposerText,
-    requestViewReset,
-    resetThreadLocalState,
-    setActiveThreadId,
-    setActiveTopicTitle,
-    setExportStatus,
-    setLastRequestId,
-    setMessages,
-    setSelectedNodeId,
-    setThreads,
-    setUsingStarterPreview,
-    signedIn,
+    abortThreadTurn, activeThreadIdRef, deletingThread, onThreadsLoaded, requestComposerText,
+    requestViewReset, resetThreadLocalState, setActiveThreadId, setActiveTopicTitle,
+    setExportStatus, setLastRequestId, setMessages, setSelectedNodeId, setThreads,
+    setUsingStarterPreview, signedIn,
   ]);
 
   const handleImportJsonFile = useCallback(
     async (file: File): Promise<void> => {
-      if (!signedIn || importing) {
-        return;
-      }
+      if (!signedIn || importing) return;
       if (file.size > 512_000) {
         setWorkspaceError("Import JSON file must be 512 KB or smaller.");
         return;
@@ -796,6 +479,7 @@ export function useThreadActions({
       setExportStatus(null);
       try {
         const rawText = await file.text();
+        if (!mountedRef.current) return;
         const normalized = normalizeThreadImportPayload(rawText);
         if (!normalized.ok) {
           setWorkspaceError(normalized.message);
@@ -805,6 +489,7 @@ export function useThreadActions({
           method: "POST",
           body: normalized.payloadJson,
         });
+        if (!mountedRef.current) return;
         setLastRequestId(res.envelope?.requestId ?? null);
         if (!res.ok || !res.envelope?.data) {
           setWorkspaceError(res.envelope?.message ?? "Could not import thread JSON.");
@@ -812,40 +497,34 @@ export function useThreadActions({
         }
         const imported = res.envelope.data;
         const listRes = await apiFetch("/api/threads", parseThreadSummaries);
+        if (!mountedRef.current) return;
         if (listRes.ok && listRes.envelope?.data) {
           setThreads(listRes.envelope.data);
           onThreadsLoaded?.(listRes.envelope.data);
         }
         await handleOpenThread(imported.id);
+        if (!mountedRef.current) return;
         setExportStatus(
           imported.deduplicated
             ? "Thread already imported; opened existing copy."
             : "Imported thread JSON.",
         );
       } catch (err: unknown) {
-        setWorkspaceError(formatSubmitError(err, "Failed to import thread JSON."));
-      } finally {
         if (mountedRef.current) {
-          setImporting(false);
+          setWorkspaceError(formatSubmitError(err, "Failed to import thread JSON."));
         }
+      } finally {
+        if (mountedRef.current) setImporting(false);
       }
     },
-    [
-      handleOpenThread,
-      importing,
-      onThreadsLoaded,
-      setExportStatus,
-      setLastRequestId,
-      setThreads,
-      setWorkspaceError,
-      signedIn,
-    ],
+    [handleOpenThread, importing, onThreadsLoaded, setExportStatus, setLastRequestId, setThreads, setWorkspaceError, signedIn],
   );
 
   return {
     sending,
-    streamingMessageId,
-    streamStatusMessage,
+    sendingThreadIds: turn.sendingThreadIds,
+    streamingMessageId: turn.streamingMessageId,
+    streamStatusMessage: turn.streamStatusMessage,
     renaming,
     renameError,
     deletingThread,
@@ -858,7 +537,7 @@ export function useThreadActions({
     resetThreadLocalState,
     handleOpenThread,
     handleLoadEarlierMessages,
-    handleSubmitMessage,
+    handleSubmitMessage: turn.handleSubmitMessage,
     handleSearchTranscript,
     handleRenameThread,
     handleDeleteThread,

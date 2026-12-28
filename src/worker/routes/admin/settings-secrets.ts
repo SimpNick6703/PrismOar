@@ -273,7 +273,22 @@ export function registerAdminSettingsSecretRoutes(
         }),
       );
     }
-    await auth.db.prepare(`DELETE FROM encrypted_secrets WHERE key = ?1`).bind(key).run();
+    const deleteRes = await auth.db
+      .prepare(`DELETE FROM encrypted_secrets WHERE key = ?1`)
+      .bind(key)
+      .run();
+    if ((deleteRes.meta.changes ?? 0) === 0) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 404,
+          responseCode: "SECRET_NOT_FOUND",
+          message: "Encrypted secret not found.",
+          retryable: false,
+        }),
+      );
+    }
     await writeAuditLog(auth.db, {
       scope: "admin",
       actorUserId: auth.session.userId,

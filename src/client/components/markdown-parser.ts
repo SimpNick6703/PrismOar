@@ -34,8 +34,65 @@ const HEADING_PREFIXES: readonly (readonly [string, 2 | 3 | 4 | 5])[] = [
 
 const isAsciiWhitespace = (code: number): boolean => code === 32 || (code >= 9 && code <= 13);
 const isAsciiDigit = (code: number): boolean => code >= 48 && code <= 57;
+const isAsciiAlnum = (code: number): boolean =>
+  (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
 const isOpeningFence = (trimmedLine: string): boolean => /^```[^`]*$/.test(trimmedLine);
 const isClosingFence = (trimmedLine: string): boolean => /^```\s*$/.test(trimmedLine);
+
+const INVALID_MATH_TRAILING = "([{,;:—–\"";
+
+function findDoubleDollarMathClose(line: string, openPos: number): number {
+  let close = line.indexOf("$$", openPos + 2);
+  while (close !== -1 && line[close - 1] === "\\") {
+    close = line.indexOf("$$", close + 2);
+  }
+  if (close === -1) return -2;
+  if (close <= openPos + 2) return -1;
+  const inner = line.slice(openPos + 2, close);
+  if (inner.trim().length === 0 || inner.includes("`")) return -1;
+  return close;
+}
+
+function findSingleDollarMathClose(line: string, openPos: number): number {
+  if (openPos + 1 >= line.length || isAsciiWhitespace(line.charCodeAt(openPos + 1))) {
+    return -1;
+  }
+  let close = line.indexOf("$", openPos + 1);
+  while (close !== -1 && line[close - 1] === "\\") {
+    close = line.indexOf("$", close + 1);
+  }
+  if (close === -1) return -2;
+  if (
+    close <= openPos + 1 ||
+    isAsciiWhitespace(line.charCodeAt(close - 1)) ||
+    (close + 1 < line.length && isAsciiDigit(line.charCodeAt(close + 1)))
+  ) {
+    return -1;
+  }
+  const inner = line.slice(openPos + 1, close);
+  if (inner.includes("`")) return -1;
+
+  const lastChar = inner[inner.length - 1] ?? "";
+  const prevChar = inner[inner.length - 2] ?? "";
+  if (prevChar !== "\\" && INVALID_MATH_TRAILING.includes(lastChar)) {
+    return -1;
+  }
+
+  const currencyMatch = /^\d+(?:,\d{3})*(?:\.\d+)?(?=[)\]"'.,;:!?/—–]|\s)/.exec(inner);
+  if (currencyMatch !== null) {
+    const afterNum = inner.slice(currencyMatch[0].length);
+    const firstAfter = afterNum[0] ?? "";
+    if (")]\"';:!?—–".includes(firstAfter)) {
+      return -1;
+    }
+    const trimmedAfter = afterNum.trim();
+    if (trimmedAfter.length === 1 && "/+-".includes(trimmedAfter)) {
+      return -1;
+    }
+  }
+
+  return close;
+}
 
 export function parseInline(line: string, depth = 0): readonly InlineNode[] {
   if (depth >= MAX_INLINE_DEPTH) {
@@ -50,6 +107,7 @@ export function parseInline(line: string, depth = 0): readonly InlineNode[] {
   let noParenMathClose = false;
   let noDoubleDollarClose = false;
   let noSingleDollarClose = false;
+  let noBoldItalicClose = false;
   let noBoldClose = false;
   let noItalicClose = false;
 
@@ -92,18 +150,13 @@ export function parseInline(line: string, depth = 0): readonly InlineNode[] {
 
     if (ch === "$" && line[pos - 1] !== "\\" && line[pos + 1] === "$") {
       if (!noDoubleDollarClose) {
-        let close = line.indexOf("$$", pos + 2);
-        while (close !== -1 && line[close - 1] === "\\") close = line.indexOf("$$", close + 2);
-        if (close === -1) noDoubleDollarClose = true;
+        const close = findDoubleDollarMathClose(line, pos);
+        if (close === -2) noDoubleDollarClose = true;
         else if (close > pos + 2) {
-          const inner = line.slice(pos + 2, close);
-          const trimmed = inner.trim();
-          if (trimmed.length > 0 && !inner.includes("`")) {
-            flushText(pos);
-            parts.push({ kind: "math", tex: trimmed, display: false });
-            pos = textStart = close + 2;
-            continue;
-          }
+          flushText(pos);
+          parts.push({ kind: "math", tex: line.slice(pos + 2, close).trim(), display: false });
+          pos = textStart = close + 2;
+          continue;
         }
       }
       pos += 2;
@@ -111,17 +164,11 @@ export function parseInline(line: string, depth = 0): readonly InlineNode[] {
     }
 
     if (ch === "$" && line[pos - 1] !== "\\" && line[pos + 1] !== "$") {
-      if (!noSingleDollarClose && pos + 1 < line.length && !isAsciiWhitespace(line.charCodeAt(pos + 1))) {
-        let close = line.indexOf("$", pos + 1);
-        while (close !== -1 && line[close - 1] === "\\") close = line.indexOf("$", close + 1);
-        if (close === -1) {
+      if (!noSingleDollarClose) {
+        const close = findSingleDollarMathClose(line, pos);
+        if (close === -2) {
           noSingleDollarClose = true;
-        } else if (
-          close > pos + 1 &&
-          !isAsciiWhitespace(line.charCodeAt(close - 1)) &&
-          !line.slice(pos + 1, close).includes("`") &&
-          (close + 1 >= line.length || !isAsciiDigit(line.charCodeAt(close + 1)))
-        ) {
+        } else if (close > pos + 1) {
           flushText(pos);
           parts.push({ kind: "math", tex: line.slice(pos + 1, close), display: false });
           pos = textStart = close + 1;
@@ -130,6 +177,26 @@ export function parseInline(line: string, depth = 0): readonly InlineNode[] {
       }
       pos += 1;
       continue;
+    }
+
+    if (ch === "*" && line[pos + 1] === "*" && line[pos + 2] === "*" && line[pos + 3] !== "*") {
+      if (!noBoldItalicClose) {
+        let close = line.indexOf("***", pos + 3);
+        while (close !== -1 && (line[close - 1] === "*" || line[close + 3] === "*")) {
+          close = line.indexOf("***", close + 1);
+        }
+        if (close === -1) {
+          noBoldItalicClose = true;
+        } else if (close > pos + 3) {
+          flushText(pos);
+          parts.push({
+            kind: "strong",
+            children: [{ kind: "em", children: parseInline(line.slice(pos + 3, close), depth + 1) }],
+          });
+          pos = textStart = close + 3;
+          continue;
+        }
+      }
     }
 
     if (ch === "*" && line[pos + 1] === "*") {
@@ -148,11 +215,23 @@ export function parseInline(line: string, depth = 0): readonly InlineNode[] {
     }
 
     if (ch === "*") {
-      if (!noItalicClose) {
+      const isIntrawordOpen =
+        pos > 0 &&
+        isAsciiAlnum(line.charCodeAt(pos - 1)) &&
+        pos + 1 < line.length &&
+        isAsciiAlnum(line.charCodeAt(pos + 1));
+      if (!noItalicClose && !isIntrawordOpen) {
         const nextCh = line[pos + 1];
         if (nextCh !== undefined && nextCh !== " " && nextCh !== "*") {
           let close = line.indexOf("*", pos + 2);
-          while (close !== -1 && (line[close - 1] === " " || line[close + 1] === "*")) {
+          while (
+            close !== -1 &&
+            (line[close - 1] === " " ||
+              line[close + 1] === "*" ||
+              (isAsciiAlnum(line.charCodeAt(close - 1)) &&
+                close + 1 < line.length &&
+                isAsciiAlnum(line.charCodeAt(close + 1))))
+          ) {
             close = line.indexOf("*", close + 1);
           }
           if (close === -1) noItalicClose = true;
@@ -192,11 +271,39 @@ export function splitTableCells(line: string): string[] {
 
   for (let i = 0; i < trimmed.length; i += 1) {
     const ch = trimmed[i] ?? "";
+    if (!inCode && ch === "\\" && trimmed[i + 1] === "(") {
+      const close = trimmed.indexOf("\\)", i + 2);
+      if (close > i + 2) {
+        current += trimmed.slice(i, close + 2);
+        i = close + 1;
+        endedWithPipe = false;
+        continue;
+      }
+    }
     if (!inCode && ch === "\\" && trimmed[i + 1] === "|") {
       current += "|";
       i += 1;
       endedWithPipe = false;
       continue;
+    }
+    if (!inCode && ch === "$" && trimmed[i - 1] !== "\\") {
+      if (trimmed[i + 1] === "$") {
+        const close = findDoubleDollarMathClose(trimmed, i);
+        if (close > i + 2) {
+          current += trimmed.slice(i, close + 2);
+          i = close + 1;
+          endedWithPipe = false;
+          continue;
+        }
+      } else {
+        const close = findSingleDollarMathClose(trimmed, i);
+        if (close > i + 1) {
+          current += trimmed.slice(i, close + 1);
+          i = close;
+          endedWithPipe = false;
+          continue;
+        }
+      }
     }
     if (ch === "`") {
       inCode = !inCode;

@@ -4,6 +4,7 @@ import {
   parseString,
 } from "../../../shared/runtime-guards.js";
 import { readBoundedResponseJson, safeFetch } from "../../outbound-fetch.js";
+import { assertSafeHttpsUrl } from "../../security.js";
 import { buildEndpointUrl } from "./openai-compat.js";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -61,8 +62,10 @@ export interface DecisionResult {
  * `baseUrl` already ends with `/v2`.
  */
 export function buildPrismSystemOneUrl(baseUrl: string): string {
-  const trimmed = baseUrl.replace(/\/+$/, "");
-  const path = trimmed.endsWith("/v2") ? "/systemone" : "/v2/systemone";
+  const trimmed = baseUrl.trim();
+  const safeBase = assertSafeHttpsUrl(trimmed);
+  const cleanPathname = safeBase.pathname.replace(/\/+$/, "");
+  const path = cleanPathname.endsWith("/v2") ? "/systemone" : "/v2/systemone";
   return buildEndpointUrl(trimmed, path);
 }
 
@@ -114,7 +117,7 @@ export async function classifyTurnWithPrism(
   fetchImpl: typeof fetch = fetch,
 ): Promise<PrismTurnClassifyResult> {
   const endpoint = buildPrismSystemOneUrl(config.baseUrl);
-  const model = config.model?.trim() || DEFAULT_PRISM_MODEL;
+  const model = input.model?.trim() || config.model?.trim() || DEFAULT_PRISM_MODEL;
   const state = [
     `Topic: ${input.topicTitle.slice(0, 160)}`,
     `Active node: ${input.activeNodeContext.slice(0, 200)}`,

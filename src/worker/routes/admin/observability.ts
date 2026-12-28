@@ -142,26 +142,35 @@ export function registerAdminObservabilityRoutes(
     }
     const id = `otlp_${crypto.randomUUID()}`;
     const now = Date.now();
-    await auth.db
+    const insertDestinationStmt = auth.db
       .prepare(
         `INSERT INTO otlp_destinations (id, name, enabled, endpoint_url, auth_header_name, headers_json, resource_attrs_json, updated_by, updated_at, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, '{}', '{}', ?6, ?7, ?8)`,
       )
-      .bind(id, name, enabled, endpointUrl, authHeaderName, auth.session.userId, now, now)
-      .run();
+      .bind(id, name, enabled, endpointUrl, authHeaderName, auth.session.userId, now, now);
 
     let hasAuth = false;
     if (authorization.length > 0 && encryptionKey.length > 0) {
       const secretKey = `otlp.${id}.authorization`;
       const encrypted = await encryptWithAad(authorization, encryptionKey, secretKey);
-      await auth.db
+      const insertSecretStmt = auth.db
         .prepare(
           `INSERT INTO encrypted_secrets (key, ciphertext, iv, key_version, last4, updated_by, updated_at)
            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
         )
-        .bind(secretKey, encrypted.ciphertext, encrypted.iv, c.env.CREDENTIAL_KEY_VERSION ?? "v1", maskSecretHint(authorization), auth.session.userId, now)
-        .run();
+        .bind(
+          secretKey,
+          encrypted.ciphertext,
+          encrypted.iv,
+          c.env.CREDENTIAL_KEY_VERSION ?? "v1",
+          maskSecretHint(authorization),
+          auth.session.userId,
+          now,
+        );
+      await auth.db.batch([insertDestinationStmt, insertSecretStmt]);
       hasAuth = true;
+    } else {
+      await insertDestinationStmt.run();
     }
     await writeAuditLog(auth.db, {
       scope: "admin",
@@ -260,10 +269,22 @@ export function registerAdminObservabilityRoutes(
       return csrfErr;
     }
     const id = c.req.param("id") ?? "";
-    await auth.db.batch([
+    const [deleteDestRes] = await auth.db.batch([
       auth.db.prepare(`DELETE FROM otlp_destinations WHERE id = ?1`).bind(id),
       auth.db.prepare(`DELETE FROM encrypted_secrets WHERE key = ?1`).bind(`otlp.${id}.authorization`),
     ]);
+    if ((deleteDestRes?.meta.changes ?? 0) === 0) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 404,
+          responseCode: "DESTINATION_NOT_FOUND",
+          message: "OTLP destination not found.",
+          retryable: false,
+        }),
+      );
+    }
     await writeAuditLog(auth.db, {
       scope: "admin",
       actorUserId: auth.session.userId,
