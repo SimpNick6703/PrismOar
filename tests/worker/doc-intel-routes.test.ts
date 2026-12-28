@@ -1486,4 +1486,220 @@ describe("Document AI Worker routes", () => {
       harness.close();
     }
   });
+
+  it("returns HTTP 502 DOC_INTEL_RESULT_TOO_LARGE (retryable: false) on >2 MiB poll payloads with debug logging and 2 D1 RPCs", async () => {
+    const harness = createSqliteD1Harness();
+    let d1RpcCount = 0;
+    const rawStmtMap = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
+    const wrapStmt = (stmt: D1PreparedStatement): D1PreparedStatement => {
+      const wrapped: D1PreparedStatement = {
+        bind(...values: unknown[]): D1PreparedStatement {
+          return wrapStmt(stmt.bind(...values));
+        },
+        async first<T = unknown>(colName?: string): Promise<T | null> {
+          d1RpcCount += 1;
+          return colName !== undefined ? stmt.first<T>(colName) : stmt.first<T>();
+        },
+        async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+          d1RpcCount += 1;
+          return stmt.run<T>();
+        },
+        async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+          d1RpcCount += 1;
+          return stmt.all<T>();
+        },
+        raw: (async (options?: { columnNames?: boolean }): Promise<unknown[]> => {
+          d1RpcCount += 1;
+          return options?.columnNames
+            ? stmt.raw({ columnNames: true })
+            : stmt.raw({ columnNames: false });
+        }) as D1PreparedStatement["raw"],
+      };
+      rawStmtMap.set(wrapped, stmt);
+      return wrapped;
+    };
+
+    const countingDb: D1Database = {
+      prepare(query: string): D1PreparedStatement {
+        return wrapStmt(harness.db.prepare(query));
+      },
+      async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+        d1RpcCount += 1;
+        return harness.db.batch<T>(statements.map((s) => rawStmtMap.get(s) ?? s));
+      },
+      async exec(query: string): Promise<D1ExecResult> {
+        d1RpcCount += 1;
+        return harness.db.exec(query);
+      },
+      withSession(): D1DatabaseSession {
+        return harness.db.withSession();
+      },
+      async dump(): Promise<ArrayBuffer> {
+        return harness.db.dump();
+      },
+    };
+
+    try {
+      await seedUserSession(harness);
+      const now = Date.now();
+      harness.sqlite
+        .prepare(
+          `INSERT INTO doc_intel_jobs (job_id, provider, user_id, credential_source, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run("sarvam_oversized_001", "sarvam", "usr_doc", "hosted", now, now + 600_000);
+      harness.sqlite
+        .prepare(
+          `INSERT INTO doc_intel_jobs (job_id, provider, user_id, credential_source, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run("azure_oversized_001", "azure", "usr_doc", "azure_byok", now, now + 600_000);
+
+      const env: AppEnv = {
+        DB: countingDb,
+        APP_ORIGIN: ORIGIN,
+        SARVAM_API_KEY: "sk_hosted_secret_9876",
+      };
+
+      const pendingLogs: Array<Promise<unknown>> = [];
+      const mockCtx = {
+        waitUntil(promise: Promise<unknown>): void {
+          pendingLogs.push(promise);
+        },
+        passThroughOnException(): void {},
+        props: {},
+      } as ExecutionContext;
+
+      const TWO_MIB = 2 * 1024 * 1024;
+
+      // 1. Sarvam /results exceeding 2 MiB -> 502 DOC_INTEL_RESULT_TOO_LARGE, retryable: false, 2 D1 RPCs
+      globalThis.fetch = vi.fn<typeof fetch>(async (url) => {
+        if (String(url).endsWith("/status")) {
+          return new Response(
+            JSON.stringify({ job_id: "sarvam_oversized_001", status: "completed" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("{}", {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": String(TWO_MIB + 1),
+          },
+        });
+      });
+
+      d1RpcCount = 0;
+      const sarvamCountRes = await callWorker(
+        "/api/doc-intel/jobs/sarvam_oversized_001?provider=sarvam",
+        { method: "GET", headers: { Cookie: `__Host-session=${SESSION_TOKEN}` } },
+        env,
+      );
+      expect(sarvamCountRes.status).toBe(502);
+      expect(d1RpcCount).toBe(2);
+
+      const sarvamRes = await worker.fetch(
+        new Request(`${ORIGIN}/api/doc-intel/jobs/sarvam_oversized_001?provider=sarvam`, {
+          method: "GET",
+          headers: { Cookie: `__Host-session=${SESSION_TOKEN}` },
+        }),
+        env,
+        mockCtx,
+      );
+      expect(sarvamRes.status).toBe(502);
+      const sarvamBody = (await sarvamRes.json()) as {
+        responseCode: string;
+        message: string;
+        error: { code: string; retryable: boolean } | null;
+      };
+      expect(sarvamBody.responseCode).toBe("DOC_INTEL_RESULT_TOO_LARGE");
+      expect(sarvamBody.error?.retryable).toBe(false);
+      expect(sarvamBody.message.length).toBeGreaterThan(0);
+
+      // 2. Azure poll exceeding 2 MiB (chunked) -> 502 DOC_INTEL_RESULT_TOO_LARGE, retryable: false, 2 D1 RPCs
+      globalThis.fetch = vi.fn<typeof fetch>(async () => {
+        let emitted = 0;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            emitted += 1;
+            if (emitted > 8) {
+              controller.close();
+              return;
+            }
+            controller.enqueue(new Uint8Array(512 * 1024).fill(65));
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      });
+
+      const azureReqHeaders = {
+        Cookie: `__Host-session=${SESSION_TOKEN}`,
+        "X-Azure-Doc-Endpoint": "https://contoso.cognitiveservices.azure.com",
+        "X-Azure-Doc-Key": "azure_secret_key_12345",
+      };
+      d1RpcCount = 0;
+      const azureCountRes = await callWorker(
+        "/api/doc-intel/jobs/azure_oversized_001?provider=azure",
+        { method: "GET", headers: azureReqHeaders },
+        env,
+      );
+      expect(azureCountRes.status).toBe(502);
+      expect(d1RpcCount).toBe(2);
+
+      const azureRes = await worker.fetch(
+        new Request(`${ORIGIN}/api/doc-intel/jobs/azure_oversized_001?provider=azure`, {
+          method: "GET",
+          headers: azureReqHeaders,
+        }),
+        env,
+        mockCtx,
+      );
+      expect(azureRes.status).toBe(502);
+      const azureBody = (await azureRes.json()) as {
+        responseCode: string;
+        message: string;
+        error: { code: string; retryable: boolean } | null;
+      };
+      expect(azureBody.responseCode).toBe("DOC_INTEL_RESULT_TOO_LARGE");
+      expect(azureBody.error?.retryable).toBe(false);
+
+      // 3. Other upstream failures still return 502 DOC_INTEL_UPSTREAM_FAILED with retryable: true
+      globalThis.fetch = vi.fn<typeof fetch>(async () => new Response("upstream error", { status: 503 }));
+      d1RpcCount = 0;
+      const genericErrRes = await callWorker(
+        "/api/doc-intel/jobs/sarvam_oversized_001?provider=sarvam",
+        { method: "GET", headers: { Cookie: `__Host-session=${SESSION_TOKEN}` } },
+        env,
+      );
+      expect(genericErrRes.status).toBe(502);
+      const genericErrBody = (await genericErrRes.json()) as {
+        responseCode: string;
+        error: { code: string; retryable: boolean } | null;
+      };
+      expect(genericErrBody.responseCode).toBe("DOC_INTEL_UPSTREAM_FAILED");
+      expect(genericErrBody.error?.retryable).toBe(true);
+      expect(d1RpcCount).toBe(2);
+
+      await Promise.all(pendingLogs);
+      const logRows = harness.sqlite
+        .prepare(
+          `SELECT debug_json FROM request_logs WHERE status_code = 502 ORDER BY created_at ASC`,
+        )
+        .all() as Array<{ debug_json: string | null }>;
+      expect(logRows.length).toBeGreaterThanOrEqual(2);
+      const sarvamDebug = JSON.parse(logRows[0]?.debug_json ?? "{}") as Record<string, unknown>;
+      const azureDebug = JSON.parse(logRows[1]?.debug_json ?? "{}") as Record<string, unknown>;
+      expect(sarvamDebug["stage"]).toBe("doc_intel_poll");
+      expect(sarvamDebug["provider"]).toBe("sarvam");
+      expect(sarvamDebug["errorName"]).toBe("ResponseSizeLimitError");
+      expect(azureDebug["stage"]).toBe("doc_intel_poll");
+      expect(azureDebug["provider"]).toBe("azure");
+      expect(azureDebug["errorName"]).toBe("ResponseSizeLimitError");
+    } finally {
+      harness.close();
+    }
+  });
 });

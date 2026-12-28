@@ -1,4 +1,4 @@
-import { isValidDocIntelJobId } from "../../../shared/doc-intel.js";
+import { DOC_INTEL_LIMITS, isValidDocIntelJobId } from "../../../shared/doc-intel.js";
 import { parseFiniteNumber, parseRecord, parseString } from "../../../shared/runtime-guards.js";
 import { readBoundedResponseJson, safeFetch } from "../../outbound-fetch.js";
 import { buildEndpointUrl } from "../ai/openai-compat.js";
@@ -15,7 +15,8 @@ const SUBMIT_TIMEOUT_MS = 30_000;
 const POLL_TIMEOUT_MS = 15_000;
 const MAX_SARVAM_SUBMIT_RESPONSE_BYTES = 64 * 1024;
 const MAX_SARVAM_STATUS_RESPONSE_BYTES = 64 * 1024;
-const MAX_SARVAM_RESULTS_RESPONSE_BYTES = 8 * 1024 * 1024;
+const MAX_SARVAM_RESULTS_RESPONSE_BYTES = 2 * 1024 * 1024;
+const SARVAM_PAGE_SEPARATOR = "\n\n---\n\n";
 
 export interface SarvamDocIntelConfig {
   readonly baseUrl?: string | undefined;
@@ -77,32 +78,46 @@ export function formatSarvamResultsMarkdown(payload: unknown): {
 
   const sections: string[] = [];
   let pageCount = 0;
+  let collectedChars = 0;
+
+  const processPage = (page: unknown): void => {
+    const pageRec = parseRecord(page);
+    if (pageRec === null) {
+      return;
+    }
+    pageCount += 1;
+    if (collectedChars > DOC_INTEL_LIMITS.maxExtractedChars) {
+      return;
+    }
+    const lines = extractBlocksFromPage(pageRec);
+    if (lines.length === 0) {
+      return;
+    }
+    const section = lines.join("\n\n").replace(/\0/g, "").trim();
+    if (section.length === 0) {
+      return;
+    }
+    if (sections.length > 0) {
+      collectedChars += SARVAM_PAGE_SEPARATOR.length;
+    }
+    sections.push(section);
+    collectedChars += section.length;
+  };
 
   const docs = Array.isArray(root["documents"]) ? root["documents"] : [];
   for (const doc of docs) {
     const docRec = parseRecord(doc);
     const pages = docRec !== null && Array.isArray(docRec["pages"]) ? docRec["pages"] : [];
     for (const page of pages) {
-      const pageRec = parseRecord(page);
-      if (pageRec === null) continue;
-      pageCount += 1;
-      const lines = extractBlocksFromPage(pageRec);
-      if (lines.length > 0) {
-        sections.push(lines.join("\n\n"));
-      }
+      processPage(page);
     }
   }
 
   if (sections.length === 0 && Array.isArray(root["pages"])) {
     pageCount = 0;
+    collectedChars = 0;
     for (const page of root["pages"]) {
-      const pageRec = parseRecord(page);
-      if (pageRec === null) continue;
-      pageCount += 1;
-      const lines = extractBlocksFromPage(pageRec);
-      if (lines.length > 0) {
-        sections.push(lines.join("\n\n"));
-      }
+      processPage(page);
     }
   }
 
@@ -113,7 +128,7 @@ export function formatSarvamResultsMarkdown(payload: unknown): {
     return { markdown: bounded.markdown, pageCount, truncated: bounded.truncated };
   }
 
-  const bounded = boundExtractedMarkdown(sections.join("\n\n---\n\n"));
+  const bounded = boundExtractedMarkdown(sections.join(SARVAM_PAGE_SEPARATOR));
   return { markdown: bounded.markdown, pageCount, truncated: bounded.truncated };
 }
 
