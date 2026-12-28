@@ -12,7 +12,47 @@ import type { LearningMap as LearningMapModel } from "../../../shared/learning-m
 import { clampZoom, isMapNodeTarget } from "../../workspace-state.js";
 import { PanelHeader } from "../PanelHeader.js";
 import { LearningMapSvgContent } from "./LearningMapSvgContent.js";
-import { PAN_STEP_PX, type Orientation } from "./parsers.js";
+import { MAP_NODE_HEIGHT, PAN_STEP_PX, type Orientation } from "./parsers.js";
+
+export const MIN_MAP_NODE_TARGET_PX = 24;
+export const MAX_MAP_ZOOM = 2.5;
+
+/**
+ * Computes the minimum initial zoom level needed so interactive Learning Map
+ * nodes (MAP_NODE_HEIGHT SVG units tall) render at least MIN_MAP_NODE_TARGET_PX
+ * CSS pixels tall inside the viewport.
+ */
+export function computeMinInitialZoom(
+  canvasW: number,
+  canvasH: number,
+  viewportW: number,
+  viewportH: number,
+): number {
+  if (
+    !Number.isFinite(canvasW) ||
+    canvasW <= 0 ||
+    !Number.isFinite(viewportW) ||
+    viewportW <= 0
+  ) {
+    return 1;
+  }
+  const scaleX = viewportW / canvasW;
+  const scaleY =
+    Number.isFinite(canvasH) && canvasH > 0 && Number.isFinite(viewportH) && viewportH > 0
+      ? viewportH / canvasH
+      : scaleX;
+  const baseScale = Math.min(scaleX, scaleY);
+  if (baseScale <= 0) {
+    return 1;
+  }
+  const renderedNodeHeight = MAP_NODE_HEIGHT * baseScale;
+  if (renderedNodeHeight >= MIN_MAP_NODE_TARGET_PX) {
+    return 1;
+  }
+  const required = MIN_MAP_NODE_TARGET_PX / renderedNodeHeight;
+  const roundedUp = Math.ceil(required * 100) / 100;
+  return Math.min(MAX_MAP_ZOOM, Math.max(1, roundedUp));
+}
 
 export interface LearningMapCanvasProps {
   readonly orientation: Orientation;
@@ -37,11 +77,18 @@ export const LearningMapCanvas = memo(function LearningMapCanvas({
   onSelectNode,
   viewResetKey,
 }: LearningMapCanvasProps): ReactElement {
-  const [zoom, setZoom] = useState(1);
+  const [zoom, setZoom] = useState<number>(() =>
+    computeMinInitialZoom(
+      canvasW,
+      canvasH,
+      typeof window !== "undefined" && typeof window.innerWidth === "number" ? window.innerWidth : 0,
+      0,
+    ),
+  );
   const [pan, setPan] = useState<{ readonly x: number; readonly y: number }>({ x: 0, y: 0 });
   const panViewportRef = useRef<HTMLDivElement | null>(null);
   const transformGroupRef = useRef<SVGGElement | null>(null);
-  const zoomRef = useRef(1);
+  const zoomRef = useRef(zoom);
   const panRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const canvasSizeRef = useRef<{ w: number; h: number }>({ w: canvasW, h: canvasH });
   const dragRef = useRef<{
@@ -78,17 +125,30 @@ export const LearningMapCanvas = memo(function LearningMapCanvas({
     [formatMapTransform],
   );
 
+  const getInitialZoom = useCallback((): number => {
+    const viewport = panViewportRef.current;
+    const viewportW =
+      viewport !== null && viewport.clientWidth > 0
+        ? viewport.clientWidth
+        : typeof window !== "undefined" && typeof window.innerWidth === "number"
+          ? window.innerWidth
+          : 0;
+    const viewportH = viewport !== null && viewport.clientHeight > 0 ? viewport.clientHeight : 0;
+    return computeMinInitialZoom(canvasW, canvasH, viewportW, viewportH);
+  }, [canvasW, canvasH]);
+
   const resetLocalView = useCallback((): void => {
-    setZoom(1);
+    const initialZoom = getInitialZoom();
+    setZoom(initialZoom);
     setPan({ x: 0, y: 0 });
-    zoomRef.current = 1;
+    zoomRef.current = initialZoom;
     panRef.current = { x: 0, y: 0 };
-    applyTransform(0, 0, 1);
-  }, [applyTransform]);
+    applyTransform(0, 0, initialZoom);
+  }, [applyTransform, getInitialZoom]);
 
   useEffect(() => {
     resetLocalView();
-  }, [viewResetKey, resetLocalView]);
+  }, [viewResetKey, orientation, resetLocalView]);
 
   useEffect(() => {
     const viewport = panViewportRef.current;

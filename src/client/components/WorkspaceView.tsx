@@ -60,7 +60,11 @@ export function WorkspaceView({
   onRetryStarters,
   workspacePrefetch = null,
 }: WorkspaceViewProps): ReactElement {
-  const [orientation, setOrientation] = useState<Orientation>("LR");
+  const [orientation, setOrientation] = useState<Orientation>(() =>
+    typeof window !== "undefined" && typeof window.innerWidth === "number" && window.innerWidth < 768
+      ? "TD"
+      : "LR",
+  );
   const [leftCollapsed, setLeftCollapsed] = useState<boolean>(() =>
     typeof window !== "undefined" && typeof window.innerWidth === "number" ? window.innerWidth < 768 : false,
   );
