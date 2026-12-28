@@ -24,6 +24,7 @@ export function isStaticLegalRoute(route: RouteTab): boolean {
 export interface UseAppSessionParams {
   readonly route: RouteTab;
   readonly onSessionCleared: () => void;
+  readonly onInitialWorkspaceAuth?: (() => void) | undefined;
 }
 
 export interface UseAppSessionResult {
@@ -53,6 +54,7 @@ export interface UseAppSessionResult {
 export function useAppSession({
   route,
   onSessionCleared,
+  onInitialWorkspaceAuth,
 }: UseAppSessionParams): UseAppSessionResult {
   const [recentPaths, setRecentPaths] = useState<readonly RecentPathSummary[]>([]);
   const [recentPathsLoaded, setRecentPathsLoaded] = useState(false);
@@ -71,8 +73,14 @@ export function useAppSession({
   const shellInitializedRef = useRef(false);
   const providersLoadedRef = useRef(false);
   const recentThreadsRequestedRef = useRef(false);
+  const routeRef = useRef<RouteTab>(route);
+  routeRef.current = route;
+  const meRef = useRef<MePayload | null>(me);
+  meRef.current = me;
   const onSessionClearedRef = useRef(onSessionCleared);
   onSessionClearedRef.current = onSessionCleared;
+  const onInitialWorkspaceAuthRef = useRef(onInitialWorkspaceAuth);
+  onInitialWorkspaceAuthRef.current = onInitialWorkspaceAuth;
 
   const resetThreadCaches = useCallback((): void => {
     setRecentPaths([]);
@@ -113,14 +121,20 @@ export function useAppSession({
       const meRes = await apiFetch("/api/me", parseMePayload);
       if (meRes.ok && meRes.envelope?.data !== null && meRes.envelope?.data !== undefined) {
         const activeMe = meRes.envelope.data;
+        if (routeRef.current === "workspace" && meRef.current === null) {
+          onInitialWorkspaceAuthRef.current?.();
+        }
+        meRef.current = activeMe;
         setMe(activeMe);
         return activeMe;
       }
+      meRef.current = null;
       setMe(null);
       resetThreadCaches();
       onSessionClearedRef.current();
       return null;
     } catch {
+      meRef.current = null;
       setMe(null);
       return null;
     }
@@ -148,6 +162,7 @@ export function useAppSession({
         resetThreadCaches();
       }
     } catch {
+      meRef.current = null;
       setMe(null);
     }
   }, [refreshMe, resetThreadCaches]);
@@ -217,6 +232,7 @@ export function useAppSession({
       // Continue predictable local session reset even when logout network call fails.
     }
     onSessionClearedRef.current();
+    meRef.current = null;
     setMe(null);
     resetThreadCaches();
     setAuthMenuOpen(false);

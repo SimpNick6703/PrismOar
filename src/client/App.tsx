@@ -71,13 +71,24 @@ function initialRoute(): RouteTab {
 export function App(): ReactElement {
   const [route, setRoute] = useState<RouteTab>(initialRoute);
   const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const routeRef = useRef<RouteTab>(route);
+  routeRef.current = route;
+  const signedInRef = useRef<boolean>(false);
   const cancelPrefetchRef = useRef<() => void>(() => {});
+  const ensurePrefetchRef = useRef<() => void>(() => {});
 
   const handleSessionCleared = useCallback((): void => {
     cancelPrefetchRef.current();
   }, []);
 
+  const handleInitialWorkspaceAuth = useCallback((): void => {
+    ensurePrefetchRef.current();
+  }, []);
+
   const navigate = useCallback((next: RouteTab): void => {
+    if (next === "workspace" && routeRef.current !== "workspace" && signedInRef.current) {
+      ensurePrefetchRef.current();
+    }
     setRoute(next);
     const nextPath = routeToPath(next);
     if (window.location.pathname !== nextPath) {
@@ -88,7 +99,9 @@ export function App(): ReactElement {
   const session = useAppSession({
     route,
     onSessionCleared: handleSessionCleared,
+    onInitialWorkspaceAuth: handleInitialWorkspaceAuth,
   });
+  signedInRef.current = session.me !== null;
 
   const launch = useWorkspaceLaunch({
     route,
@@ -97,10 +110,15 @@ export function App(): ReactElement {
     navigate,
   });
   cancelPrefetchRef.current = launch.cancelWorkspacePrefetch;
+  ensurePrefetchRef.current = launch.ensureWorkspacePrefetch;
 
   useEffect(() => {
     const onPopState = (): void => {
-      setRoute(pathToRoute(window.location.pathname));
+      const next = pathToRoute(window.location.pathname);
+      if (next === "workspace" && routeRef.current !== "workspace" && signedInRef.current) {
+        ensurePrefetchRef.current();
+      }
+      setRoute(next);
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
