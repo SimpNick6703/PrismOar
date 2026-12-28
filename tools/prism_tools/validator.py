@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from dataclasses import dataclass
 
 from prism_tools.models import (
     BundleFile,
@@ -94,6 +95,44 @@ def validate_safe_doc_path(file_path: str) -> ValidationResult:
     return _ok()
 
 
+@dataclass(frozen=True, slots=True)
+class _FileEntryOk:
+    byte_length: int
+    line_count: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class _FileEntryError:
+    result: ValidationResult
+
+
+_FileEntryOutcome = _FileEntryOk | _FileEntryError
+
+
+def _validate_file_entry_with_metrics(entry: BundleFile) -> _FileEntryOutcome:
+    path_result = validate_safe_doc_path(entry["path"])
+    if not path_result["valid"]:
+        return _FileEntryError(result=path_result)
+    content = entry["content"]
+    if "\0" in content:
+        return _FileEntryError(
+            result=_fail("BINARY_CONTENT", "Binary null bytes are not allowed in text files.")
+        )
+    byte_length = len(content.encode("utf-8"))
+    if byte_length > MAX_FILE_BYTES:
+        return _FileEntryError(
+            result=_fail("FILE_TOO_LARGE", f"File exceeds {MAX_FILE_BYTES} bytes.")
+        )
+    if _get_extension(entry["path"]) == ".diff":
+        line_count = count_lines(content)
+        if line_count > MAX_DIFF_LINES:
+            return _FileEntryError(
+                result=_fail("DIFF_TOO_LONG", f"Diff exceeds {MAX_DIFF_LINES} lines.")
+            )
+        return _FileEntryOk(byte_length=byte_length, line_count=line_count)
+    return _FileEntryOk(byte_length=byte_length, line_count=None)
+
+
 def validate_file_entry(entry: BundleFile) -> ValidationResult:
     """Validate a single file entry for path safety, binary bytes, byte size, and diff lines.
 
@@ -101,16 +140,9 @@ def validate_file_entry(entry: BundleFile) -> ValidationResult:
         >>> validate_file_entry({"path": "notes/a.md", "content": "# Hello\\n"})["valid"]
         True
     """
-    path_result = validate_safe_doc_path(entry["path"])
-    if not path_result["valid"]:
-        return path_result
-    content = entry["content"]
-    if "\0" in content:
-        return _fail("BINARY_CONTENT", "Binary null bytes are not allowed in text files.")
-    if len(content.encode("utf-8")) > MAX_FILE_BYTES:
-        return _fail("FILE_TOO_LARGE", f"File exceeds {MAX_FILE_BYTES} bytes.")
-    if _get_extension(entry["path"]) == ".diff" and count_lines(content) > MAX_DIFF_LINES:
-        return _fail("DIFF_TOO_LONG", f"Diff exceeds {MAX_DIFF_LINES} lines.")
+    outcome = _validate_file_entry_with_metrics(entry)
+    if isinstance(outcome, _FileEntryError):
+        return outcome.result
     return _ok()
 
 
@@ -210,13 +242,18 @@ def validate_bundle(bundle: CartridgeBundle) -> ValidationResult:
         if path in seen_paths:
             return _fail("DUPLICATE_PATH", f'Duplicate bundle path "{path}".')
         seen_paths.add(path)
-        file_result = validate_file_entry(entry)
-        if not file_result["valid"]:
-            return file_result
-        total_bytes += len(entry["content"].encode("utf-8"))
+        file_outcome = _validate_file_entry_with_metrics(entry)
+        if isinstance(file_outcome, _FileEntryError):
+            return file_outcome.result
+        total_bytes += file_outcome.byte_length
         if total_bytes > MAX_BUNDLE_BYTES:
             return _fail("BUNDLE_TOO_LARGE", f"Bundle exceeds {MAX_BUNDLE_BYTES} bytes.")
-        total_lines += count_lines(entry["content"])
+        line_count = (
+            file_outcome.line_count
+            if file_outcome.line_count is not None
+            else count_lines(entry["content"])
+        )
+        total_lines += line_count
         if total_lines > MAX_EXPORT_LINES:
             return _fail("EXPORT_TOO_MANY_LINES", f"Export exceeds {MAX_EXPORT_LINES} total lines.")
 
