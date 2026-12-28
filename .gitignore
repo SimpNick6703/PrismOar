@@ -137,6 +137,12 @@ temp/
 !public/demo/**
 !docs/assets/**
 
+# HyperFrames local video projects and artifacts
+.hyperframes/
+hyperframes.json
+.chrome-profile/
+renders/
+
 # IDEs and editors
 .vscode/*
 !.vscode/extensions.json
