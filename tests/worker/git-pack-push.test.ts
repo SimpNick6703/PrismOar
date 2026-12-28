@@ -376,4 +376,114 @@ describe("Git Smart HTTP packfile builder and pusher", () => {
       expect(roundTripped).toEqual(input);
     }
   });
+
+  it("rejects empty file lists, duplicate paths, unsafe path segments, invalid timestamps, and invalid branch names", async () => {
+    await expect(
+      buildInitialCommitReceivePack({
+        files: [],
+        branch: "main",
+        message: "Empty",
+        timestampSec: 1_700_000_000,
+      }),
+    ).rejects.toThrow(/at least one file/i);
+
+    await expect(
+      buildInitialCommitReceivePack({
+        files: [
+          { path: "README.md", content: "first" },
+          { path: "README.md", content: "second" },
+        ],
+        branch: "main",
+        message: "Duplicate path",
+        timestampSec: 1_700_000_000,
+      }),
+    ).rejects.toThrow(/duplicate/i);
+
+    const invalidPaths = [
+      "",
+      "/README.md",
+      "README.md/",
+      "notes//topic.md",
+      "notes\\topic.md",
+      "./README.md",
+      "../README.md",
+      "notes/../secret.md",
+      ".git/config",
+      "nested/.GIT/HEAD",
+      "notes/bad\0name.md",
+      "notes/bad\nname.md",
+    ];
+    for (const badPath of invalidPaths) {
+      await expect(
+        buildInitialCommitReceivePack({
+          files: [{ path: badPath, content: "x" }],
+          branch: "main",
+          message: "Bad path",
+          timestampSec: 1_700_000_000,
+        }),
+        `path=${JSON.stringify(badPath)}`,
+      ).rejects.toThrow(/path|segment/i);
+    }
+
+    const invalidTimestamps = [1_700_000_000.5, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1];
+    for (const badTs of invalidTimestamps) {
+      await expect(
+        buildInitialCommitReceivePack({
+          files: [{ path: "README.md", content: "x" }],
+          branch: "main",
+          message: "Bad timestamp",
+          timestampSec: badTs,
+        }),
+        `timestampSec=${String(badTs)}`,
+      ).rejects.toThrow(/timestamp/i);
+    }
+
+    const invalidBranches = [
+      "",
+      "main\n0000",
+      "bad branch",
+      "feature..main",
+      "main@{0}",
+      "/main",
+      "main/",
+      "main\x00extra",
+      "a//b",
+      ".hidden",
+      "main.lock",
+      "main.",
+      "@",
+      "feat\\bar",
+    ];
+    for (const badBranch of invalidBranches) {
+      await expect(
+        buildInitialCommitReceivePack({
+          files: [{ path: "README.md", content: "x" }],
+          branch: badBranch,
+          message: "Bad branch",
+          timestampSec: 1_700_000_000,
+        }),
+        `branch=${JSON.stringify(badBranch)}`,
+      ).rejects.toThrow(/branch/i);
+    }
+
+    // Valid nested branch name and integer timestamp 0 pass git index-pack --strict with exact object count (no orphan blobs).
+    const valid = await buildInitialCommitReceivePack({
+      files: [{ path: "README.md", content: "# Clean\n" }],
+      branch: "snapshots/v1",
+      message: "Valid branch",
+      timestampSec: 0,
+    });
+    const objCount = new DataView(valid.packfile.buffer, valid.packfile.byteOffset + 8, 4).getUint32(0, false);
+    expect(objCount).toBe(3);
+
+    const dir = mkdtempSync(join(tmpdir(), "prismoar-pack-strict-"));
+    try {
+      execFileSync("git", ["init", "--bare", dir]);
+      execFileSync("git", ["-C", dir, "index-pack", "--strict", "--stdin"], {
+        input: Buffer.from(valid.packfile),
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

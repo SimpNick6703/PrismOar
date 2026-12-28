@@ -452,4 +452,137 @@ describe("POST /api/threads/:id/export-git/prepare with Artifacts binding", () =
       harness.close();
     }
   });
+
+  it("returns 404 without cloneToken, cleans up D1, and deletes Artifacts repo if thread is deleted during push", async () => {
+    const { harness, headers } = await seedThread();
+    try {
+      const readTokenMarker = "tok_readonly_leaked_on_delete";
+      globalThis.fetch = vi.fn<typeof fetch>(async () => {
+        harness.sqlite.prepare(`DELETE FROM threads WHERE id = 'thr_art'`).run();
+        return new Response("000eunpack ok\n0017ok refs/heads/main\n0000", { status: 200 });
+      });
+      const deleteMock = vi.fn(async () => undefined);
+      const env: AppEnv = {
+        DB: harness.db,
+        APP_ORIGIN: ORIGIN,
+        ARTIFACTS: {
+          create: vi.fn(async (name: string) => ({
+            id: "repo_del_race",
+            name,
+            description: "PrismOar thread snapshot (expires in 24h)",
+            defaultBranch: "main",
+            remote: `https://git.artifacts.cloudflare.net/default/${name}.git`,
+            token: "tok_write_del_race",
+          })),
+          get: vi.fn(async () => ({
+            createToken: vi.fn(async () => ({
+              id: "tok_read_del_race",
+              plaintext: readTokenMarker,
+              scope: "read" as const,
+              expiresAt: "2027-01-01T00:00:00Z",
+            })),
+            revokeToken: vi.fn(async () => true),
+          })),
+          delete: deleteMock,
+        } as unknown as Artifacts,
+      };
+      const res = await worker.fetch(
+        new Request(`${ORIGIN}/api/threads/thr_art/export-git/prepare`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ files: [{ path: "README.md", content: "# Hello" }] }),
+        }),
+        env,
+      );
+      expect(res.status).toBe(404);
+      const rawText = await res.text();
+      expect(rawText).not.toContain(readTokenMarker);
+      const body = JSON.parse(rawText) as {
+        success: boolean;
+        responseCode?: string;
+        data?: { cloneToken?: string } | null;
+      };
+      expect(body.success).toBe(false);
+      expect(body.responseCode).toBe("THREAD_NOT_FOUND");
+      expect(body.data).toBeNull();
+      expect(deleteMock).toHaveBeenCalledTimes(1);
+
+      const countRow = harness.sqlite
+        .prepare(`SELECT COUNT(*) AS cnt FROM exported_repos WHERE user_id = 'usr_art'`)
+        .get() as { cnt: number };
+      expect(countRow.cnt).toBe(0);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("returns 404 without cloneToken, cleans up D1, and deletes Artifacts repo if thread expires during push", async () => {
+    const { harness, headers } = await seedThread();
+    try {
+      const readTokenMarker = "tok_readonly_leaked_on_expiry";
+      globalThis.fetch = vi.fn<typeof fetch>(async () => {
+        harness.sqlite
+          .prepare(`UPDATE threads SET expires_at = ? WHERE id = 'thr_art'`)
+          .run(Date.now() - 10_000);
+        return new Response("000eunpack ok\n0017ok refs/heads/main\n0000", { status: 200 });
+      });
+      const deleteMock = vi.fn(async () => undefined);
+      const env: AppEnv = {
+        DB: harness.db,
+        APP_ORIGIN: ORIGIN,
+        ARTIFACTS: {
+          create: vi.fn(async (name: string) => ({
+            id: "repo_exp_race",
+            name,
+            description: "PrismOar thread snapshot (expires in 24h)",
+            defaultBranch: "main",
+            remote: `https://git.artifacts.cloudflare.net/default/${name}.git`,
+            token: "tok_write_exp_race",
+          })),
+          get: vi.fn(async () => ({
+            createToken: vi.fn(async () => ({
+              id: "tok_read_exp_race",
+              plaintext: readTokenMarker,
+              scope: "read" as const,
+              expiresAt: "2027-01-01T00:00:00Z",
+            })),
+            revokeToken: vi.fn(async () => true),
+          })),
+          delete: deleteMock,
+        } as unknown as Artifacts,
+      };
+      const res = await worker.fetch(
+        new Request(`${ORIGIN}/api/threads/thr_art/export-git/prepare`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ files: [{ path: "README.md", content: "# Hello" }] }),
+        }),
+        env,
+      );
+      expect(res.status).toBe(404);
+      const rawText = await res.text();
+      expect(rawText).not.toContain(readTokenMarker);
+      const body = JSON.parse(rawText) as {
+        success: boolean;
+        responseCode?: string;
+        data?: { cloneToken?: string } | null;
+      };
+      expect(body.success).toBe(false);
+      expect(body.responseCode).toBe("THREAD_NOT_FOUND");
+      expect(body.data).toBeNull();
+      expect(deleteMock).toHaveBeenCalledTimes(1);
+
+      const countRow = harness.sqlite
+        .prepare(`SELECT COUNT(*) AS cnt FROM exported_repos WHERE user_id = 'usr_art'`)
+        .get() as { cnt: number };
+      expect(countRow.cnt).toBe(0);
+
+      const threadRow = harness.sqlite
+        .prepare(`SELECT last_export_hash FROM threads WHERE id = 'thr_art'`)
+        .get() as { last_export_hash: string | null };
+      expect(threadRow.last_export_hash).toBeNull();
+    } finally {
+      harness.close();
+    }
+  });
 });
