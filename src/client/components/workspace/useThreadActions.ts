@@ -28,7 +28,11 @@ import {
   type ThreadCompactionSummary,
   type ThreadSummary,
 } from "./parsers.js";
-import { PENDING_THREAD_LOCK_KEY, useTurnSubmission } from "./useTurnSubmission.js";
+import {
+  PENDING_THREAD_LOCK_KEY,
+  useTurnSubmission,
+  type StreamingReply,
+} from "./useTurnSubmission.js";
 import type { WorkspacePrefetch } from "./workspace-prefetch.js";
 
 /**
@@ -106,6 +110,7 @@ export interface UseThreadActionsParams {
 export interface UseThreadActionsResult {
   readonly sending: boolean;
   readonly sendingThreadIds: ReadonlySet<string>;
+  readonly streamingReply: StreamingReply | null;
   readonly streamingMessageId: string | null;
   readonly streamStatusMessage: string | null;
   readonly renaming: boolean;
@@ -523,6 +528,7 @@ export function useThreadActions(params: UseThreadActionsParams): UseThreadActio
   return {
     sending,
     sendingThreadIds: turn.sendingThreadIds,
+    streamingReply: turn.streamingReply,
     streamingMessageId: turn.streamingMessageId,
     streamStatusMessage: turn.streamStatusMessage,
     renaming,

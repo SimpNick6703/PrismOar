@@ -2,7 +2,6 @@ import { memo, type ReactElement } from "react";
 import { formatLocalDateTime } from "../../../shared/format-time.js";
 import type { WorkspaceMessage } from "../../workspace-state.js";
 import { SafeMarkdown } from "../SafeMarkdown.js";
-import { ScrollableRegion } from "../ScrollableRegion.js";
 import type { ThreadCompactionSummary } from "./parsers.js";
 import type { TtsStatus } from "./useTtsPlayer.js";
 
@@ -56,7 +55,6 @@ export function countPrependedMessages(
 export interface MessageListProps {
   readonly messages: readonly WorkspaceMessage[];
   readonly signedIn: boolean;
-  readonly ariaBusy: boolean;
   readonly activeTtsMessageId: string | null;
   readonly ttsStatus: TtsStatus;
   readonly ttsErrorMessage: string | null;
@@ -72,7 +70,6 @@ export interface MessageListProps {
 export const MessageList = memo(function MessageList({
   messages,
   signedIn,
-  ariaBusy,
   activeTtsMessageId,
   ttsStatus,
   ttsErrorMessage,
@@ -89,13 +86,7 @@ export const MessageList = memo(function MessageList({
     windowInfo.startIndex > 0 ? messages.slice(windowInfo.startIndex) : messages;
 
   return (
-    <ScrollableRegion
-      className="msg-list ws-msg-scroll"
-      role="log"
-      ariaLive="polite"
-      ariaBusy={ariaBusy}
-      label="Conversation history"
-    >
+    <>
       {compaction !== null && (
         <div className="msg-item system" role="note" aria-label="Earlier conversation summary">
           <div className="msg-meta">
@@ -183,6 +174,6 @@ export const MessageList = memo(function MessageList({
           </div>
         );
       })}
-    </ScrollableRegion>
+    </>
   );
 });

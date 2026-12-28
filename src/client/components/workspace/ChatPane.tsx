@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useRef,
@@ -6,11 +7,14 @@ import {
   type ReactElement,
   type RefObject,
 } from "react";
+import { formatLocalDateTime } from "../../../shared/format-time.js";
 import { TTS_LANGUAGES } from "../../doc-intel-languages.js";
 import type { WorkspaceMessage } from "../../workspace-state.js";
 import { getTtsPreferences } from "../../tts-prefs.js";
 import { LiveAnnouncer } from "../LiveAnnouncer.js";
 import { PanelHeader } from "../PanelHeader.js";
+import { SafeMarkdown } from "../SafeMarkdown.js";
+import { ScrollableRegion } from "../ScrollableRegion.js";
 import { ChatComposer } from "./ChatComposer.js";
 import {
   computeVisibleMessageWindow,
@@ -21,6 +25,7 @@ import {
 } from "./MessageList.js";
 import type { PrefillRequest, ThreadCompactionSummary } from "./parsers.js";
 import { useTtsPlayer } from "./useTtsPlayer.js";
+import type { StreamingReply } from "./useTurnSubmission.js";
 
 export { computeVisibleMessageWindow, DEFAULT_VISIBLE_MESSAGES, type MessageWindow };
 
@@ -49,6 +54,30 @@ function readInitialChatHeight(): ChatHeightPreset {
   return "md";
 }
 
+export const StreamingReplyBubble = memo(function StreamingReplyBubble({
+  reply,
+}: {
+  readonly reply: StreamingReply;
+}): ReactElement {
+  return (
+    <div className="msg-item assistant">
+      <div className="msg-meta">
+        <span>prismoar</span>
+        <span className="ws-msg-actions">
+          <span>{formatLocalDateTime(reply.createdAtMs)}</span>
+        </span>
+      </div>
+      {reply.text.length === 0 ? (
+        <div className="starter-meta" aria-hidden="true">
+          Streaming response...
+        </div>
+      ) : (
+        <SafeMarkdown text={reply.text} />
+      )}
+    </div>
+  );
+});
+
 export interface ChatPaneProps {
   readonly lastRequestId: string | null;
   readonly activeTopicTitle: string;
@@ -57,6 +86,7 @@ export interface ChatPaneProps {
   readonly onSignInClick?: (() => void) | undefined;
   readonly messages: readonly WorkspaceMessage[];
   readonly sending: boolean;
+  readonly streamingReply?: StreamingReply | null;
   readonly streamingMessageId?: string | null;
   readonly streamStatusMessage?: string | null;
   readonly prefillRequest: PrefillRequest | null;
@@ -77,6 +107,7 @@ export function ChatPane({
   onSignInClick,
   messages,
   sending,
+  streamingReply = null,
   streamingMessageId = null,
   streamStatusMessage = null,
   prefillRequest,
@@ -233,21 +264,29 @@ export function ChatPane({
           tone="polite"
           visuallyHidden
         />
-        <MessageList
-          messages={messages}
-          signedIn={signedIn}
-          ariaBusy={streamingMessageId !== null || sending}
-          activeTtsMessageId={activeMessageId}
-          ttsStatus={status}
-          ttsErrorMessage={errorMessage}
-          onToggleSpeak={handleToggleSpeak}
-          compaction={compaction}
-          hasMoreMessages={hasMoreMessages}
-          loadingEarlier={loadingEarlier}
-          onLoadEarlier={onLoadEarlier}
-          visibleCount={visibleCount}
-          onRevealEarlierLocal={handleRevealEarlierLocal}
-        />
+        <ScrollableRegion
+          className="msg-list ws-msg-scroll"
+          role="log"
+          ariaLive="polite"
+          ariaBusy={streamingReply !== null || streamingMessageId !== null || sending}
+          label="Conversation history"
+        >
+          <MessageList
+            messages={messages}
+            signedIn={signedIn}
+            activeTtsMessageId={activeMessageId}
+            ttsStatus={status}
+            ttsErrorMessage={errorMessage}
+            onToggleSpeak={handleToggleSpeak}
+            compaction={compaction}
+            hasMoreMessages={hasMoreMessages}
+            loadingEarlier={loadingEarlier}
+            onLoadEarlier={onLoadEarlier}
+            visibleCount={visibleCount}
+            onRevealEarlierLocal={handleRevealEarlierLocal}
+          />
+          {streamingReply !== null && <StreamingReplyBubble reply={streamingReply} />}
+        </ScrollableRegion>
         <ChatComposer
           sending={sending}
           prefillRequest={prefillRequest}

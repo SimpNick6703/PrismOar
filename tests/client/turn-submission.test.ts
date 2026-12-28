@@ -9,6 +9,7 @@ import type {
 import {
   createTurnSubmissionController,
   PENDING_THREAD_LOCK_KEY,
+  type StreamingReply,
   type TurnSubmissionControllerDeps,
 } from "../../src/client/components/workspace/useTurnSubmission.js";
 import type { WorkspaceMessage } from "../../src/client/workspace-state.js";
@@ -49,6 +50,7 @@ function createHarness(options?: {
   let lastRequestId: string | null = null;
   let exportStatus: string | null = null;
   let workspaceError: string | null = null;
+  let streamingReply: StreamingReply | null = null;
   let streamingMessageId: string | null = null;
   let streamStatusMessage: string | null = null;
   let sendingThreadIds: ReadonlySet<string> = new Set();
@@ -106,6 +108,10 @@ function createHarness(options?: {
     setWorkspaceError: (next) => {
       trackWrite();
       workspaceError = next;
+    },
+    setStreamingReply: (next) => {
+      trackWrite();
+      streamingReply = next;
     },
     setStreamingMessageId: (next) => {
       trackWrite();
@@ -200,6 +206,7 @@ function createHarness(options?: {
       lastRequestId,
       exportStatus,
       workspaceError,
+      streamingReply,
       streamingMessageId,
       streamStatusMessage,
       sendingThreadIds,
@@ -304,7 +311,7 @@ describe("createTurnSubmissionController", () => {
     expect(h.getState().sendingThreadIds.size).toBe(0);
   });
 
-  it("upserts a missing assistant bubble on delta after an A -> B -> A mid-stream reload", async () => {
+  it("isolates in-flight deltas in streamingReply across an A -> B -> A mid-stream reload and commits once on done", async () => {
     const h = createHarness({ initialThreadId: "thr_A" });
 
     const pA = h.controller.submitMessage("Explain WAL");
@@ -324,7 +331,7 @@ describe("createTurnSubmissionController", () => {
     call.handlers.onDelta("First ");
 
     // Simulate switching A -> B -> A where reloading thread A from D1 replaced messages
-    // without the in-flight assistant bubble.
+    // without any in-flight assistant bubble.
     h.activeThreadIdRef.current = "thr_B";
     h.activeThreadIdRef.current = "thr_A";
     h.replaceMessages([
@@ -334,9 +341,10 @@ describe("createTurnSubmissionController", () => {
     call.handlers.onDelta("Second ");
     call.handlers.onDelta("Third");
 
-    const assistantMsg = h.getState().messages.find((m) => m.id === "srv_a1");
-    expect(assistantMsg).toBeDefined();
-    expect(assistantMsg?.text).toBe("Second Third");
+    // In-flight text stays isolated in streamingReply, leaving committed messages untouched.
+    expect(h.getState().messages.find((m) => m.id === "srv_a1")).toBeUndefined();
+    expect(h.getState().streamingReply?.id).toBe("srv_a1");
+    expect(h.getState().streamingReply?.text).toBe("First Second Third");
 
     call.deferred.resolve({
       kind: "completed",
@@ -350,6 +358,9 @@ describe("createTurnSubmissionController", () => {
       }),
     });
     expect(await pA).toBe(true);
+    expect(h.getState().streamingReply).toBeNull();
+    const committed = h.getState().messages.find((m) => m.id === "srv_a1");
+    expect(committed?.text).toBe("First Second Third");
   });
 
   it("reconciles optimistic user message ID with start.userMessageId for offTopic tagging and error rollback", async () => {
