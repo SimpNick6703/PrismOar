@@ -147,4 +147,63 @@ describe("daily INR credit ledger and fail-closed expiry", () => {
     }
     expect(ledger.getPercentUsed("u_settle", policy).percentUsed).toBeCloseTo(12, 5);
   });
+
+  it("rounds ledger totals to 4 decimals matching D1 ROUND(..., 4)", () => {
+    const ledger = new InMemoryCreditLedger();
+    const policy = {
+      dailyLimitInr: 0.3,
+      expiresAtIso: "2026-12-31T23:59:00Z",
+      nowMs: Date.parse("2026-12-26T10:00:00Z"),
+    };
+
+    const r1 = ledger.reserve({ userId: "u_frac", estimatedInr: 0.1, policy });
+    const r2 = ledger.reserve({ userId: "u_frac", estimatedInr: 0.1, policy });
+    const r3 = ledger.reserve({ userId: "u_frac", estimatedInr: 0.1, policy });
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+    expect(r3.ok).toBe(true);
+
+    const r4 = ledger.reserve({ userId: "u_frac", estimatedInr: 0.0001, policy });
+    expect(r4.ok).toBe(false);
+    if (!r4.ok) {
+      expect(r4.statusCode).toBe(429);
+      expect(r4.responseCode).toBe("DAILY_CREDIT_LIMIT_REACHED");
+    }
+
+    if (r1.ok && r2.ok && r3.ok) {
+      expect(ledger.release(r3.reservationId)).toBe(true);
+      expect(ledger.settle(r1.reservationId, 0.05)).toBe(true);
+      expect(ledger.settle(r2.reservationId, 0.05)).toBe(true);
+    }
+
+    // 0.1 spent out of 0.3 limit leaves 0.2 available.
+    const r5 = ledger.reserve({ userId: "u_frac", estimatedInr: 0.2, policy });
+    expect(r5.ok).toBe(true);
+    expect(ledger.getPercentUsed("u_frac", policy).percentUsed).toBeCloseTo(100, 5);
+  });
+
+  it("fails closed without throwing RangeError on out-of-range finite epochs", () => {
+    const ledger = new InMemoryCreditLedger();
+    const extremeEpochs = [-1e16, 1e16, -8_640_000_000_000_001, 8_640_000_000_000_001];
+
+    for (const nowMs of extremeEpochs) {
+      const policy = {
+        dailyLimitInr: 100,
+        expiresAtIso: "2026-12-31T23:59:00Z",
+        nowMs,
+      };
+      const check = evaluateCreditPolicy(policy);
+      expect(check.allowed).toBe(false);
+      expect(check.responseCode).toBe("HOSTED_CREDITS_DISABLED");
+
+      const res = ledger.reserve({ userId: "u_epoch", estimatedInr: 1, policy });
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.statusCode).toBe(402);
+        expect(res.responseCode).toBe("HOSTED_CREDITS_DISABLED");
+      }
+
+      expect(ledger.getPercentUsed("u_epoch", policy).percentUsed).toBe(100);
+    }
+  });
 });

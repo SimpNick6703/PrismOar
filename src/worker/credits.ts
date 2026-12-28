@@ -1,4 +1,66 @@
-import { utcDateKey } from "../shared/format-time.js";
+import { isValidEpochMs, utcDateKey } from "../shared/format-time.js";
+
+const STRICT_ISO_TZ_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+function parseStrictIsoWithTimezone(value: string): number | null {
+  const trimmed = value.trim();
+  const match = STRICT_ISO_TZ_RE.exec(trimmed);
+  if (match === null) {
+    return null;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const fractional = match[7];
+  const millisecond = fractional === undefined ? 0 : Number(fractional.padEnd(3, "0").slice(0, 3));
+
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return null;
+  }
+
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  date.setUTCHours(hour, minute, second, millisecond);
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day ||
+    date.getUTCHours() !== hour ||
+    date.getUTCMinutes() !== minute ||
+    date.getUTCSeconds() !== second
+  ) {
+    return null;
+  }
+
+  let offsetMs = 0;
+  if (match[8] !== "Z") {
+    const sign = match[9] === "+" ? 1 : -1;
+    const offsetHours = Number(match[10]);
+    const offsetMinutes = Number(match[11]);
+    if (offsetHours > 23 || offsetMinutes > 59) {
+      return null;
+    }
+    offsetMs = sign * (offsetHours * 60 + offsetMinutes) * 60_000;
+  }
+
+  const utcMs = date.getTime() - offsetMs;
+  if (!isValidEpochMs(utcMs)) {
+    return null;
+  }
+  return utcMs;
+}
+
+function roundInr4(value: number): number {
+  if (!Number.isFinite(value) || Math.abs(value) >= 1e15) {
+    return value;
+  }
+  const rounded = Number(value.toFixed(4));
+  return rounded === 0 ? 0 : rounded;
+}
 
 export interface CreditPolicy {
   readonly dailyLimitInr: number;
@@ -54,14 +116,11 @@ export function evaluateCreditPolicy(policy: CreditPolicy): CreditPolicyCheck {
   if (!Number.isFinite(policy.dailyLimitInr) || policy.dailyLimitInr <= 0) {
     return { allowed: false, responseCode: "HOSTED_CREDITS_DISABLED" };
   }
-  if (!Number.isFinite(policy.nowMs)) {
+  if (!isValidEpochMs(policy.nowMs)) {
     return { allowed: false, responseCode: "HOSTED_CREDITS_DISABLED" };
   }
-  if (policy.expiresAtIso.trim().length === 0) {
-    return { allowed: false, responseCode: "HOSTED_CREDITS_DISABLED" };
-  }
-  const expiresMs = Date.parse(policy.expiresAtIso);
-  if (Number.isNaN(expiresMs)) {
+  const expiresMs = parseStrictIsoWithTimezone(policy.expiresAtIso);
+  if (expiresMs === null) {
     return { allowed: false, responseCode: "HOSTED_CREDITS_DISABLED" };
   }
   if (policy.nowMs >= expiresMs) {
@@ -106,7 +165,7 @@ export class InMemoryCreditLedger {
         responseCode: "INVALID_CREDIT_AMOUNT",
       };
     }
-    const estimated = input.estimatedInr;
+    const estimated = roundInr4(input.estimatedInr);
     const usageDate = utcDateKey(input.policy.nowMs);
     const bKey = this.balanceKey(input.userId, usageDate);
     const bal = this.balances.get(bKey) ?? { spentInr: 0, reservedInr: 0 };
@@ -114,7 +173,7 @@ export class InMemoryCreditLedger {
     if (
       !Number.isFinite(bal.spentInr) ||
       !Number.isFinite(bal.reservedInr) ||
-      bal.spentInr + bal.reservedInr + estimated > input.policy.dailyLimitInr
+      roundInr4(bal.spentInr + bal.reservedInr + estimated) > roundInr4(input.policy.dailyLimitInr)
     ) {
       return {
         ok: false,
@@ -123,7 +182,7 @@ export class InMemoryCreditLedger {
       };
     }
 
-    bal.reservedInr += estimated;
+    bal.reservedInr = roundInr4(bal.reservedInr + estimated);
     this.balances.set(bKey, bal);
     const reservationId = crypto.randomUUID();
     this.reservations.set(reservationId, {
@@ -144,10 +203,11 @@ export class InMemoryCreditLedger {
       return false;
     }
     res.status = "settled";
+    const actual = roundInr4(actualInr);
     const bal = this.balances.get(this.balanceKey(res.userId, res.usageDate));
     if (bal !== undefined) {
-      bal.reservedInr = Math.max(0, bal.reservedInr - res.estimatedInr);
-      bal.spentInr += actualInr;
+      bal.reservedInr = roundInr4(Math.max(0, bal.reservedInr - res.estimatedInr));
+      bal.spentInr = roundInr4(bal.spentInr + actual);
     }
     return true;
   }
@@ -160,20 +220,20 @@ export class InMemoryCreditLedger {
     res.status = "released";
     const bal = this.balances.get(this.balanceKey(res.userId, res.usageDate));
     if (bal !== undefined) {
-      bal.reservedInr = Math.max(0, bal.reservedInr - res.estimatedInr);
+      bal.reservedInr = roundInr4(Math.max(0, bal.reservedInr - res.estimatedInr));
     }
     return true;
   }
 
   getPercentUsed(userId: string, policy: CreditPolicy): { readonly percentUsed: number } {
-    if (!Number.isFinite(policy.dailyLimitInr) || policy.dailyLimitInr <= 0 || !Number.isFinite(policy.nowMs)) {
+    if (!Number.isFinite(policy.dailyLimitInr) || policy.dailyLimitInr <= 0 || !isValidEpochMs(policy.nowMs)) {
       return { percentUsed: 100 };
     }
     const bal = this.balances.get(this.balanceKey(userId, utcDateKey(policy.nowMs)));
     if (bal === undefined) {
       return { percentUsed: 0 };
     }
-    const total = bal.spentInr + bal.reservedInr;
+    const total = roundInr4(bal.spentInr + bal.reservedInr);
     if (!Number.isFinite(total)) {
       return { percentUsed: 100 };
     }

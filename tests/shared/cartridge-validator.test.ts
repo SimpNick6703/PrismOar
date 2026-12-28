@@ -46,6 +46,7 @@ interface BundleCase {
   readonly id: string;
   readonly title: string;
   readonly mode: string;
+  readonly files?: readonly { readonly path: string; readonly content: string }[];
   readonly valid: boolean;
   readonly code?: string;
 }
@@ -133,6 +134,55 @@ describe("cartridge-schema parity validator", () => {
     const bundleResult = validateBundle(bigExportBundle);
     expect(bundleResult.valid).toBe(false);
     expect(bundleResult.code).toBe("EXPORT_TOO_MANY_LINES");
+
+    const fileChunk = "a".repeat(fixtures.limits.maxFileBytes);
+    const fileCountForOverflow = Math.floor(fixtures.limits.maxBundleBytes / fixtures.limits.maxFileBytes) + 1;
+    const oversizedBundle: CartridgeBundle = {
+      id: "bundle-too-large",
+      title: "Too Large Bundle",
+      mode: "diagnose",
+      graph: {
+        nodes: [{ id: "start", label: "Start", kind: "symptom" }],
+        edges: [],
+      },
+      files: Array.from({ length: fileCountForOverflow }, (_, i) => ({
+        path: `notes/chunk-${i}.md`,
+        content: fileChunk,
+      })),
+    };
+    const oversizedResult = validateBundle(oversizedBundle);
+    expect(oversizedResult.valid).toBe(false);
+    expect(oversizedResult.code).toBe("BUNDLE_TOO_LARGE");
+  });
+
+  it("enforces graph node and edge count caps", () => {
+    const tooManyNodes: GraphDefinition = {
+      nodes: Array.from({ length: fixtures.limits.maxNodes + 1 }, (_, i) => ({
+        id: `n${i}`,
+        label: `Node ${i}`,
+        kind: "symptom",
+      })),
+      edges: [],
+    };
+    const nodesResult = validateGraph(tooManyNodes);
+    expect(nodesResult.valid).toBe(false);
+    expect(nodesResult.code).toBe("TOO_MANY_NODES");
+
+    const tooManyEdges: GraphDefinition = {
+      nodes: [
+        { id: "a", label: "A", kind: "symptom" },
+        { id: "b", label: "B", kind: "terminal" },
+      ],
+      edges: Array.from({ length: fixtures.limits.maxEdges + 1 }, (_, i) => ({
+        src: "a",
+        dst: "b",
+        label: `e${i}`,
+        probability: 0.5,
+      })),
+    };
+    const edgesResult = validateGraph(tooManyEdges);
+    expect(edgesResult.valid).toBe(false);
+    expect(edgesResult.code).toBe("TOO_MANY_EDGES");
   });
 
   it("validates graph cycles and dangling edge references", () => {
@@ -156,7 +206,7 @@ describe("cartridge-schema parity validator", () => {
           nodes: [{ id: "start", label: "Start", kind: "symptom" }],
           edges: [],
         },
-        files: [],
+        files: tc.files ?? [],
       };
       const result = validateBundle(bundle);
       expect(result.valid, tc.name).toBe(tc.valid);

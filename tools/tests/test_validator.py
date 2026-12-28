@@ -70,6 +70,7 @@ class BundleCaseFixture(TypedDict):
     id: str
     title: str
     mode: str
+    files: NotRequired[list[BundleFile]]
     valid: bool
     code: NotRequired[str | None]
 
@@ -239,6 +240,17 @@ def _load_fixtures() -> SchemaFixtures:
         code = _expect_optional_code(d, "bundleCase")
         if code is not None:
             bc["code"] = code
+        if "files" in d:
+            files: list[BundleFile] = []
+            for raw_file in _expect_list(d["files"], "bundleCase.files"):
+                fd = _expect_dict(raw_file, "bundleFile")
+                files.append(
+                    {
+                        "path": _expect_str(fd["path"], "bundleFile.path"),
+                        "content": _expect_str(fd["content"], "bundleFile.content"),
+                    }
+                )
+            bc["files"] = files
         bundle_cases.append(bc)
 
     entropy_cases: list[EntropyCaseFixture] = []
@@ -334,7 +346,7 @@ def test_bundle_cases_match_shared_fixtures() -> None:
                 "nodes": [{"id": "start", "label": "Start", "kind": "symptom"}],
                 "edges": [],
             },
-            "files": [],
+            "files": case.get("files", []),
         }
         result = validate_bundle(bundle)
         assert result["valid"] is case["valid"], case["name"]
@@ -373,6 +385,47 @@ def test_size_and_line_caps() -> None:
     res = validate_bundle(bundle)
     assert res["valid"] is False
     assert res.get("code") == "EXPORT_TOO_MANY_LINES"
+
+    chunk = "a" * limits["maxFileBytes"]
+    chunk_count = (limits["maxBundleBytes"] // limits["maxFileBytes"]) + 1
+    oversized_bundle: CartridgeBundle = {
+        "id": "b-large",
+        "title": "Too Large",
+        "mode": "diagnose",
+        "graph": {"nodes": [{"id": "n1", "label": "Start", "kind": "symptom"}], "edges": []},
+        "files": [{"path": f"notes/chunk-{i}.md", "content": chunk} for i in range(chunk_count)],
+    }
+    oversized_res = validate_bundle(oversized_bundle)
+    assert oversized_res["valid"] is False
+    assert oversized_res.get("code") == "BUNDLE_TOO_LARGE"
+
+
+def test_graph_node_and_edge_caps() -> None:
+    limits = _load_fixtures()["limits"]
+    too_many_nodes: GraphDefinition = {
+        "nodes": [
+            {"id": f"n{i}", "label": f"Node {i}", "kind": "symptom"}
+            for i in range(limits["maxNodes"] + 1)
+        ],
+        "edges": [],
+    }
+    nodes_res = validate_graph(too_many_nodes)
+    assert nodes_res["valid"] is False
+    assert nodes_res.get("code") == "TOO_MANY_NODES"
+
+    too_many_edges: GraphDefinition = {
+        "nodes": [
+            {"id": "a", "label": "A", "kind": "symptom"},
+            {"id": "b", "label": "B", "kind": "terminal"},
+        ],
+        "edges": [
+            {"src": "a", "dst": "b", "label": f"e{i}", "probability": 0.5}
+            for i in range(limits["maxEdges"] + 1)
+        ],
+    }
+    edges_res = validate_graph(too_many_edges)
+    assert edges_res["valid"] is False
+    assert edges_res.get("code") == "TOO_MANY_EDGES"
 
 
 def test_entropy_and_bool_rejection() -> None:

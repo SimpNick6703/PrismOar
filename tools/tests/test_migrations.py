@@ -8,10 +8,15 @@ from prism_tools.db import apply_sql_file, open_sqlite
 MIGRATIONS_DIR = Path(__file__).resolve().parents[2] / "migrations"
 
 
+def _migration_files() -> list[Path]:
+    files = sorted(MIGRATIONS_DIR.glob("*.sql"))
+    assert files, f"No SQL migration files found in {MIGRATIONS_DIR}"
+    return files
+
+
 def _apply_all_migrations(conn: sqlite3.Connection) -> None:
-    apply_sql_file(conn, MIGRATIONS_DIR / "0001_init.sql")
-    apply_sql_file(conn, MIGRATIONS_DIR / "0002_seed_config.sql")
-    apply_sql_file(conn, MIGRATIONS_DIR / "0003_fts5_external_content_and_indexes.sql")
+    for sql_path in _migration_files():
+        apply_sql_file(conn, sql_path)
 
 
 def _explain_details(conn: sqlite3.Connection, sql: str, params: tuple[object, ...] = ()) -> str:
@@ -265,9 +270,51 @@ def test_secondary_indexes_used_by_query_planner() -> None:
             (1000, 10, 500),
             "idx_audit_logs_created",
         ),
+        (
+            "SELECT provider, job_id FROM doc_intel_jobs WHERE expires_at <= ? LIMIT ?",
+            (1000, 500),
+            "idx_doc_intel_jobs_expiry",
+        ),
+        (
+            (
+                "SELECT id FROM messages "
+                "WHERE thread_id = ? AND compaction_id IS NULL "
+                "ORDER BY created_at ASC, id ASC LIMIT ?"
+            ),
+            ("thr_1", 50),
+            "idx_messages_thread_uncompacted",
+        ),
     ]
 
     for sql, params, expected_index in index_checks:
         plan = _explain_details(conn, sql, params)
         assert expected_index in plan, f"Expected {expected_index} in plan for {sql}, got:\n{plan}"
         assert "SCAN " not in plan, f"Unexpected full table SCAN for {sql}:\n{plan}"
+
+
+def test_all_migrations_discovered_and_idempotent() -> None:
+    files = _migration_files()
+    names = [p.name for p in files]
+    assert "0001_init.sql" in names
+    assert "0002_seed_config.sql" in names
+    assert "0003_fts5_external_content_and_indexes.sql" in names
+    assert "0004_doc_intel_jobs.sql" in names
+    assert "0005_messages_uncompacted_partial_index.sql" in names
+
+    conn = open_sqlite(":memory:")
+    _apply_all_migrations(conn)
+    # Re-applying all sorted migrations must remain idempotent.
+    _apply_all_migrations(conn)
+
+    tables = {
+        str(row[0])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    }
+    assert "doc_intel_jobs" in tables
+
+    indexes = {
+        str(row[0])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
+    }
+    assert "idx_doc_intel_jobs_expiry" in indexes
+    assert "idx_messages_thread_uncompacted" in indexes
