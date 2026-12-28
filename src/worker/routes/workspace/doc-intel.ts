@@ -4,11 +4,14 @@ import {
   DOC_INTEL_LIMITS,
   isSupportedDocIntelLanguage,
   validateDocUpload,
+  type DocIntelProviderId,
 } from "../../../shared/doc-intel.js";
+import type { CreditPolicy } from "../../credits.js";
+import { readBatchRows } from "../../d1-rows.js";
 import type { AppEnv } from "../../env.js";
 import {
   jsonResponse,
-  readBoundedBytes,
+  readBoundedFormData,
   requireCsrf,
   requireSession,
   type AppContext,
@@ -19,20 +22,34 @@ import {
   DEFAULT_SARVAM_DOC_AI_BASE_URL,
   submitSarvamDocJob,
 } from "../../providers/doc-intel/sarvam.js";
-import { resolveAiCredentials } from "./ai-credentials.js";
+import { parseCreditPolicyRows } from "../../settings-store.js";
+import {
+  buildSavedByokStatement,
+  normalizeSessionApiKey,
+  parseAppSettingRow,
+  parseSavedByokRow,
+  resolveAiCredentialsFromSavedRow,
+  type ResolvedAiCreds,
+  type SavedByokRow,
+} from "./ai-credentials.js";
 import {
   AZURE_CREDENTIAL_SOURCE,
-  parseProviderParam,
+  buildUserPreferredDocProviderStatement,
+  parseExplicitProviderParam,
+  parseUserPreferredDocProviderRow,
   readAzureSessionHeaders,
-  readUserPreferredDocProvider,
   recordDocIntelJobOwnership,
   recordDocIntelUpstreamDebug,
+  resolvePreferredDocProvider,
 } from "./doc-intel-helpers.js";
 import { handlePollDocIntelJob } from "./doc-intel-poll.js";
 import {
   acquireHostedCreditReservation,
+  buildCreditPolicyStatement,
   estimateDocIntelInr,
+  evaluateHostedCreditPolicy,
   releaseHostedCreditReservation,
+  runHostedPreflight,
   settleHostedCreditReservation,
   type HostedCreditReservation,
 } from "./hosted-credits.js";
@@ -59,31 +76,11 @@ export function registerWorkspaceDocIntelRoutes(
       return csrfErr;
     }
 
-    const boundedBody = await readBoundedBytes(c, DOC_INTEL_LIMITS.maxMultipartPayloadBytes);
-    if (!boundedBody.ok) {
-      return boundedBody.response;
+    const boundedForm = await readBoundedFormData(c, DOC_INTEL_LIMITS.maxMultipartPayloadBytes);
+    if (!boundedForm.ok) {
+      return boundedForm.response;
     }
-
-    const contentType = c.req.header("Content-Type") ?? "";
-    let formData: FormData;
-    try {
-      const boundedResponse =
-        contentType.length > 0
-          ? new Response(boundedBody.bytes, { headers: { "Content-Type": contentType } })
-          : new Response(boundedBody.bytes);
-      formData = await boundedResponse.formData();
-    } catch {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 400,
-          responseCode: "INVALID_MULTIPART",
-          message: "Expected a valid multipart/form-data upload.",
-          retryable: false,
-        }),
-      );
-    }
+    const { formData } = boundedForm;
 
     const files = formData.getAll("file").filter((entry): entry is File => entry instanceof File);
     if (files.length !== DOC_INTEL_LIMITS.maxFilesPerRequest) {
@@ -113,7 +110,6 @@ export function registerWorkspaceDocIntelRoutes(
       );
     }
 
-    const preferredProvider = await readUserPreferredDocProvider(auth.db, auth.session.userId);
     const rawProvider = formData.get("provider");
     if (rawProvider !== null && typeof rawProvider !== "string") {
       return jsonResponse<null>(
@@ -127,11 +123,10 @@ export function registerWorkspaceDocIntelRoutes(
         }),
       );
     }
-    const provider = parseProviderParam(
-      typeof rawProvider === "string" ? rawProvider.trim().toLowerCase() : undefined,
-      preferredProvider,
+    const parsedProvider = parseExplicitProviderParam(
+      typeof rawProvider === "string" ? rawProvider : undefined,
     );
-    if (provider === null) {
+    if (!parsedProvider.ok) {
       return jsonResponse<null>(
         requestId,
         errorEnvelope({
@@ -160,6 +155,54 @@ export function registerWorkspaceDocIntelRoutes(
           retryable: false,
         }),
       );
+    }
+
+    const now = Date.now();
+    const rawSessionKey = c.req.header("X-Sarvam-Key") ?? null;
+    const normalizedSessionKey = normalizeSessionApiKey(rawSessionKey);
+    let provider: DocIntelProviderId;
+    let preFetchedByok: SavedByokRow | null = null;
+    let preFetchedPolicy: CreditPolicy | null = null;
+    let hasPreFetchedAuth = false;
+
+    if (parsedProvider.provider !== null) {
+      provider = parsedProvider.provider;
+    } else {
+      const hasSessionKey = normalizedSessionKey !== null;
+      const hasEncryptionKey =
+        c.env.CREDENTIAL_ENCRYPTION_KEY !== undefined &&
+        c.env.CREDENTIAL_ENCRYPTION_KEY.length > 0;
+      const hasHostedKey = c.env.SARVAM_API_KEY !== undefined && c.env.SARVAM_API_KEY.length > 0;
+
+      const batchStmts: D1PreparedStatement[] = [
+        buildUserPreferredDocProviderStatement(auth.db, auth.session.userId),
+      ];
+      let byokBatchIndex = -1;
+      let policyBatchIndex = -1;
+
+      if (!hasSessionKey) {
+        if (hasEncryptionKey) {
+          byokBatchIndex = batchStmts.length;
+          batchStmts.push(buildSavedByokStatement(auth.db, auth.session.userId, now));
+        }
+        if (hasHostedKey) {
+          policyBatchIndex = batchStmts.length;
+          batchStmts.push(buildCreditPolicyStatement(auth.db));
+        }
+      }
+
+      const batchResults = await auth.db.batch(batchStmts);
+      const prefRow = readBatchRows(batchResults[0], parseUserPreferredDocProviderRow)[0];
+      provider = resolvePreferredDocProvider(prefRow);
+      preFetchedByok =
+        byokBatchIndex >= 0
+          ? (readBatchRows(batchResults[byokBatchIndex], parseSavedByokRow)[0] ?? null)
+          : null;
+      if (policyBatchIndex >= 0) {
+        const policyRows = readBatchRows(batchResults[policyBatchIndex], parseAppSettingRow);
+        preFetchedPolicy = parseCreditPolicyRows(policyRows, now);
+      }
+      hasPreFetchedAuth = true;
     }
 
     const headerBuffer = await file.slice(0, 8).arrayBuffer();
@@ -233,26 +276,51 @@ export function registerWorkspaceDocIntelRoutes(
         );
       }
 
-      const now = Date.now();
-      const sessionKey = c.req.header("X-Sarvam-Key") ?? null;
-      const creds = await resolveAiCredentials(
-        auth.db,
-        c.env,
-        auth.session.userId,
-        sessionKey,
-        now,
-      );
-      if (creds === null) {
-        return jsonResponse<null>(
-          requestId,
-          errorEnvelope({
-            requestId,
-            statusCode: 503,
-            responseCode: "AI_PROVIDER_UNCONFIGURED",
-            message: "No hosted or BYOK Sarvam API key is configured for Document AI.",
-            retryable: false,
-          }),
+      let creds: ResolvedAiCreds;
+      let policy: CreditPolicy | null = null;
+      if (hasPreFetchedAuth) {
+        const resolved = await resolveAiCredentialsFromSavedRow(
+          c.env,
+          auth.session.userId,
+          normalizedSessionKey,
+          preFetchedByok,
         );
+        if (resolved === null) {
+          return jsonResponse<null>(
+            requestId,
+            errorEnvelope({
+              requestId,
+              statusCode: 503,
+              responseCode: "AI_PROVIDER_UNCONFIGURED",
+              message: "No hosted or BYOK Sarvam API key is configured for Document AI.",
+              retryable: false,
+            }),
+          );
+        }
+        creds = resolved;
+        if (creds.source === "hosted") {
+          const evaluated = evaluateHostedCreditPolicy(
+            preFetchedPolicy ?? parseCreditPolicyRows([], now),
+            requestId,
+          );
+          if (!evaluated.ok) {
+            return evaluated.response;
+          }
+          policy = evaluated.policy;
+        }
+      } else {
+        const preflight = await runHostedPreflight(auth.db, c.env, {
+          requestId,
+          userId: auth.session.userId,
+          sessionApiKey: rawSessionKey,
+          nowMs: now,
+          unconfiguredMessage: "No hosted or BYOK Sarvam API key is configured for Document AI.",
+        });
+        if (!preflight.ok) {
+          return preflight.response;
+        }
+        creds = preflight.creds;
+        policy = preflight.policy;
       }
 
       if (creds.source === "hosted") {
@@ -262,6 +330,7 @@ export function registerWorkspaceDocIntelRoutes(
           userId: auth.session.userId,
           estimatedInr,
           nowMs: now,
+          ...(policy !== null ? { policy } : {}),
         });
         if (!reserveRes.ok) {
           return reserveRes.response;

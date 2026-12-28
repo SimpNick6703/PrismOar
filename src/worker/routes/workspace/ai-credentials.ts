@@ -291,13 +291,13 @@ export async function resolveAiCredentials(
   return null;
 }
 
-interface SavedByokRow {
+export interface SavedByokRow {
   readonly ciphertext: string;
   readonly iv: string;
   readonly preferred_model: string | null;
 }
 
-function parseSavedByokRow(value: unknown): SavedByokRow | null {
+export function parseSavedByokRow(value: unknown): SavedByokRow | null {
   const rec = parseRecord(value);
   if (rec === null) return null;
   const ciphertext = parseString(rec["ciphertext"]);
@@ -307,13 +307,80 @@ function parseSavedByokRow(value: unknown): SavedByokRow | null {
   return { ciphertext, iv, preferred_model: preferredModel };
 }
 
-function parseAppSettingRow(value: unknown): AppSettingRow | null {
+export function parseAppSettingRow(value: unknown): AppSettingRow | null {
   const rec = parseRecord(value);
   if (rec === null) return null;
   const key = parseString(rec["key"]);
   const valueJson = parseString(rec["value_json"]);
   if (key === null || valueJson === null) return null;
   return { key, value_json: valueJson };
+}
+
+/**
+ * Builds the bounded D1 statement to fetch a user's active encrypted BYOK credential.
+ */
+export function buildSavedByokStatement(
+  db: D1Database,
+  userId: string,
+  nowMs: number,
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `SELECT ciphertext, iv, preferred_model
+       FROM byok_credentials
+       WHERE user_id = ?1 AND expires_at > ?2
+       LIMIT 1`,
+    )
+    .bind(userId, nowMs);
+}
+
+/**
+ * Resolves AI credentials from an optional session key, a pre-fetched saved BYOK row,
+ * or the hosted SARVAM_API_KEY fallback while preserving exact precedence and AAD decryption.
+ */
+export async function resolveAiCredentialsFromSavedRow(
+  env: AppEnv,
+  userId: string,
+  sessionApiKey: string | null,
+  saved: SavedByokRow | null,
+): Promise<ResolvedAiCreds | null> {
+  const hostedBase = (env.HOSTED_AI_BASE_URL ?? "https://api.sarvam.ai/v2").trim();
+  const normalizedSessionKey = normalizeSessionApiKey(sessionApiKey);
+  if (normalizedSessionKey !== null) {
+    return {
+      baseUrl: hostedBase,
+      apiKey: normalizedSessionKey,
+      source: "byok_session",
+      preferredModel: "sarvam-105b",
+    };
+  }
+  const encryptionKey = env.CREDENTIAL_ENCRYPTION_KEY;
+  if (saved !== null && encryptionKey !== undefined && encryptionKey.length > 0) {
+    try {
+      const apiKey = await decryptWithAad(
+        { ciphertext: saved.ciphertext, iv: saved.iv },
+        encryptionKey,
+        userId,
+      );
+      return {
+        baseUrl: hostedBase,
+        apiKey,
+        source: "byok_saved",
+        preferredModel: saved.preferred_model ?? "sarvam-105b",
+      };
+    } catch {
+      // Fall through to hosted key if decryption key rotated.
+    }
+  }
+  if (env.SARVAM_API_KEY !== undefined && env.SARVAM_API_KEY.length > 0) {
+    return {
+      baseUrl: hostedBase,
+      apiKey: env.SARVAM_API_KEY,
+      source: "hosted",
+      preferredModel: "sarvam-105b",
+    };
+  }
+  return null;
 }
 
 export interface ResolvedAiCredsWithAllowlist {

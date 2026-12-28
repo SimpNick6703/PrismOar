@@ -204,6 +204,10 @@ export type BoundedJsonResult<T> =
   | { readonly ok: true; readonly data: T | null }
   | { readonly ok: false; readonly response: Response };
 
+export type BoundedFormDataResult =
+  | { readonly ok: true; readonly formData: FormData }
+  | { readonly ok: false; readonly response: Response };
+
 const JSON_TEXT_DECODER = new TextDecoder();
 
 function payloadTooLargeResponse(requestId: string, maxBytes: number): Response {
@@ -230,6 +234,88 @@ function invalidRequestBodyResponse(requestId: string): Response {
       retryable: false,
     }),
   );
+}
+
+function invalidMultipartResponse(requestId: string): Response {
+  return jsonResponse<null>(
+    requestId,
+    errorEnvelope({
+      requestId,
+      statusCode: 400,
+      responseCode: "INVALID_MULTIPART",
+      message: "Expected a valid multipart/form-data upload.",
+      retryable: false,
+    }),
+  );
+}
+
+/**
+ * Streams a multipart/form-data request body through a byte-counting TransformStream directly
+ * into Response.formData() without buffering intermediate chunks or a merged Uint8Array.
+ * Rejects oversized Content-Length or streamed payloads with HTTP 413 PAYLOAD_TOO_LARGE and
+ * cancels the upstream stream immediately; returns HTTP 400 INVALID_MULTIPART on parse errors.
+ */
+export async function readBoundedFormData(
+  c: AppContext,
+  maxBytes: number,
+): Promise<BoundedFormDataResult> {
+  const requestId = c.get("requestId");
+  const contentLengthHeader = c.req.header("Content-Length");
+  if (contentLengthHeader !== undefined) {
+    const declaredBytes = Number(contentLengthHeader);
+    if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+      return { ok: false, response: payloadTooLargeResponse(requestId, maxBytes) };
+    }
+  }
+
+  const stream = c.req.raw.body;
+  if (stream === null) {
+    return { ok: false, response: invalidMultipartResponse(requestId) };
+  }
+
+  let totalBytes = 0;
+  let limitExceeded = false;
+  const limitError = new Error("PAYLOAD_TOO_LARGE");
+
+  const byteCounter = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      totalBytes += chunk.byteLength;
+      if (totalBytes > maxBytes) {
+        limitExceeded = true;
+        controller.error(limitError);
+        return;
+      }
+      controller.enqueue(chunk);
+    },
+  });
+
+  const pipePromise = stream.pipeTo(byteCounter.writable).catch(() => {
+    // Handled via limitExceeded / formData() rejection so upstream cancel errors never leak.
+  });
+
+  const contentType = c.req.header("Content-Type") ?? "";
+  try {
+    const boundedResponse =
+      contentType.length > 0
+        ? new Response(byteCounter.readable, { headers: { "Content-Type": contentType } })
+        : new Response(byteCounter.readable);
+    const formData = await boundedResponse.formData();
+    await pipePromise;
+    return { ok: true, formData };
+  } catch {
+    if (!limitExceeded) {
+      try {
+        await byteCounter.readable.cancel();
+      } catch {
+        // Ignore cancel errors on already-locked or errored streams.
+      }
+    }
+    await pipePromise;
+    if (limitExceeded) {
+      return { ok: false, response: payloadTooLargeResponse(requestId, maxBytes) };
+    }
+    return { ok: false, response: invalidMultipartResponse(requestId) };
+  }
 }
 
 /**

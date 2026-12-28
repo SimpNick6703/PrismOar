@@ -272,6 +272,16 @@ describe("POST /api/tts", () => {
       const exhaustedJson = (await exhaustedRes.json()) as { responseCode: string };
       expect(exhaustedJson.responseCode).toBe("DAILY_CREDIT_LIMIT_REACHED");
 
+      const exhaustedBal = harness.sqlite
+        .prepare(`SELECT spent_inr, reserved_inr FROM credit_balances WHERE user_id = ?`)
+        .get("usr_tts_1") as { spent_inr: number; reserved_inr: number };
+      expect(exhaustedBal.spent_inr).toBe(10);
+      expect(exhaustedBal.reserved_inr).toBe(0);
+      const orphanReservations = harness.sqlite
+        .prepare(`SELECT COUNT(*) AS cnt FROM credit_reservations WHERE user_id = ?`)
+        .get("usr_tts_1") as { cnt: number };
+      expect(orphanReservations.cnt).toBe(0);
+
       expect(fetchSpy).not.toHaveBeenCalled();
     } finally {
       harness.close();
@@ -393,48 +403,63 @@ describe("POST /api/tts", () => {
     }
   });
 
-  it("executes 5 D1 RPCs on hosted POST /api/tts and rolls back reserved_inr atomically on forced batch failure", async () => {
+  it("executes 4 D1 RPCs on hosted POST /api/tts (0 credential/policy reads with X-Sarvam-Key) and rolls back reserved_inr atomically on forced batch failure", async () => {
     const { harness, env, headers } = await seedAuthedEnv();
     let d1RpcCount = 0;
-    const rawStmtMap = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
-    const wrapStmt = (stmt: D1PreparedStatement): D1PreparedStatement => {
+    const executedSql: string[] = [];
+    const rawStmtMap = new WeakMap<D1PreparedStatement, { raw: D1PreparedStatement; sql: string }>();
+    const wrapStmt = (stmt: D1PreparedStatement, sql: string): D1PreparedStatement => {
       const wrapped: D1PreparedStatement = {
         bind(...values: unknown[]): D1PreparedStatement {
-          return wrapStmt(stmt.bind(...values));
+          return wrapStmt(stmt.bind(...values), sql);
         },
         async first<T = unknown>(colName?: string): Promise<T | null> {
           d1RpcCount += 1;
+          executedSql.push(sql);
           return colName !== undefined ? stmt.first<T>(colName) : stmt.first<T>();
         },
         async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
           d1RpcCount += 1;
+          executedSql.push(sql);
           return stmt.run<T>();
         },
         async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
           d1RpcCount += 1;
+          executedSql.push(sql);
           return stmt.all<T>();
         },
         raw: (async (options?: { columnNames?: boolean }): Promise<unknown[]> => {
           d1RpcCount += 1;
+          executedSql.push(sql);
           return options?.columnNames
             ? stmt.raw({ columnNames: true })
             : stmt.raw({ columnNames: false });
         }) as D1PreparedStatement["raw"],
       };
-      rawStmtMap.set(wrapped, stmt);
+      rawStmtMap.set(wrapped, { raw: stmt, sql });
       return wrapped;
     };
 
     const countingDb: D1Database = {
       prepare(query: string): D1PreparedStatement {
-        return wrapStmt(harness.db.prepare(query));
+        return wrapStmt(harness.db.prepare(query), query);
       },
       async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
         d1RpcCount += 1;
-        return harness.db.batch<T>(statements.map((s) => rawStmtMap.get(s) ?? s));
+        return harness.db.batch<T>(
+          statements.map((s) => {
+            const entry = rawStmtMap.get(s);
+            if (entry !== undefined) {
+              executedSql.push(entry.sql);
+              return entry.raw;
+            }
+            return s;
+          }),
+        );
       },
       async exec(query: string): Promise<D1ExecResult> {
         d1RpcCount += 1;
+        executedSql.push(query);
         return harness.db.exec(query);
       },
       withSession(): D1DatabaseSession {
@@ -464,6 +489,7 @@ describe("POST /api/tts", () => {
 
     try {
       d1RpcCount = 0;
+      executedSql.length = 0;
       const okRes = await worker.fetch(
         new Request(`${BASE_URL}/api/tts`, {
           method: "POST",
@@ -473,7 +499,45 @@ describe("POST /api/tts", () => {
         countingEnv,
       );
       expect(okRes.status).toBe(200);
-      expect(d1RpcCount).toBe(5);
+      // 1 session + 1 preflight batch (byok_credentials + app_settings) + 1 reservation batch + 1 settle batch
+      expect(d1RpcCount).toBe(4);
+
+      // Session BYOK via X-Sarvam-Key skips credential and credit policy D1 reads completely.
+      d1RpcCount = 0;
+      executedSql.length = 0;
+      const byokRes = await worker.fetch(
+        new Request(`${BASE_URL}/api/tts`, {
+          method: "POST",
+          headers: { ...headers, "X-Sarvam-Key": "byok-session-key-001" },
+          body: JSON.stringify({ text: "Speak with BYOK key.", language: "en-IN" }),
+        }),
+        countingEnv,
+      );
+      expect(byokRes.status).toBe(200);
+      expect(d1RpcCount).toBe(1);
+      expect(executedSql.some((sql) => sql.includes("byok_credentials"))).toBe(false);
+      expect(executedSql.some((sql) => sql.includes("app_settings"))).toBe(false);
+
+      // Corrupted saved BYOK ciphertext falls back to hosted SARVAM_API_KEY and enforces hosted credits.
+      const now = Date.now();
+      harness.sqlite
+        .prepare(
+          `INSERT INTO byok_credentials (user_id, ciphertext, iv, key_version, plan_tier, max_output_tokens, preferred_model, expires_at, updated_at)
+           VALUES (?, ?, ?, 'v1', 'payg', 4096, 'sarvam-105b', ?, ?)`,
+        )
+        .run("usr_tts_1", "invalid-ciphertext", "invalid-iv", now + 86_400_000, now);
+      d1RpcCount = 0;
+      const fallbackRes = await worker.fetch(
+        new Request(`${BASE_URL}/api/tts`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ text: "Fallback to hosted.", language: "en-IN" }),
+        }),
+        countingEnv,
+      );
+      expect(fallbackRes.status).toBe(200);
+      expect(d1RpcCount).toBe(4);
+      harness.sqlite.prepare(`DELETE FROM byok_credentials WHERE user_id = ?`).run("usr_tts_1");
 
       // Force failure on credit_reservations INSERT and verify zero reserved_inr leak.
       harness.sqlite.exec(`
