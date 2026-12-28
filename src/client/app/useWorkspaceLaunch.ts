@@ -38,6 +38,7 @@ export interface UseWorkspaceLaunchResult {
   readonly launchThreadId: string | null;
   readonly workspacePrefetch: WorkspacePrefetch | null;
   readonly loadStarters: () => Promise<void>;
+  readonly ensureWorkspacePrefetch: () => void;
   readonly cancelWorkspacePrefetch: () => void;
   readonly handleStartCustomPath: (topic: string, mode: CartridgeBundle["mode"]) => void;
   readonly handleOpenRecentPath: (threadId: string) => void;
@@ -68,6 +69,10 @@ export function useWorkspaceLaunch({
   const [launchThreadId, setLaunchThreadId] = useState<string | null>(null);
   const [workspacePrefetch, setWorkspacePrefetch] = useState<WorkspacePrefetch | null>(null);
   const workspacePrefetchRef = useRef<WorkspacePrefetch | null>(null);
+  const workspaceThreadsLoadedRef = useRef<boolean>(workspaceThreadsLoaded);
+  workspaceThreadsLoadedRef.current = workspaceThreadsLoaded;
+  const launchThreadIdRef = useRef<string | null>(launchThreadId);
+  launchThreadIdRef.current = launchThreadId;
 
   const cancelWorkspacePrefetch = useCallback((): void => {
     if (workspacePrefetchRef.current !== null) {
@@ -140,6 +145,23 @@ export function useWorkspaceLaunch({
     [loadStarters, workspaceThreadsLoaded],
   );
 
+  const ensureWorkspacePrefetch = useCallback((): void => {
+    if (workspacePrefetchRef.current !== null) {
+      return;
+    }
+    void loadWorkspaceViewModule();
+    if (!startersRequestedRef.current) {
+      startersRequestedRef.current = true;
+      void loadStarters();
+    }
+    const nextPrefetch = createWorkspacePrefetch({
+      includeThreads: !workspaceThreadsLoadedRef.current,
+      threadId: launchThreadIdRef.current,
+    });
+    workspacePrefetchRef.current = nextPrefetch;
+    setWorkspacePrefetch(nextPrefetch);
+  }, [loadStarters]);
+
   useEffect(() => {
     if (route !== "workspace") {
       cancelWorkspacePrefetch();
@@ -150,22 +172,7 @@ export function useWorkspaceLaunch({
       startersRequestedRef.current = true;
       void loadStarters();
     }
-    if (signedIn && workspacePrefetchRef.current === null) {
-      const nextPrefetch = createWorkspacePrefetch({
-        includeThreads: !workspaceThreadsLoaded,
-        threadId: launchThreadId,
-      });
-      workspacePrefetchRef.current = nextPrefetch;
-      setWorkspacePrefetch(nextPrefetch);
-    }
-  }, [
-    route,
-    signedIn,
-    workspaceThreadsLoaded,
-    launchThreadId,
-    loadStarters,
-    cancelWorkspacePrefetch,
-  ]);
+  }, [route, loadStarters, cancelWorkspacePrefetch]);
 
   const handleStartCustomPath = useCallback(
     (topic: string, mode: CartridgeBundle["mode"]): void => {
@@ -229,6 +236,7 @@ export function useWorkspaceLaunch({
     launchThreadId,
     workspacePrefetch,
     loadStarters,
+    ensureWorkspacePrefetch,
     cancelWorkspacePrefetch,
     handleStartCustomPath,
     handleOpenRecentPath,
