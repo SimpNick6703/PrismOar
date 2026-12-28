@@ -194,4 +194,63 @@ describe("SafeMarkdown LaTeX MathML rendering", () => {
     expect(longHtml).toContain("<math");
     expect(longHtml).not.toContain("style=");
   });
+
+  it("ignores Object.prototype keys across environments, \\mathbb, \\left, standalone commands, spacing, accents, and big operators", () => {
+    const protoKeys = [
+      "toString",
+      "constructor",
+      "__proto__",
+      "valueOf",
+      "hasOwnProperty",
+    ] as const;
+
+    for (const key of protoKeys) {
+      const envHtml = renderMath(`\\begin{${key}} 1 & 2 \\end{${key}}`, true);
+      const envMl = envHtml.split("<annotation")[0] ?? "";
+      expect(envMl).toContain("<semantics><mtable><mtr><mtd><mn>1</mn></mtd><mtd><mn>2</mn></mtd></mtr></mtable>");
+      expect(envMl).not.toContain("<mo>");
+      expect(envMl).not.toContain("function");
+
+      const bbHtml = renderMath(`\\mathbb{${key}}`);
+      const bbMl = bbHtml.split("<annotation")[0] ?? "";
+      expect(bbMl).toContain(`<mi>${key}</mi>`);
+      expect(bbMl).not.toContain("function");
+
+      const leftHtml = renderMath(`\\left\\${key} x \\right.`);
+      const leftMl = leftHtml.split("<annotation")[0] ?? "";
+      expect(leftMl).not.toContain("function");
+      if (/^[A-Za-z]+$/.test(key)) {
+        expect(leftMl).toContain(`<mo>${key}</mo>`);
+      }
+
+      const cmdHtml = renderMath(`\\${key}`);
+      const cmdMl = cmdHtml.split("<annotation")[0] ?? "";
+      expect(cmdMl).not.toContain("<mspace");
+      expect(cmdMl).not.toContain("function");
+      if (/^[A-Za-z]+$/.test(key)) {
+        expect(cmdMl).toContain(`<mi>\\${key}</mi>`);
+      }
+
+      const accentHtml = renderMath(`\\${key}{x}`);
+      const accentMl = accentHtml.split("<annotation")[0] ?? "";
+      expect(accentMl).not.toContain("<mover>");
+      expect(accentMl).not.toContain("<munder>");
+      expect(accentMl).not.toContain("<mspace");
+      expect(accentMl).not.toContain("function");
+
+      const bigOpHtml = renderMath(`\\${key}_{i=1}^{n}`, true);
+      const bigOpMl = bigOpHtml.split("<annotation")[0] ?? "";
+      expect(bigOpMl).not.toContain("<munderover>");
+      expect(bigOpMl).not.toContain('largeop="true"');
+      expect(bigOpMl).not.toContain("<mspace");
+      expect(bigOpMl).not.toContain("function");
+    }
+
+    const validSpacingHtml = renderMath("a \\quad b");
+    expect(validSpacingHtml).toContain('<mspace width="1em"></mspace>');
+
+    const validDelimHtml = renderMath("\\left\\lfloor x \\right\\rfloor");
+    expect(validDelimHtml).toContain("<mo>⌊</mo>");
+    expect(validDelimHtml).toContain("<mo>⌋</mo>");
+  });
 });
