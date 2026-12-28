@@ -1163,4 +1163,130 @@ describe("POST /api/threads/:id/turn disconnect aborts and shared pipeline parit
     expect(debugParsed["stage"]).toBe("turn_upstream");
     expect(debugParsed["upstreamStatus"]).toBe(503);
   });
+
+  it("sends messages 6 through 45 in ascending chronological order when a thread has 45 uncompacted messages", async () => {
+    const harness = await createStreamHarness();
+    const baseTime = Date.now() - 100_000;
+    const insertMsg = harness.sqlite.prepare(
+      `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    for (let i = 1; i <= 44; i += 1) {
+      const padded = String(i).padStart(3, "0");
+      insertMsg.run(
+        `msg_hist_${padded}`,
+        harness.threadId,
+        i % 2 === 1 ? "user" : "assistant",
+        `Message ${i}`,
+        10,
+        baseTime + i * 1_000,
+      );
+    }
+
+    let capturedMessages: Array<{ role: string; content: string }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      const rawBody = typeof init?.body === "string" ? init.body : "{}";
+      const parsed = JSON.parse(rawBody) as { messages?: Array<{ role: string; content: string }> };
+      capturedMessages = parsed.messages ?? [];
+      return new Response(
+        JSON.stringify({
+          model: "sarvam-105b",
+          choices: [{ message: { content: "Acknowledged message 45" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 120, completion_tokens: 12, total_tokens: 132 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const { ctx, flush } = makeWaitUntilCtx();
+    const res = await worker.fetch(
+      new Request(`${BASE_URL}/api/threads/${harness.threadId}/turn`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: BASE_URL,
+          Cookie: harness.cookieHeader,
+          "X-CSRF-Token": harness.csrfToken,
+        },
+        body: JSON.stringify({
+          message: "Message 45",
+          model: "sarvam-105b",
+        }),
+      }),
+      harness.env,
+      ctx,
+    );
+    await flush();
+
+    expect(res.status).toBe(200);
+    expect(capturedMessages[0]?.role).toBe("system");
+    const nonSystem = capturedMessages.slice(1);
+    expect(nonSystem).toHaveLength(40);
+    expect(nonSystem.map((m) => m.content)).toEqual(
+      Array.from({ length: 40 }, (_, idx) => `Message ${6 + idx}`),
+    );
+  });
+
+  it("returns retryable HTTP 500 TURN_PREPARATION_FAILED on BYOK Wave 2 batch failure across SSE and JSON paths", async () => {
+    for (const wantsStream of [true, false]) {
+      const harness = await createStreamHarness();
+      const baseDb = harness.env.DB;
+      if (baseDb === undefined) {
+        throw new Error("Expected DB in stream harness");
+      }
+      const origBatch = baseDb.batch.bind(baseDb);
+      const origPrepare = baseDb.prepare.bind(baseDb);
+      let batchCalls = 0;
+      const wrappedDb = {
+        prepare(sql: string) {
+          return origPrepare(sql);
+        },
+        async batch(stmts: D1PreparedStatement[]) {
+          batchCalls += 1;
+          // Batch 1 = preflight, Batch 2 = Wave 2 (user message + prompts + precheck + recent)
+          if (batchCalls === 2) {
+            throw new Error("Simulated BYOK Wave 2 D1 failure");
+          }
+          return origBatch(stmts);
+        },
+      } as unknown as D1Database;
+
+      const { ctx, flush } = makeWaitUntilCtx();
+      const res = await worker.fetch(
+        new Request(`${BASE_URL}/api/threads/${harness.threadId}/turn`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(wantsStream ? { Accept: "text/event-stream" } : {}),
+            Origin: BASE_URL,
+            Cookie: harness.cookieHeader,
+            "X-CSRF-Token": harness.csrfToken,
+            "X-Sarvam-Key": "byok_test_key_1234",
+          },
+          body: JSON.stringify({
+            message: "Trigger BYOK wave 2 failure",
+            model: "sarvam-105b",
+            ...(wantsStream ? { stream: true } : {}),
+          }),
+        }),
+        { ...harness.env, DB: wrappedDb },
+        ctx,
+      );
+      await flush();
+
+      expect(res.status).toBe(500);
+      const body = (await res.json()) as {
+        responseCode: string;
+        error: { code: string; retryable: boolean } | null;
+      };
+      expect(body.responseCode).toBe("TURN_PREPARATION_FAILED");
+      expect(body.error?.code).toBe("TURN_PREPARATION_FAILED");
+      expect(body.error?.retryable).toBe(true);
+
+      const messageCount = harness.sqlite
+        .prepare(`SELECT COUNT(*) AS cnt FROM messages WHERE thread_id = ?`)
+        .get(harness.threadId) as { cnt: number };
+      expect(messageCount.cnt).toBe(0);
+    }
+  });
 });

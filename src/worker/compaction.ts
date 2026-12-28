@@ -1,11 +1,14 @@
-import { parseRecord, parseString } from "../shared/runtime-guards.js";
-import { readBatchRows } from "./d1-rows.js";
 import {
   createChatCompletion,
   type ChatUsage,
   type OpenAiCompatConfig,
 } from "./providers/ai/openai-compat.js";
 import { renderPromptTemplate } from "./prompts.js";
+import {
+  buildRecentUncompactedMessagesStatement,
+  readRecentUncompactedMessagesFromBatch,
+  type RecentMessageRow,
+} from "./recent-messages.js";
 
 const ABSOLUTE_COMPACTION_CAP_TOKENS = 600_000;
 const CONTEXT_COMPACTION_RATIO = 0.9;
@@ -36,10 +39,7 @@ export interface TranscriptSearchHit {
   readonly rank: number;
 }
 
-export interface CompactionRefreshedMessage {
-  readonly role: string;
-  readonly content_text: string;
-}
+export type CompactionRefreshedMessage = RecentMessageRow;
 
 export interface CompactionResult {
   readonly compacted: boolean;
@@ -49,15 +49,6 @@ export interface CompactionResult {
   readonly sourceTokenEstimate: number;
   readonly usage?: ChatUsage | undefined;
   readonly refreshedMessages?: readonly CompactionRefreshedMessage[] | undefined;
-}
-
-function parseRefreshedMessageRow(value: unknown): CompactionRefreshedMessage | null {
-  const rec = parseRecord(value);
-  if (rec === null) return null;
-  const role = parseString(rec["role"]);
-  const contentText = parseString(rec["content_text"]);
-  if (role === null || contentText === null) return null;
-  return { role, content_text: contentText };
 }
 
 /**
@@ -315,20 +306,12 @@ export async function runCompactionIfNeeded(
       .bind(compactionId, threadId, lastCompacted.created_at, lastCompacted.id),
   ];
   if (includeRefreshedMessages) {
-    commitStmts.push(
-      db
-        .prepare(
-          `SELECT role, content_text FROM messages
-           WHERE thread_id = ?1 AND compaction_id IS NULL
-           ORDER BY created_at ASC, id ASC LIMIT 40`,
-        )
-        .bind(threadId),
-    );
+    commitStmts.push(buildRecentUncompactedMessagesStatement(db, threadId));
   }
 
   const batchResults = await db.batch(commitStmts);
   const refreshedMessages = includeRefreshedMessages
-    ? readBatchRows(batchResults[3], parseRefreshedMessageRow)
+    ? readRecentUncompactedMessagesFromBatch(batchResults[3])
     : undefined;
 
   return {
