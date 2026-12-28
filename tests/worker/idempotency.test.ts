@@ -68,6 +68,27 @@ function createSqliteD1(): InlineSqliteD1 {
         return row as unknown as T;
       },
       async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+        const trimmed = sql.trimStart().toUpperCase();
+        const returnsRows =
+          trimmed.startsWith("SELECT") ||
+          trimmed.startsWith("PRAGMA") ||
+          /\bRETURNING\b/i.test(sql);
+        if (returnsRows) {
+          const rows = sqlite.prepare(sql).all(...bound) as Record<string, unknown>[];
+          return {
+            results: rows.map((row) => ({ ...row }) as T),
+            success: true,
+            meta: {
+              duration: 0,
+              size_after: 0,
+              rows_read: rows.length,
+              rows_written: 0,
+              last_row_id: 0,
+              changed_db: false,
+              changes: rows.length,
+            },
+          };
+        }
         const res = sqlite.prepare(sql).run(...bound);
         return {
           results: [],
@@ -1033,32 +1054,37 @@ describe("D1IdempotencyStore", () => {
     }
   });
 
-  it("executes 1 D1 RPC for fresh and reclaimed claims and 2 D1 RPCs for replays or conflicts", async () => {
+  it("executes exactly 1 D1 round-trip across all tryClaim outcomes", async () => {
     const baseDb = createSqliteD1();
     let rpcCount = 0;
-    const wrapStmt = (stmt: D1PreparedStatement): D1PreparedStatement => ({
-      bind(...values: unknown[]): D1PreparedStatement {
-        return wrapStmt(stmt.bind(...values));
-      },
-      async first<T = unknown>(colName?: string): Promise<T | null> {
-        rpcCount += 1;
-        return colName !== undefined ? stmt.first<T>(colName) : stmt.first<T>();
-      },
-      async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
-        rpcCount += 1;
-        return stmt.run<T>();
-      },
-      async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
-        rpcCount += 1;
-        return stmt.all<T>();
-      },
-      raw: (async (options?: { columnNames?: boolean }): Promise<unknown[]> => {
-        rpcCount += 1;
-        return options?.columnNames
-          ? stmt.raw({ columnNames: true })
-          : stmt.raw({ columnNames: false });
-      }) as D1PreparedStatement["raw"],
-    });
+    const rawByWrapped = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
+    const wrapStmt = (stmt: D1PreparedStatement): D1PreparedStatement => {
+      const wrapped: D1PreparedStatement = {
+        bind(...values: unknown[]): D1PreparedStatement {
+          return wrapStmt(stmt.bind(...values));
+        },
+        async first<T = unknown>(colName?: string): Promise<T | null> {
+          rpcCount += 1;
+          return colName !== undefined ? stmt.first<T>(colName) : stmt.first<T>();
+        },
+        async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+          rpcCount += 1;
+          return stmt.run<T>();
+        },
+        async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+          rpcCount += 1;
+          return stmt.all<T>();
+        },
+        raw: (async (options?: { columnNames?: boolean }): Promise<unknown[]> => {
+          rpcCount += 1;
+          return options?.columnNames
+            ? stmt.raw({ columnNames: true })
+            : stmt.raw({ columnNames: false });
+        }) as D1PreparedStatement["raw"],
+      };
+      rawByWrapped.set(wrapped, stmt);
+      return wrapped;
+    };
 
     const countingDb: D1Database = {
       prepare(query: string): D1PreparedStatement {
@@ -1066,7 +1092,7 @@ describe("D1IdempotencyStore", () => {
       },
       async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
         rpcCount += 1;
-        return baseDb.batch<T>(statements);
+        return baseDb.batch<T>(statements.map((s) => rawByWrapped.get(s) ?? s));
       },
       async exec(query: string): Promise<D1ExecResult> {
         rpcCount += 1;
@@ -1085,7 +1111,7 @@ describe("D1IdempotencyStore", () => {
       const store = new D1IdempotencyStore(countingDb);
       const key = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 
-      // 1. Fresh claim: 1 D1 RPC
+      // 1. Fresh claim: 1 D1 round-trip
       rpcCount = 0;
       const fresh = await store.tryClaim({
         scope: "thread.turn",
@@ -1098,7 +1124,7 @@ describe("D1IdempotencyStore", () => {
       expect(fresh).toEqual({ kind: "claimed", leaseUntil: 61_000 });
       expect(rpcCount).toBe(1);
 
-      // 2. Active in_progress conflict: 2 D1 RPCs
+      // 2. Active in_progress conflict: 1 D1 round-trip
       rpcCount = 0;
       const inProgress = await store.tryClaim({
         scope: "thread.turn",
@@ -1109,9 +1135,9 @@ describe("D1IdempotencyStore", () => {
         leaseMs: 60_000,
       });
       expect(inProgress).toEqual({ kind: "in_progress" });
-      expect(rpcCount).toBe(2);
+      expect(rpcCount).toBe(1);
 
-      // 3. Hash mismatch while in_progress: 2 D1 RPCs
+      // 3. Hash mismatch conflict: 1 D1 round-trip
       rpcCount = 0;
       const mismatch = await store.tryClaim({
         scope: "thread.turn",
@@ -1122,9 +1148,9 @@ describe("D1IdempotencyStore", () => {
         leaseMs: 60_000,
       });
       expect(mismatch).toEqual({ kind: "hash_mismatch" });
-      expect(rpcCount).toBe(2);
+      expect(rpcCount).toBe(1);
 
-      // 4. Reclaim expired in_progress lease: 1 D1 RPC
+      // 4. Stale lease reclaim: 1 D1 round-trip
       rpcCount = 0;
       const reclaimedLease = await store.tryClaim({
         scope: "thread.turn",
@@ -1138,7 +1164,7 @@ describe("D1IdempotencyStore", () => {
       expect(rpcCount).toBe(1);
       if (reclaimedLease.kind !== "claimed") throw new Error("expected reclaimedLease");
 
-      // 5. Reclaim failed_retryable: 1 D1 RPC
+      // 5. failed_retryable reclaim: 1 D1 round-trip
       await store.failRetryable("thread.turn", session.userId, key, reclaimedLease.leaseUntil);
       rpcCount = 0;
       const reclaimedRetryable = await store.tryClaim({
@@ -1153,12 +1179,17 @@ describe("D1IdempotencyStore", () => {
       expect(rpcCount).toBe(1);
       if (reclaimedRetryable.kind !== "claimed") throw new Error("expected reclaimedRetryable");
 
-      // 6. Replay completed envelope: 2 D1 RPCs
+      // 6. Completed replay: 1 D1 round-trip
+      const completedEnvelope = okEnvelope({
+        requestId: "req-rpc-1",
+        data: { ok: true },
+        message: "OK",
+      });
       await store.complete(
         "thread.turn",
         session.userId,
         key,
-        okEnvelope({ requestId: "req-rpc-1", data: { ok: true }, message: "OK" }),
+        completedEnvelope,
         64_000,
         reclaimedRetryable.leaseUntil,
       );
@@ -1171,10 +1202,31 @@ describe("D1IdempotencyStore", () => {
         nowMs: 65_000,
         leaseMs: 60_000,
       });
-      expect(replay.kind).toBe("replay");
-      expect(rpcCount).toBe(2);
+      expect(replay).toEqual({ kind: "replay", envelope: completedEnvelope });
+      expect(rpcCount).toBe(1);
 
-      // 7. Reclaim expired 24h TTL with different hash: 1 D1 RPC
+      // 7. Corrupt payload: 1 D1 round-trip
+      await baseDb
+        .prepare(
+          `UPDATE idempotency_keys
+           SET response_json = '{corrupt'
+           WHERE scope = 'thread.turn' AND user_id = ?1 AND key = ?2`,
+        )
+        .bind(session.userId, key)
+        .run();
+      rpcCount = 0;
+      const corrupt = await store.tryClaim({
+        scope: "thread.turn",
+        userId: session.userId,
+        key,
+        requestHash: "hash-a",
+        nowMs: 66_000,
+        leaseMs: 60_000,
+      });
+      expect(corrupt).toEqual({ kind: "corrupt" });
+      expect(rpcCount).toBe(1);
+
+      // 8. Expired 24h TTL reclaim with different hash: 1 D1 round-trip
       rpcCount = 0;
       const reclaimedExpired = await store.tryClaim({
         scope: "thread.turn",
@@ -1188,6 +1240,19 @@ describe("D1IdempotencyStore", () => {
         kind: "claimed",
         leaseUntil: 64_000 + 86_400_000 + 1 + 60_000,
       });
+      expect(rpcCount).toBe(1);
+
+      // Edge case: leaseMs <= 0 still claims in 1 D1 round-trip
+      rpcCount = 0;
+      const zeroLease = await store.tryClaim({
+        scope: "thread.turn",
+        userId: session.userId,
+        key: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        requestHash: "hash-zero-lease",
+        nowMs: 100_000,
+        leaseMs: 0,
+      });
+      expect(zeroLease).toEqual({ kind: "claimed", leaseUntil: 100_000 });
       expect(rpcCount).toBe(1);
     } finally {
       baseDb.close();

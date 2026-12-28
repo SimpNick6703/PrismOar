@@ -103,6 +103,18 @@ function parseStoredEnvelope(raw: string | null): ApiEnvelope<unknown> | null {
   };
 }
 
+interface IdempotencyClaimRow {
+  readonly claimed: number;
+}
+
+interface IdempotencyKeyRow {
+  readonly request_hash: string;
+  readonly state: IdempotencyState;
+  readonly response_json: string | null;
+  readonly lease_until: number;
+  readonly expires_at: number;
+}
+
 /**
  * D1-backed IdempotencyStore persisting claims and completed envelopes in idempotency_keys.
  */
@@ -117,7 +129,7 @@ export class D1IdempotencyStore implements IdempotencyStore {
     const leaseUntil = req.nowMs + req.leaseMs;
     const expiresAt = req.nowMs + DEFAULT_IDEMPOTENCY_TTL_MS;
 
-    const claimed = await this.db
+    const upsertStmt = this.db
       .prepare(
         `INSERT INTO idempotency_keys (
           scope, user_id, key, request_hash, state, status_code, response_json,
@@ -141,28 +153,29 @@ export class D1IdempotencyStore implements IdempotencyStore {
            )
         RETURNING 1 AS claimed`,
       )
-      .bind(req.scope, req.userId, req.key, req.requestHash, leaseUntil, expiresAt, req.nowMs)
-      .first<{ claimed: number }>();
+      .bind(req.scope, req.userId, req.key, req.requestHash, leaseUntil, expiresAt, req.nowMs);
 
-    if (claimed?.claimed === 1) {
-      return { kind: "claimed", leaseUntil };
-    }
-
-    const row = await this.db
+    const selectStmt = this.db
       .prepare(
         `SELECT request_hash, state, response_json, lease_until, expires_at
          FROM idempotency_keys
          WHERE scope = ?1 AND user_id = ?2 AND key = ?3
          LIMIT 1`,
       )
-      .bind(req.scope, req.userId, req.key)
-      .first<{
-        request_hash: string;
-        state: IdempotencyState;
-        response_json: string | null;
-        lease_until: number;
-        expires_at: number;
-      }>();
+      .bind(req.scope, req.userId, req.key);
+
+    const [claimRes, selectRes] = await this.db.batch<
+      IdempotencyClaimRow | IdempotencyKeyRow
+    >([upsertStmt, selectStmt]);
+
+    const claimRow = claimRes?.results[0];
+    if (claimRow !== undefined && "claimed" in claimRow && claimRow.claimed === 1) {
+      return { kind: "claimed", leaseUntil };
+    }
+
+    const existingRow = selectRes?.results[0];
+    const row =
+      existingRow !== undefined && "request_hash" in existingRow ? existingRow : null;
 
     if (row === null) {
       return { kind: "in_progress" };
