@@ -1,7 +1,6 @@
 import { errorEnvelope, type ApiEnvelope } from "../../../shared/api-envelope.js";
-import { evaluateCreditPolicy } from "../../credits.js";
 import { fetchModels, filterChatModels } from "../../providers/ai/openai-compat.js";
-import { parseCreditPolicyRows, type AppSettingRow } from "../../settings-store.js";
+import type { AppSettingRow } from "../../settings-store.js";
 import {
   getCachedHostedModelIds,
   parseHostedAllowedModelsRows,
@@ -76,65 +75,68 @@ export async function checkHostedModelAllowed(
 }
 
 /**
- * Atomically reserves estimated hosted credits in D1 if policy permits.
+ * Builds the three atomic D1 statements to reserve estimated hosted credits
+ * inside the Wave 2 turn batch without relying on SQLite changes() across statements.
+ * Statement index 1 is the conditional INSERT INTO credit_reservations whose
+ * meta.changes === 1 indicates quota was available and reserved.
  */
-export async function reserveHostedCredits(
+export function buildReserveHostedCreditsStatements(
   db: D1Database,
-  requestId: string,
-  userId: string,
-  usageDate: string,
-  estimatedInr: number,
-  policyRows: ReadonlyArray<AppSettingRow>,
-  now: number,
-): Promise<
-  | { readonly ok: true; readonly reservationId: string }
-  | { readonly ok: false; readonly envelope: ApiEnvelope<null> }
-> {
-  const policy = parseCreditPolicyRows(policyRows, now);
-  const check = evaluateCreditPolicy(policy);
-  if (!check.allowed) {
-    return {
-      ok: false,
-      envelope: errorEnvelope({
-        requestId,
-        statusCode: 402,
-        responseCode: check.responseCode ?? "HOSTED_CREDITS_DISABLED",
-        message: "Hosted credits unavailable.",
-        retryable: false,
-      }),
-    };
-  }
-  const reserveBatchResults = await db.batch([
+  params: {
+    readonly userId: string;
+    readonly usageDate: string;
+    readonly reservationId: string;
+    readonly estimatedInr: number;
+    readonly dailyLimitInr: number;
+    readonly expiresAtMs: number;
+    readonly nowMs: number;
+  },
+): D1PreparedStatement[] {
+  return [
     db
       .prepare(
         `INSERT OR IGNORE INTO credit_balances (user_id, usage_date, spent_inr, reserved_inr, updated_at)
          VALUES (?1, ?2, 0, 0, ?3)`,
       )
-      .bind(userId, usageDate, now),
+      .bind(params.userId, params.usageDate, params.nowMs),
+    db
+      .prepare(
+        `INSERT INTO credit_reservations (id, user_id, usage_date, estimated_inr, status, expires_at, created_at)
+         SELECT ?1, ?2, ?3, ?4, 'reserved', ?5, ?6
+         FROM credit_balances
+         WHERE user_id = ?2
+           AND usage_date = ?3
+           AND ROUND(spent_inr + reserved_inr + ?4, 4) <= ROUND(?7, 4)
+         LIMIT 1`,
+      )
+      .bind(
+        params.reservationId,
+        params.userId,
+        params.usageDate,
+        params.estimatedInr,
+        params.expiresAtMs,
+        params.nowMs,
+        params.dailyLimitInr,
+      ),
     db
       .prepare(
         `UPDATE credit_balances
          SET reserved_inr = ROUND(reserved_inr + ?1, 4), updated_at = ?2
          WHERE user_id = ?3
            AND usage_date = ?4
-           AND ROUND(spent_inr + reserved_inr + ?1, 4) <= ROUND(?5, 4)`,
+           AND EXISTS (
+             SELECT 1 FROM credit_reservations
+             WHERE id = ?5 AND status = 'reserved'
+           )`,
       )
-      .bind(estimatedInr, now, userId, usageDate, policy.dailyLimitInr),
-  ]);
-  const reserveUpdate = reserveBatchResults.at(-1);
-  if ((reserveUpdate?.meta.changes ?? 0) !== 1) {
-    return {
-      ok: false,
-      envelope: errorEnvelope({
-        requestId,
-        statusCode: 429,
-        responseCode: "DAILY_CREDIT_LIMIT_REACHED",
-        message: "Daily hosted credit limit reached.",
-        retryable: false,
-      }),
-    };
-  }
-  return { ok: true, reservationId: `res_${crypto.randomUUID()}` };
+      .bind(
+        params.estimatedInr,
+        params.nowMs,
+        params.userId,
+        params.usageDate,
+        params.reservationId,
+      ),
+  ];
 }
 
 /**

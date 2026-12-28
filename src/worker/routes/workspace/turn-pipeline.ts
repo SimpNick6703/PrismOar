@@ -70,7 +70,7 @@ export interface TurnCompletionPayload {
 export interface TurnExecutionAdapter<TResult> {
   readonly mode: "stream" | "json";
   readonly signal?: AbortSignal | undefined;
-  readonly onStart?: ((payload: TurnStartPayload) => Promise<void>) | undefined;
+  readonly onStart?: ((payload: TurnStartPayload) => void | Promise<void>) | undefined;
   readonly runCompletion: (config: OpenAiCompatConfig, input: ChatCompletionInput) => Promise<ChatCompletionResult>;
   readonly onComplete: (payload: TurnCompletionPayload) => Promise<TResult> | TResult;
   readonly onError: () => Promise<TResult> | TResult;

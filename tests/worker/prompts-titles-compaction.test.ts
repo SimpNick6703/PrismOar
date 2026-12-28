@@ -462,6 +462,89 @@ describe("compaction helpers", () => {
     expect(executedSql[0]).toContain("SELECT id, role, content_text, token_estimate, created_at");
   });
 
+  it("folds bounded post-compaction message read into the commit batch when includeRefreshedMessages is true", async () => {
+    const capturedBatch: Array<{ readonly sql: string; readonly params: readonly unknown[] }> = [];
+    const standaloneSql: string[] = [];
+    const mockDb = {
+      prepare(sql: string) {
+        let bound: readonly unknown[] = [];
+        const stmt = {
+          sql,
+          get params() {
+            return bound;
+          },
+          bind(...args: unknown[]) {
+            bound = args;
+            return stmt;
+          },
+          async all<T>() {
+            standaloneSql.push(sql);
+            return {
+              results: [
+                {
+                  id: "msg_1",
+                  role: "user",
+                  content_text: "old turn",
+                  token_estimate: 50_000,
+                  created_at: 1_700_000_000_000,
+                },
+              ] as unknown as T[],
+            };
+          },
+        };
+        return stmt;
+      },
+      async batch(stmts: D1PreparedStatement[]) {
+        for (const s of stmts) {
+          const captured = s as unknown as { sql: string; params: readonly unknown[] };
+          capturedBatch.push({ sql: captured.sql, params: captured.params });
+        }
+        return stmts.map((s) => {
+          const sql = (s as unknown as { sql: string }).sql;
+          if (sql.includes("SELECT role, content_text FROM messages")) {
+            return {
+              success: true,
+              results: [{ role: "user", content_text: "Latest uncompacted turn" }],
+              meta: {},
+            };
+          }
+          return { success: true, results: [], meta: { changes: 1 } };
+        });
+      },
+    } as unknown as D1Database;
+
+    const mockFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          model: "sarvam-105b",
+          choices: [{ message: { content: "Compacted summary" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 50, completion_tokens: 10, total_tokens: 60 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const res = await runCompactionIfNeeded(
+      mockDb,
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "test-key" },
+      "sarvam-105b",
+      128_000,
+      "thr_refresh",
+      "Summarize:\n{{transcript_chunk}}",
+      1_700_000_000_000,
+      mockFetch,
+      { messageCount: 10, totalTokens: 120_000, includeRefreshedMessages: true },
+    );
+
+    expect(res.compacted).toBe(true);
+    expect(res.refreshedMessages).toEqual([{ role: "user", content_text: "Latest uncompacted turn" }]);
+    expect(capturedBatch).toHaveLength(4);
+    expect(capturedBatch[3]?.sql).toContain("SELECT role, content_text FROM messages");
+    expect(capturedBatch[3]?.sql).toContain("ORDER BY created_at ASC, id ASC LIMIT 40");
+    expect(standaloneSql).toHaveLength(1);
+    expect(standaloneSql[0]).toContain("SELECT id, role, content_text, token_estimate, created_at");
+  });
+
   it("uses idx_messages_thread_uncompacted with zero TEMP B-TREE on all uncompacted message queries", () => {
     const sqlite = new DatabaseSync(":memory:");
     try {

@@ -1,8 +1,12 @@
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ApiEnvelope } from "../../src/shared/api-envelope.js";
 import { sha256Hex } from "../../src/worker/crypto.js";
 import worker from "../../src/worker/index.js";
 import { getCreditPolicy } from "../../src/worker/settings-store.js";
+import { createSqliteD1Harness } from "./helpers/sqlite-d1.js";
+
+const SEED_SQL = readFileSync(new URL("../../migrations/0002_seed_config.sql", import.meta.url), "utf8");
 
 interface MockTurnState {
   readonly csrfHash: string;
@@ -119,9 +123,9 @@ function createTurnMockDb(state: MockTurnState) {
             meta: {},
           };
         }
-        if (s.sql.includes("UPDATE credit_balances") && s.sql.includes("SET reserved_inr = ROUND(reserved_inr + ?1, 4)")) {
-          const estimated = Number(s.params[0] ?? 0);
-          const limit = Number(s.params[4] ?? state.dailyLimitInr);
+        if (s.sql.includes("INSERT INTO credit_reservations")) {
+          const estimated = Number(s.params[3] ?? 0);
+          const limit = Number(s.params[6] ?? state.dailyLimitInr);
           const allowed = Number((state.spentInr + estimated).toFixed(4)) <= Number(limit.toFixed(4));
           return {
             success: true,
@@ -229,7 +233,7 @@ describe("getCreditPolicy and POST /api/threads/:id/turn D1 waterfall", () => {
     expect(policy.expiresAtIso).toBe("2099-01-01T00:00:00Z");
   });
 
-  it("completes hosted first turn in <= 4 post-session D1 waves and overlaps title + completion requests", async () => {
+  it("completes hosted first turn in <= 3 post-session D1 waves and overlaps title + completion requests", async () => {
     const csrfToken = "csrf-turn-first-123456";
     const csrfHash = await sha256Hex(csrfToken);
     const mock = createTurnMockDb({
@@ -281,7 +285,7 @@ describe("getCreditPolicy and POST /api/threads/:id/turn D1 waterfall", () => {
     );
 
     expect(res.status).toBe(200);
-    expect(mock.getPostSessionWaves()).toBeLessThanOrEqual(4);
+    expect(mock.getPostSessionWaves()).toBeLessThanOrEqual(3);
     expect(fetchSpy).toHaveBeenCalledTimes(2);
     expect(maxConcurrentFetches).toBe(2);
 
@@ -295,7 +299,7 @@ describe("getCreditPolicy and POST /api/threads/:id/turn D1 waterfall", () => {
     expect(body.data?.assistantMessage.contentText).toBe("Batching reduces round-trips.");
   });
 
-  it("completes subsequent turn in <= 4 post-session D1 waves without calling title generation", async () => {
+  it("completes subsequent turn in <= 3 post-session D1 waves without calling title generation", async () => {
     const csrfToken = "csrf-turn-next-123456";
     const csrfHash = await sha256Hex(csrfToken);
     const mock = createTurnMockDb({
@@ -338,7 +342,7 @@ describe("getCreditPolicy and POST /api/threads/:id/turn D1 waterfall", () => {
     );
 
     expect(res.status).toBe(200);
-    expect(mock.getPostSessionWaves()).toBeLessThanOrEqual(4);
+    expect(mock.getPostSessionWaves()).toBeLessThanOrEqual(3);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
@@ -779,7 +783,7 @@ describe("getCreditPolicy and POST /api/threads/:id/turn D1 waterfall", () => {
                 meta: {},
               };
             }
-            if (s.sql.includes("UPDATE credit_balances") && s.sql.includes("SET reserved_inr = ROUND(reserved_inr + ?1, 4)")) {
+            if (s.sql.includes("INSERT INTO credit_reservations")) {
               return { success: true, results: [], meta: { changes: 1 } };
             }
             if (s.sql.includes("FROM prompts p")) {
@@ -911,8 +915,308 @@ describe("getCreditPolicy and POST /api/threads/:id/turn D1 waterfall", () => {
       expect(finalBatchHasTitleRead).toBe(true);
       expect(standaloneRefreshQueries).toBe(0);
       expect(standaloneTitleFallbackQueries).toBe(0);
-      // Worst-case: Wave 1 (preflight) + Reserve + Wave 2 + Compaction read + Compaction commit batch + Final batch = 6
-      expect(postSessionWaves).toBeLessThanOrEqual(6);
+      // Worst-case: Wave 1 (preflight) + Wave 2 (reserve + msg + prompts + precheck + recent) + Compaction read + Compaction commit batch + Final batch = 5
+      expect(postSessionWaves).toBeLessThanOrEqual(5);
+    }
+  });
+
+  it("enforces pre-LLM D1 round-trip budgets across hosted SSE (<=3), hosted JSON+Idempotency (<=4), and compacted hosted SSE (<=5)", async () => {
+    const setupHarness = async (seedHistoryForCompaction: boolean) => {
+      const { sqlite, db, close } = createSqliteD1Harness();
+      sqlite.exec(SEED_SQL);
+      const now = Date.now();
+      const userId = "usr_rt_1";
+      const threadId = "thr_rt_1";
+      const rawSession = "session_token_roundtrip_0123456789";
+      const rawCsrf = "csrf_token_roundtrip_0123456789";
+      const sessionHash = await sha256Hex(rawSession);
+      const csrfHash = await sha256Hex(rawCsrf);
+
+      sqlite
+        .prepare(`INSERT INTO users (id, display_name, created_at, updated_at) VALUES (?, ?, ?, ?)`)
+        .run(userId, "RoundTrip Learner", now, now);
+      sqlite
+        .prepare(
+          `INSERT INTO sessions (token_hash, user_id, csrf_hash, expires_at, created_at)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(sessionHash, userId, csrfHash, now + 86_400_000, now);
+      sqlite
+        .prepare(
+          `INSERT INTO threads (id, user_id, title, title_source, mode, last_activity_at, expires_at, created_at)
+           VALUES (?, ?, 'Round-trip Budget', 'manual', 'guided_chat', ?, ?, ?)`,
+        )
+        .run(threadId, userId, now, now + 86_400_000, now);
+      sqlite
+        .prepare(
+          `INSERT INTO user_preferences (user_id, moderation_opt_out, updated_at)
+           VALUES (?, 1, ?)`,
+        )
+        .run(userId, now);
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO app_settings (key, value_json, updated_at)
+           VALUES ('credits.daily_limit_inr', '25', ?),
+                  ('credits.expires_at', '"2099-01-01T00:00:00Z"', ?)`,
+        )
+        .run(now, now);
+
+      if (seedHistoryForCompaction) {
+        for (let i = 0; i < 6; i += 1) {
+          sqlite
+            .prepare(
+              `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              `msg_hist_${i}`,
+              threadId,
+              i % 2 === 0 ? "user" : "assistant",
+              `Historical context ${i}`,
+              2_000,
+              now - 60_000 + i * 1_000,
+            );
+        }
+      }
+
+      let mainLlmStarted = false;
+      let preLlmRoundTrips = 0;
+      let standalonePostCompactionSelects = 0;
+
+      const wrapPrepared = (stmt: D1PreparedStatement, sql: string): D1PreparedStatement => {
+        const proxy = {
+          bind(...values: unknown[]) {
+            return wrapPrepared(stmt.bind(...values), sql);
+          },
+          async first<T>(colName?: string) {
+            if (!mainLlmStarted) {
+              preLlmRoundTrips += 1;
+            }
+            return colName === undefined ? stmt.first<T>() : stmt.first<T>(colName);
+          },
+          async all<T>() {
+            if (!mainLlmStarted) {
+              preLlmRoundTrips += 1;
+            }
+            if (sql.includes("SELECT role, content_text FROM messages")) {
+              standalonePostCompactionSelects += 1;
+            }
+            return stmt.all<T>();
+          },
+          async run<T>() {
+            if (!mainLlmStarted && !sql.includes("INTO request_logs")) {
+              preLlmRoundTrips += 1;
+            }
+            return stmt.run<T>();
+          },
+          async raw<T>(options?: { columnNames?: boolean }) {
+            if (!mainLlmStarted) {
+              preLlmRoundTrips += 1;
+            }
+            return options?.columnNames === true
+              ? stmt.raw<T>({ columnNames: true })
+              : stmt.raw<T>({ columnNames: false });
+          },
+          _inner: stmt,
+        };
+        return proxy as unknown as D1PreparedStatement;
+      };
+
+      const instrumentedDb = {
+        prepare(sql: string) {
+          return wrapPrepared(db.prepare(sql), sql);
+        },
+        async batch<T>(stmts: D1PreparedStatement[]) {
+          if (!mainLlmStarted) {
+            preLlmRoundTrips += 1;
+          }
+          const unwrapped = stmts.map(
+            (s) => (s as unknown as { _inner?: D1PreparedStatement })._inner ?? s,
+          );
+          return db.batch<T>(unwrapped);
+        },
+        exec: db.exec.bind(db),
+        withSession: db.withSession.bind(db),
+        dump: db.dump.bind(db),
+      } as unknown as D1Database;
+
+      const pending: Promise<unknown>[] = [];
+      const ctx = {
+        waitUntil(promise: Promise<unknown>) {
+          pending.push(promise);
+        },
+        passThroughOnException() {},
+      } as unknown as ExecutionContext;
+
+      return {
+        db: instrumentedDb,
+        ctx,
+        flush: async () => {
+          await Promise.allSettled(pending);
+        },
+        close,
+        threadId,
+        cookieHeader: `__Host-session=${rawSession}; __Host-csrf=${rawCsrf}`,
+        csrfToken: rawCsrf,
+        markMainLlmStarted: () => {
+          mainLlmStarted = true;
+        },
+        getPreLlmRoundTrips: () => preLlmRoundTrips,
+        getStandalonePostCompactionSelects: () => standalonePostCompactionSelects,
+      };
+    };
+
+    // 1. Hosted SSE turn (no compaction) <= 3 pre-LLM D1 round-trips
+    const sseHarness = await setupHarness(false);
+    try {
+      vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        sseHarness.markMainLlmStarted();
+        const sse = [
+          'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"Fast SSE"},"finish_reason":"stop"}]}',
+          'data: {"model":"sarvam-105b","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}',
+          "data: [DONE]",
+          "",
+        ].join("\n\n");
+        return new Response(sse, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      });
+
+      const res = await worker.fetch(
+        new Request(`https://prismoar.example.com/api/threads/${sseHarness.threadId}/turn`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+            Origin: "https://prismoar.example.com",
+            Cookie: sseHarness.cookieHeader,
+            "X-CSRF-Token": sseHarness.csrfToken,
+          },
+          body: JSON.stringify({ message: "Hello SSE", model: "sarvam-105b", stream: true }),
+        }),
+        {
+          APP_ORIGIN: "https://prismoar.example.com",
+          ENVIRONMENT: "production",
+          SARVAM_API_KEY: "hosted-key-test",
+          DB: sseHarness.db,
+        },
+        sseHarness.ctx,
+      );
+      expect(res.status).toBe(200);
+      await res.text();
+      await sseHarness.flush();
+      expect(sseHarness.getPreLlmRoundTrips()).toBeLessThanOrEqual(3);
+    } finally {
+      sseHarness.close();
+      vi.restoreAllMocks();
+    }
+
+    // 2. Hosted JSON turn with Idempotency-Key (no compaction) <= 4 pre-LLM D1 round-trips
+    const jsonHarness = await setupHarness(false);
+    try {
+      vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        jsonHarness.markMainLlmStarted();
+        return new Response(
+          JSON.stringify({
+            model: "sarvam-105b",
+            choices: [{ message: { content: "Fast JSON" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      });
+
+      const res = await worker.fetch(
+        new Request(`https://prismoar.example.com/api/threads/${jsonHarness.threadId}/turn`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Idempotency-Key": "idem-rt-budget-1",
+            Origin: "https://prismoar.example.com",
+            Cookie: jsonHarness.cookieHeader,
+            "X-CSRF-Token": jsonHarness.csrfToken,
+          },
+          body: JSON.stringify({ message: "Hello JSON", model: "sarvam-105b" }),
+        }),
+        {
+          APP_ORIGIN: "https://prismoar.example.com",
+          ENVIRONMENT: "production",
+          SARVAM_API_KEY: "hosted-key-test",
+          DB: jsonHarness.db,
+        },
+        jsonHarness.ctx,
+      );
+      expect(res.status).toBe(200);
+      await res.json();
+      await jsonHarness.flush();
+      expect(jsonHarness.getPreLlmRoundTrips()).toBeLessThanOrEqual(4);
+    } finally {
+      jsonHarness.close();
+      vi.restoreAllMocks();
+    }
+
+    // 3. Compacted hosted SSE turn <= 5 pre-LLM D1 round-trips and 0 standalone post-compaction SELECTs
+    const compactHarness = await setupHarness(true);
+    try {
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+        const reqBody = JSON.parse(String(init?.body ?? "{}")) as { stream?: boolean };
+        if (reqBody.stream) {
+          compactHarness.markMainLlmStarted();
+          const sse = [
+            'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"Compacted SSE"},"finish_reason":"stop"}]}',
+            'data: {"model":"sarvam-105b","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}',
+            "data: [DONE]",
+            "",
+          ].join("\n\n");
+          return new Response(sse, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            model: "sarvam-105b",
+            choices: [{ message: { content: "Compacted summary" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 50, completion_tokens: 15, total_tokens: 65 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      });
+
+      const res = await worker.fetch(
+        new Request(`https://prismoar.example.com/api/threads/${compactHarness.threadId}/turn`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+            Origin: "https://prismoar.example.com",
+            Cookie: compactHarness.cookieHeader,
+            "X-CSRF-Token": compactHarness.csrfToken,
+          },
+          body: JSON.stringify({
+            message: "Continue after compaction",
+            model: "sarvam-105b",
+            contextLength: 8_192,
+            stream: true,
+          }),
+        }),
+        {
+          APP_ORIGIN: "https://prismoar.example.com",
+          ENVIRONMENT: "production",
+          SARVAM_API_KEY: "hosted-key-test",
+          DB: compactHarness.db,
+        },
+        compactHarness.ctx,
+      );
+      expect(res.status).toBe(200);
+      await res.text();
+      await compactHarness.flush();
+      expect(compactHarness.getPreLlmRoundTrips()).toBeLessThanOrEqual(5);
+      expect(compactHarness.getStandalonePostCompactionSelects()).toBe(0);
+    } finally {
+      compactHarness.close();
+      vi.restoreAllMocks();
     }
   });
 });
