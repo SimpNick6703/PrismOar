@@ -111,9 +111,16 @@ export async function acquireHostedCreditReservation(
            AND ROUND(spent_inr + reserved_inr + ?1, 4) <= ROUND(?5, 4)`,
       )
       .bind(estimatedInr, now, params.userId, usageDate, policyRes.policy.dailyLimitInr),
+    db
+      .prepare(
+        `INSERT INTO credit_reservations (id, user_id, usage_date, estimated_inr, status, expires_at, created_at)
+         SELECT ?1, ?2, ?3, ?4, 'reserved', ?5, ?6
+         WHERE changes() = 1`,
+      )
+      .bind(reservationId, params.userId, usageDate, estimatedInr, now + ttlMs, now),
   ]);
 
-  const reserveUpdate = reserveBatchResults.at(-1);
+  const reserveUpdate = reserveBatchResults[1];
   if ((reserveUpdate?.meta.changes ?? 0) !== 1) {
     return {
       ok: false,
@@ -129,14 +136,6 @@ export async function acquireHostedCreditReservation(
       ),
     };
   }
-
-  await db
-    .prepare(
-      `INSERT INTO credit_reservations (id, user_id, usage_date, estimated_inr, status, expires_at, created_at)
-       VALUES (?1, ?2, ?3, ?4, 'reserved', ?5, ?6)`,
-    )
-    .bind(reservationId, params.userId, usageDate, estimatedInr, now + ttlMs, now)
-    .run();
 
   return {
     ok: true,

@@ -889,4 +889,124 @@ describe("Document AI Worker routes", () => {
       harness.close();
     }
   });
+
+  it("executes 7 D1 RPCs on hosted POST /api/doc-intel/jobs and rolls back reserved_inr atomically on forced batch failure", async () => {
+    const harness = createSqliteD1Harness();
+    let d1RpcCount = 0;
+    const rawStmtMap = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
+    const wrapStmt = (stmt: D1PreparedStatement): D1PreparedStatement => {
+      const wrapped: D1PreparedStatement = {
+        bind(...values: unknown[]): D1PreparedStatement {
+          return wrapStmt(stmt.bind(...values));
+        },
+        async first<T = unknown>(colName?: string): Promise<T | null> {
+          d1RpcCount += 1;
+          return colName !== undefined ? stmt.first<T>(colName) : stmt.first<T>();
+        },
+        async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+          d1RpcCount += 1;
+          return stmt.run<T>();
+        },
+        async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+          d1RpcCount += 1;
+          return stmt.all<T>();
+        },
+        raw: (async (options?: { columnNames?: boolean }): Promise<unknown[]> => {
+          d1RpcCount += 1;
+          return options?.columnNames
+            ? stmt.raw({ columnNames: true })
+            : stmt.raw({ columnNames: false });
+        }) as D1PreparedStatement["raw"],
+      };
+      rawStmtMap.set(wrapped, stmt);
+      return wrapped;
+    };
+
+    const countingDb: D1Database = {
+      prepare(query: string): D1PreparedStatement {
+        return wrapStmt(harness.db.prepare(query));
+      },
+      async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+        d1RpcCount += 1;
+        return harness.db.batch<T>(statements.map((s) => rawStmtMap.get(s) ?? s));
+      },
+      async exec(query: string): Promise<D1ExecResult> {
+        d1RpcCount += 1;
+        return harness.db.exec(query);
+      },
+      withSession(): D1DatabaseSession {
+        return harness.db.withSession();
+      },
+      async dump(): Promise<ArrayBuffer> {
+        return harness.db.dump();
+      },
+    };
+
+    try {
+      await seedUserSession(harness);
+      const env: AppEnv = {
+        DB: countingDb,
+        APP_ORIGIN: ORIGIN,
+        SARVAM_API_KEY: "sk_hosted_secret_9876",
+        CREDENTIAL_ENCRYPTION_KEY: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      };
+      const baseHeaders = {
+        Cookie: `__Host-session=${SESSION_TOKEN}; __Host-csrf=${CSRF_TOKEN}`,
+        Origin: ORIGIN,
+        "X-CSRF-Token": CSRF_TOKEN,
+      };
+
+      globalThis.fetch = vi.fn<typeof fetch>(async () =>
+        new Response(JSON.stringify({ job_id: "sarvam_job_rpc_001", status: "pending" }), {
+          status: 202,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+
+      const form = new FormData();
+      form.append("file", new File([PDF_BYTES], "notes.pdf", { type: "application/pdf" }));
+      form.append("language", "en-IN");
+
+      d1RpcCount = 0;
+      const submitRes = await callWorker(
+        "/api/doc-intel/jobs",
+        { method: "POST", headers: baseHeaders, body: form },
+        env,
+      );
+      expect(submitRes.status).toBe(202);
+      expect(d1RpcCount).toBe(7);
+
+      // Force failure on credit_reservations INSERT and verify zero reserved_inr leak.
+      harness.sqlite.exec(`
+        CREATE TRIGGER fail_doc_credit_reservation
+        BEFORE INSERT ON credit_reservations
+        BEGIN
+          SELECT RAISE(ABORT, 'forced reservation failure');
+        END;
+      `);
+
+      const balBefore = harness.sqlite
+        .prepare(`SELECT spent_inr, reserved_inr FROM credit_balances WHERE user_id = ?`)
+        .get("usr_doc") as { spent_inr: number; reserved_inr: number };
+
+      const failForm = new FormData();
+      failForm.append("file", new File([PDF_BYTES], "fail-res.pdf", { type: "application/pdf" }));
+      failForm.append("language", "en-IN");
+
+      const failRes = await callWorker(
+        "/api/doc-intel/jobs",
+        { method: "POST", headers: baseHeaders, body: failForm },
+        env,
+      );
+      expect(failRes.status).toBe(502);
+
+      const balAfter = harness.sqlite
+        .prepare(`SELECT spent_inr, reserved_inr FROM credit_balances WHERE user_id = ?`)
+        .get("usr_doc") as { spent_inr: number; reserved_inr: number };
+      expect(balAfter.reserved_inr).toBe(balBefore.reserved_inr);
+      expect(balAfter.spent_inr).toBe(balBefore.spent_inr);
+    } finally {
+      harness.close();
+    }
+  });
 });

@@ -4,45 +4,48 @@
  * streaming multipart cap, and 10-20 MB per-file caps), and magic-byte validation.
  */
 
-export interface DocIntelLanguage {
-  readonly code: string;
-  readonly label: string;
-  readonly nativeLabel: string;
-  readonly ttsSupported: boolean;
-}
-
-export const DOC_INTEL_LANGUAGES: readonly DocIntelLanguage[] = [
-  { code: "en-IN", label: "English (India)", nativeLabel: "English", ttsSupported: true },
-  { code: "hi-IN", label: "Hindi", nativeLabel: "हिन्दी", ttsSupported: true },
-  { code: "bn-IN", label: "Bengali", nativeLabel: "বাংলা", ttsSupported: true },
-  { code: "ta-IN", label: "Tamil", nativeLabel: "தமிழ்", ttsSupported: true },
-  { code: "te-IN", label: "Telugu", nativeLabel: "తెలుగు", ttsSupported: true },
-  { code: "mr-IN", label: "Marathi", nativeLabel: "मराठी", ttsSupported: true },
-  { code: "gu-IN", label: "Gujarati", nativeLabel: "ગુજરાતી", ttsSupported: true },
-  { code: "kn-IN", label: "Kannada", nativeLabel: "ಕನ್ನಡ", ttsSupported: true },
-  { code: "ml-IN", label: "Malayalam", nativeLabel: "മലയാളം", ttsSupported: true },
-  { code: "od-IN", label: "Odia", nativeLabel: "ଓଡ଼ିଆ", ttsSupported: true },
-  { code: "pa-IN", label: "Punjabi", nativeLabel: "ਪੰਜਾਬੀ", ttsSupported: true },
-  { code: "as-IN", label: "Assamese", nativeLabel: "অসমীয়া", ttsSupported: false },
-  { code: "ur-IN", label: "Urdu", nativeLabel: "اردو", ttsSupported: false },
-  { code: "ne-IN", label: "Nepali", nativeLabel: "नेपाली", ttsSupported: false },
-  { code: "sa-IN", label: "Sanskrit", nativeLabel: "संस्कृतम्", ttsSupported: false },
-  { code: "kok-IN", label: "Konkani", nativeLabel: "कोंकणी", ttsSupported: false },
-  { code: "mai-IN", label: "Maithili", nativeLabel: "मैथिली", ttsSupported: false },
-  { code: "mni-IN", label: "Manipuri", nativeLabel: "মৈতৈলোন্", ttsSupported: false },
-  { code: "brx-IN", label: "Bodo", nativeLabel: "बर'", ttsSupported: false },
-  { code: "doi-IN", label: "Dogri", nativeLabel: "डोगरी", ttsSupported: false },
-  { code: "ks-IN", label: "Kashmiri", nativeLabel: "کٲشُر", ttsSupported: false },
-  { code: "sat-IN", label: "Santali", nativeLabel: "ᱥᱟᱱᱛᱟᱲᱤ", ttsSupported: false },
-  { code: "sd-IN", label: "Sindhi", nativeLabel: "سنڌي", ttsSupported: false },
+export const DOC_INTEL_LANGUAGE_CODES: readonly string[] = [
+  "en-IN",
+  "hi-IN",
+  "bn-IN",
+  "ta-IN",
+  "te-IN",
+  "mr-IN",
+  "gu-IN",
+  "kn-IN",
+  "ml-IN",
+  "od-IN",
+  "pa-IN",
+  "as-IN",
+  "ur-IN",
+  "ne-IN",
+  "sa-IN",
+  "kok-IN",
+  "mai-IN",
+  "mni-IN",
+  "brx-IN",
+  "doi-IN",
+  "ks-IN",
+  "sat-IN",
+  "sd-IN",
 ];
 
-export const TTS_LANGUAGES: readonly DocIntelLanguage[] = DOC_INTEL_LANGUAGES.filter(
-  (lang) => lang.ttsSupported,
-);
+export const TTS_LANGUAGE_CODES: readonly string[] = [
+  "en-IN",
+  "hi-IN",
+  "bn-IN",
+  "ta-IN",
+  "te-IN",
+  "mr-IN",
+  "gu-IN",
+  "kn-IN",
+  "ml-IN",
+  "od-IN",
+  "pa-IN",
+];
 
-const DOC_INTEL_LANGUAGE_SET = new Set<string>(DOC_INTEL_LANGUAGES.map((lang) => lang.code));
-const TTS_LANGUAGE_SET = new Set<string>(TTS_LANGUAGES.map((lang) => lang.code));
+const DOC_INTEL_LANGUAGE_SET = new Set<string>(DOC_INTEL_LANGUAGE_CODES);
+const TTS_LANGUAGE_SET = new Set<string>(TTS_LANGUAGE_CODES);
 
 export function isSupportedDocIntelLanguage(code: string): boolean {
   return DOC_INTEL_LANGUAGE_SET.has(code);
