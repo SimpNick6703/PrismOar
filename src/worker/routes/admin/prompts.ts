@@ -1,6 +1,12 @@
 import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope } from "../../../shared/api-envelope.js";
-import { asTrimmedString, parseFiniteNumber, parseRecord } from "../../../shared/runtime-guards.js";
+import {
+  asTrimmedString,
+  isNullableString,
+  parseFiniteNumber,
+  parseRecord,
+  parseString,
+} from "../../../shared/runtime-guards.js";
 import { sha256Hex } from "../../crypto.js";
 import { readBatchRows } from "../../d1-rows.js";
 import type { AppEnv } from "../../env.js";
@@ -14,6 +20,14 @@ import {
 } from "../../http-utils.js";
 import { redactString } from "../../security.js";
 
+interface PromptDetailDbRow {
+  readonly slug: string;
+  readonly title: string;
+  readonly description: string | null;
+  readonly active_version_id: string | null;
+  readonly allowed_vars_json: string;
+}
+
 interface PromptVersionDbRow {
   readonly id: string;
   readonly version_number: number;
@@ -26,6 +40,67 @@ interface PromptVersionDbRow {
 }
 
 const MAX_PROMPT_VERSION_ATTEMPTS = 3;
+
+function parsePromptDetailRow(value: unknown): PromptDetailDbRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const slug = parseString(rec["slug"]);
+  const title = parseString(rec["title"]);
+  const description = rec["description"];
+  const activeVersionId = rec["active_version_id"];
+  const allowedVarsJson = parseString(rec["allowed_vars_json"]);
+  if (
+    slug === null ||
+    title === null ||
+    !isNullableString(description) ||
+    !isNullableString(activeVersionId) ||
+    allowedVarsJson === null
+  ) {
+    return null;
+  }
+  return {
+    slug,
+    title,
+    description,
+    active_version_id: activeVersionId,
+    allowed_vars_json: allowedVarsJson,
+  };
+}
+
+function parsePromptVersionRow(value: unknown): PromptVersionDbRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const versionNumber = parseFiniteNumber(rec["version_number"]);
+  const contentMd = parseString(rec["content_md"]);
+  const contentSha256 = parseString(rec["content_sha256"]);
+  const changeSummary = rec["change_summary"];
+  const status = parseString(rec["status"]);
+  const createdBy = rec["created_by"];
+  const createdAt = parseFiniteNumber(rec["created_at"]);
+  if (
+    id === null ||
+    versionNumber === null ||
+    contentMd === null ||
+    contentSha256 === null ||
+    !isNullableString(changeSummary) ||
+    status === null ||
+    !isNullableString(createdBy) ||
+    createdAt === null
+  ) {
+    return null;
+  }
+  return {
+    id,
+    version_number: versionNumber,
+    content_md: contentMd,
+    content_sha256: contentSha256,
+    change_summary: changeSummary,
+    status,
+    created_by: createdBy,
+    created_at: createdAt,
+  };
+}
 
 function parseVersionNumberRow(value: unknown): { readonly version_number: number } | null {
   const rec = parseRecord(value);
@@ -83,16 +158,21 @@ export function registerAdminPromptRoutes(
       return auth.response;
     }
     const slug = c.req.param("slug") ?? "";
-    const prompt = await auth.db
-      .prepare(`SELECT slug, title, description, active_version_id, allowed_vars_json FROM prompts WHERE slug = ?1`)
-      .bind(slug)
-      .first<{
-        slug: string;
-        title: string;
-        description: string | null;
-        active_version_id: string | null;
-        allowed_vars_json: string;
-      }>();
+    const [promptRes, versionsRes] = await auth.db.batch([
+      auth.db
+        .prepare(
+          `SELECT slug, title, description, active_version_id, allowed_vars_json
+           FROM prompts WHERE slug = ?1 LIMIT 1`,
+        )
+        .bind(slug),
+      auth.db
+        .prepare(
+          `SELECT id, version_number, content_md, content_sha256, change_summary, status, created_by, created_at
+           FROM prompt_versions WHERE prompt_slug = ?1 ORDER BY version_number DESC LIMIT 25`,
+        )
+        .bind(slug),
+    ]);
+    const prompt = readBatchRows(promptRes, parsePromptDetailRow)[0] ?? null;
     if (prompt === null) {
       return jsonResponse<null>(
         requestId,
@@ -105,18 +185,12 @@ export function registerAdminPromptRoutes(
         }),
       );
     }
-    const versions = await auth.db
-      .prepare(
-        `SELECT id, version_number, content_md, content_sha256, change_summary, status, created_by, created_at
-         FROM prompt_versions WHERE prompt_slug = ?1 ORDER BY version_number DESC LIMIT 25`,
-      )
-      .bind(slug)
-      .all<PromptVersionDbRow>();
+    const versions = readBatchRows(versionsRes, parsePromptVersionRow);
     return jsonResponse(
       requestId,
       okEnvelope({
         requestId,
-        data: { prompt, versions: versions.results ?? [] },
+        data: { prompt, versions },
         message: "Prompt versions loaded.",
       }),
     );

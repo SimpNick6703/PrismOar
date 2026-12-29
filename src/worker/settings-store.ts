@@ -1,3 +1,4 @@
+import { parseRecord, parseString } from "../shared/runtime-guards.js";
 import type { CreditPolicy } from "./credits.js";
 
 const PROTECTED_SECRET_KEYS = new Set<string>([
@@ -84,6 +85,73 @@ export async function setAppSetting(
 export interface AppSettingRow {
   readonly key: string;
   readonly value_json: string;
+}
+
+/**
+ * Runtime row parser for SELECT key, value_json FROM app_settings rows.
+ */
+export function parseAppSettingRow(value: unknown): AppSettingRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) {
+    return null;
+  }
+  const key = parseString(rec["key"]);
+  const valueJson = parseString(rec["value_json"]);
+  if (key === null || valueJson === null) {
+    return null;
+  }
+  return { key, value_json: valueJson };
+}
+
+/**
+ * Parses app_settings rows into a key-to-decoded-value map with safe per-row JSON.parse handling.
+ */
+export function parseAppSettingsRows(
+  rows: readonly AppSettingRow[],
+): ReadonlyMap<string, unknown> {
+  const parsed = new Map<string, unknown>();
+  for (const row of rows) {
+    try {
+      parsed.set(row.key, JSON.parse(row.value_json) as unknown);
+    } catch {
+      // Ignore malformed JSON rows to match getAppSetting returning undefined.
+    }
+  }
+  return parsed;
+}
+
+/**
+ * Prepares a bounded multi-key app_settings read statement for standalone or db.batch() use.
+ */
+export function buildGetAppSettingsStatement(
+  db: D1Database,
+  keys: readonly string[],
+): D1PreparedStatement {
+  const placeholders = keys.map((_, idx) => `?${idx + 1}`).join(", ");
+  const limitParam = `?${keys.length + 1}`;
+  return db
+    .prepare(
+      `SELECT key, value_json
+       FROM app_settings
+       WHERE key IN (${placeholders})
+       LIMIT ${limitParam}`,
+    )
+    .bind(...keys, keys.length);
+}
+
+/**
+ * Reads multiple JSON-encoded runtime settings from app_settings in a single bounded D1 query.
+ */
+export async function getAppSettings(
+  db: D1Database,
+  keys: readonly string[],
+): Promise<ReadonlyMap<string, unknown>> {
+  const uniqueKeys = Array.from(new Set(keys));
+  if (uniqueKeys.length === 0) {
+    return new Map<string, unknown>();
+  }
+  const res = await buildGetAppSettingsStatement(db, uniqueKeys).all<AppSettingRow>();
+  return parseAppSettingsRows(res.results ?? []);
 }
 
 /**

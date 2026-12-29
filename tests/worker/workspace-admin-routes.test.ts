@@ -111,6 +111,23 @@ function createAdminMockDb(): D1Database {
         return null;
       },
       all: async () => {
+        if (normalized.includes("FROM prompts WHERE slug")) {
+          return {
+            results: [
+              {
+                slug: "system-tutor",
+                title: "System Tutor",
+                description: "Default tutor prompt",
+                active_version_id: "pv_1",
+                allowed_vars_json: "[]",
+                updated_by: "usr_admin",
+                updated_at: 1_700_000_000_000,
+              },
+            ],
+            success: true,
+            meta: {},
+          };
+        }
         if (normalized.includes("FROM prompt_versions")) {
           return {
             results: [
@@ -168,7 +185,8 @@ function createAdminMockDb(): D1Database {
   };
   return {
     prepare,
-    batch: async () => [],
+    batch: async (stmts: readonly D1PreparedStatement[]) =>
+      Promise.all(stmts.map((s) => s.all())),
     exec: async () => ({ count: 0, duration: 0 }),
     withSession: () => {
       throw new Error("not implemented");

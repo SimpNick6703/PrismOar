@@ -1,11 +1,12 @@
 import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope } from "../../../shared/api-envelope.js";
-import { asTrimmedString } from "../../../shared/runtime-guards.js";
+import { asTrimmedString, parseRecord, parseString } from "../../../shared/runtime-guards.js";
 import {
   buildAuditLogStatement,
   buildConditionalAuditLogStatement,
 } from "../../audit.js";
 import { decryptWithAad, encryptWithAad } from "../../crypto.js";
+import { readBatchRows } from "../../d1-rows.js";
 import type { AppEnv } from "../../env.js";
 import {
   isReservedOutboundHeader,
@@ -19,6 +20,44 @@ import {
 import { buildOtlpTracePayload, exportToDestinations } from "../../observability/otlp-exporter.js";
 import { assertSafeHttpsUrl } from "../../security.js";
 import { maskSecretHint } from "../../settings-store.js";
+
+interface OtlpDestinationTestRow {
+  readonly id: string;
+  readonly endpoint_url: string;
+  readonly auth_header_name: string;
+}
+
+interface EncryptedSecretRow {
+  readonly ciphertext: string;
+  readonly iv: string;
+}
+
+function parseOtlpDestinationTestRow(value: unknown): OtlpDestinationTestRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const endpointUrl = parseString(rec["endpoint_url"]);
+  const authHeaderName = parseString(rec["auth_header_name"]);
+  if (id === null || endpointUrl === null || authHeaderName === null) {
+    return null;
+  }
+  return {
+    id,
+    endpoint_url: endpointUrl,
+    auth_header_name: authHeaderName,
+  };
+}
+
+function parseEncryptedSecretRow(value: unknown): EncryptedSecretRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const ciphertext = parseString(rec["ciphertext"]);
+  const iv = parseString(rec["iv"]);
+  if (ciphertext === null || iv === null) {
+    return null;
+  }
+  return { ciphertext, iv };
+}
 
 /**
  * Registers Admin Console OTLP observability destination routes.
@@ -210,10 +249,18 @@ export function registerAdminObservabilityRoutes(
       return csrfErr;
     }
     const id = c.req.param("id") ?? "";
-    const dest = await auth.db
-      .prepare(`SELECT id, endpoint_url, auth_header_name FROM otlp_destinations WHERE id = ?1`)
-      .bind(id)
-      .first<{ id: string; endpoint_url: string; auth_header_name: string }>();
+    const secretKey = `otlp.${id}.authorization`;
+    const [destRes, secretRes] = await auth.db.batch([
+      auth.db
+        .prepare(
+          `SELECT id, endpoint_url, auth_header_name FROM otlp_destinations WHERE id = ?1 LIMIT 1`,
+        )
+        .bind(id),
+      auth.db
+        .prepare(`SELECT ciphertext, iv FROM encrypted_secrets WHERE key = ?1 LIMIT 1`)
+        .bind(secretKey),
+    ]);
+    const dest = readBatchRows(destRes, parseOtlpDestinationTestRow)[0] ?? null;
     if (dest === null) {
       return jsonResponse<null>(
         requestId,
@@ -226,11 +273,7 @@ export function registerAdminObservabilityRoutes(
         }),
       );
     }
-    const secretKey = `otlp.${id}.authorization`;
-    const row = await auth.db
-      .prepare(`SELECT ciphertext, iv FROM encrypted_secrets WHERE key = ?1`)
-      .bind(secretKey)
-      .first<{ ciphertext: string; iv: string }>();
+    const row = readBatchRows(secretRes, parseEncryptedSecretRow)[0] ?? null;
     let authHeaderValue: string | undefined;
     if (row !== null) {
       const encryptionKey = c.env.CREDENTIAL_ENCRYPTION_KEY ?? "";
