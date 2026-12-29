@@ -79,11 +79,10 @@ stateDiagram-v2
     pending_push --> active: "head patched with pushed SHA"
     pending_push --> expired: "push abandoned > 15m"
     active --> active: "prepare with matching hash (NO_CHANGES_TO_EXPORT)"
-    active --> expired: "now >= created_at + 24h (Cron)"
-    expired --> deleted: "Artifacts.delete() or NOT_FOUND"
-    deleted --> [*]
+    active --> expired: "now >= created_at + 24h (Cron marks D1 status = 'expired')"
+    expired --> [*]
 ```
-* **Guard:** Calling **Export to Git** when `status === 'active'`, `now < expires_at`, and `content_sha256 === threads.last_export_hash` returns `200 NO_CHANGES_TO_EXPORT` without touching Artifacts or quota.
+* **Guard:** Calling **Export to Git** when `status === 'active'`, `now < expires_at`, and `content_sha256 === threads.last_export_hash` returns `200 NO_CHANGES_TO_EXPORT` without touching Artifacts or quota. Hourly maintenance (`expireExportedRepos` in `src/worker/maintenance.ts`) marks up to `20` expired `exported_repos` rows as `status = 'expired'` in D1 per run without deleting Cloudflare Artifacts repositories.
 
 ### 3.2 Thread Title (`threads.title_source`)
 ```mermaid

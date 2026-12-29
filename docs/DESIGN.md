@@ -22,7 +22,7 @@ PrismOar pairs **normal conversational skill-learning** with an **interactive de
 
 | Capability | `user` | `admin` (default) | `admin` in `"View As User"` |
 | :--- | :---: | :---: | :---: |
-| Public landing, mini-game, 3 starters, `/privacy`, `/terms`, `/llms.md`, `/robots.txt` | Yes | Yes | Yes |
+| Public landing, mini-game, 3 starters, `/privacy`, `/terms`, `/llms.md`, `/robots.txt`, `/sitemap.xml` | Yes | Yes | Yes |
 | Own threads, chat, graph probing, JSON export/import, 24h Git export, BYOK, moderation opt-out | Yes | Yes | Yes |
 | Admin Console UI & `/api/admin/*` endpoints | `403` | Yes | **`403`** *(simulated user)* |
 | Prompts CRUD / publish / rollback | `403` | Yes | **`403`** |
@@ -173,7 +173,7 @@ Error example:
 * **Compacted Transcript Search:** **`FTS5 (BM25)`** behind `TranscriptSearchProvider` (with `LikeSearchProvider` fallback and optional Slice 3 `HybridVectorSearchProvider`).
 * **Daily Credits:** `100` INR/day default stored in D1 `app_settings` (`credits.daily_limit_inr`, `credits.expires_at` = `2026-12-31T23:59:00+05:30`), fetched dynamically on need, hot-configurable in Admin Console, BYOK exempt, shown as **`% used`**.
 * **On-Demand Git Export:** Text/doc-only allow-list (`.md`, `.json`, `.txt`, `.log`, `.diff`), line-capped diffs/exports + `5` exports/user/24h cap, **24h fixed TTL from `created_at`** (recreatable from D1).
-* **License & Public Files:** **MIT License** + `/privacy`, `/terms`, `/llms.md`, `/robots.txt` served as Static Assets (0 ms Worker CPU).
+* **License & Public Files:** **MIT License** + `/privacy`, `/terms`, `/llms.md`, `/robots.txt`, `/sitemap.xml` served as Static Assets (0 ms Worker CPU).
 * **UI Direction — Playful Differentiated Routes & Micro-Worlds:** Inspired by the tactile blueprint aesthetic of `artifacts.cloudflare.app` (**soft and low-glare on the eyes**, muted slate/warm-neutral grid + dark mode toggle). Instead of uniform boxes, each primitive and route gets its own interactive micro-world framed with subtle `Explore` blueprint chrome:
   * **Isometric Stacked-Tower Probability Ramp:** Bar heights and muted gradient shift live from `Sarvam Prism` calibrated probabilities as branches are weighed.
   * **Isometric Fanned File-Stack Deck:** Tilted floating doc/folder tabs previewing `manifest.json`, `graph.json`, `nodes/*.md`, `logs/*.log`, and `patches/*.diff` before Git export.
@@ -189,7 +189,7 @@ Error example:
 ## 7. Hot-Swappable Settings & Security Boundary
 
 * **Editable Live in Admin Console (Schema-Driven from `ConfigFieldSchema[]` — [MODULARITY.md §2](MODULARITY.md#2-how-plug-and-play-works)):**
-  * Non-secret config (`app_settings` / `user_preferences`): credit limit & expiry (`credits.daily_limit_inr`, `credits.expires_at`), Postgres sync mode (`postgres_sync.mode`: `disabled | http | hyperdrive`), user audit log toggle (`audit.user_log_enabled`), per-user Doc AI provider (`user_preferences.doc_intel_provider`: `sarvam | azure`), retention/flush days, compaction ratio/max tokens/effort, title model/effort, export line/rate caps, WAL debounce/batch size, moderation fail mode, active OTLP destination cap (`observability.max_active_destinations`, default `3`), OAuth provider configs (`authorizeUrl`, `tokenUrl`, `userInfoUrl`, `redirectUri`, `scopes`, `enabled`), starter toggles, feature flags.
+  * Non-secret config (`app_settings` / `user_preferences`): credit limit & expiry (`credits.daily_limit_inr`, `credits.expires_at`), Postgres sync mode (`postgres_sync.mode`: `disabled | http | hyperdrive`), user audit log toggle (`audit.user_log_enabled`), per-user Doc AI provider (`user_preferences.doc_intel_provider`: `sarvam | azure`), retention/flush days, compaction ratio/max tokens/effort, title model/effort, export line/rate caps, WAL batch size, moderation fail mode, active OTLP destination cap (`observability.max_active_destinations`, default `3`), OAuth provider configs (`authorizeUrl`, `tokenUrl`, `userInfoUrl`, `redirectUri`, `scopes`, `enabled`), starter toggles, feature flags.
   * Secret/credential overrides (AES-256-GCM encrypted in D1 `encrypted_secrets` with master `CREDENTIAL_ENCRYPTION_KEY`): per-provider OAuth client ID/secret, hosted AI base URL/key (`SARVAM_API_KEY`), Prism/TTS URLs, Moderation URL/key/model, Postgres sync URL/token, and per-destination **OTLP `Authorization` headers** (`otlp.<id>.authorization` — **strictly write-only: `hasAuth` boolean only, zero characters ever displayed; update/clear only**). (Other overrides use masked `last4` display and `"Reset to env default"` where an env fallback exists.)
 * **Never Editable from Admin UI (Bootstrap Safety):** `CREDENTIAL_ENCRYPTION_KEY` and fallback env `OAUTH_DISCORD_*` / `API_AUTH_SECRET` remain in Worker secrets so a bad UI edit cannot permanently lock out admin recovery.
 

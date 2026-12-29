@@ -23,8 +23,8 @@
 - **Idempotency & Explicit State Machines:** Every mutation follows the guarded transition matrix in [STATE_MACHINES.md](STATE_MACHINES.md): reusable `withIdempotency` helper (`Idempotency-Key` + SHA-256 request hash + 60s lease + 24h TTL), canonical content-hash no-op guard on Git export (`200 NO_CHANGES_TO_EXPORT`, zero repo/token/quota burn), optimistic locks on prompts/settings, immutable credit terminal states (`settled`/`released`), and version-guarded Postgres replays.
 - **Full Modularity:** Every swappable boundary (`AuthProvider`, `ChatProvider`, `DecisionRouter`, `ModerationProvider`, `TtsProvider`, `DocumentIngestAdapter`, `PromptStore`, `TraceExporter`, `ExportAdapter`, `ArchiveSink`, `CreditLedger`, `StorageRepos`, `AuditLogService`, `ModePlugin`, `MaintenanceJob`) uses a narrow registry interface + `ConfigFieldSchema[]` + `healthCheck()`. See [MODULARITY.md](MODULARITY.md).
 - **Strict Typing & Style:** Zero `any` (TS), zero `Any` (Python), explicit types, concise docstrings, **zero emojis** in source/comments/auto-generated titles.
-- **Workers Free 10 ms CPU & 50-Subrequest Caps:** Static pages bypass Worker; heavy compute runs in browser. Every action is strictly bounded inside the **50-subrequest limit** (turn `<= 14` with up to `3` active OTLP destinations, WAL alarm sends **1 batched POST**, Cron deletes `<= 20` expired Git repos/run, async Doc AI polls from browser — [ARCHITECTURE.md §9](ARCHITECTURE.md#9-cloudflare-workers-free-50-subrequest-budget--action-completion)) and finishes before next turn unlocks.
-- **File Sizes & Whitelists:** Enforced client-side and server-side (streaming byte check before `JSON.parse()`): `.md`/`.json`/`.txt`/`.log`/`.diff` only (UTF-8, no null/binary headers; `256 KB`/file, `5 MB`/bundle, `32 KB`/chat turn, `2,000` TTS chars, `64 KB`/prompt); Slice 2 uploads `.pdf`/`.png`/`.jpg` with mandatory magic bytes (`10 MB`, transient only, `.svg`/`.html`/archives/scripts blocked — [ARCHITECTURE.md §10](ARCHITECTURE.md#10-authoritative-file-size-limits--whitelisted-file-types)).
+- **Workers Free 10 ms CPU & 50-Subrequest Caps:** Static pages bypass Worker; heavy compute runs in browser. Every action is strictly bounded inside the **50-subrequest limit** (turn `<= 14` with up to `3` active OTLP destinations, WAL Cron sends **1 batched POST**, hourly Cron expires `<= 20` Git export rows/run in D1, async Doc AI polls from browser — [ARCHITECTURE.md §9](ARCHITECTURE.md#9-cloudflare-workers-free-50-subrequest-budget--action-completion)) and finishes before next turn unlocks.
+- **File Sizes & Whitelists:** Enforced client-side and server-side (streaming byte check before `JSON.parse()`): `.md`/`.json`/`.txt`/`.log`/`.diff` only (UTF-8, no null/binary headers; `256 KB`/file, `5 MB`/bundle, `32 KB`/chat turn, `2,000` TTS chars, `64 KB`/prompt); Slice 2 uploads `.pdf`/`.png`/`.jpg` with mandatory magic bytes (`21 MiB` streaming multipart cap, `20 MB` Sarvam file cap, `10 MB` Azure file cap in `src/shared/doc-intel.ts`, transient only, `.svg`/`.html`/archives/scripts blocked — [ARCHITECTURE.md §10](ARCHITECTURE.md#10-authoritative-file-size-limits--whitelisted-file-types)).
 - **Per-Model Compaction:** Dynamic `min(floor(0.90 * model.contextWindow), 600_000)` using the **thread's currently selected model** (no separate `COMPACTION_MODEL`). Evaluated and executed **only when the user sends a prompt** (never eagerly on model switch); compaction finishes synchronously before the reply call in the same turn ([ARCHITECTURE.md §11](ARCHITECTURE.md#11-per-model-compaction-calculation)).
 - **Database-Backed Runtime Config:** `credits.daily_limit_inr`, `credits.expires_at`, `postgres_sync.mode`, `observability.max_active_destinations`, and `audit.user_log_enabled` live in D1 `app_settings`; OTLP destinations live in `otlp_destinations` with write-only encrypted `Authorization` values in `encrypted_secrets` (`otlp.<id>.authorization`, returning `hasAuth` boolean only); `doc_intel_provider` lives per-user in `user_preferences`. Bootstrap API secret uses `SARVAM_API_KEY`.
 - **Dual-Scope Audit Logs:** Append-only redacted `audit_logs` written atomically inside mutation batches (`diff_json <= 2 KB`, secrets show `last4` only). Admins view all admins' actions; users view only their own behavior/account/data mutations in Settings, modularly gated by `audit.user_log_enabled`.
@@ -49,31 +49,45 @@
 
 ```text
 <repo-root>/
-  .env.example, .gitignore, .dockerignore, docs/   # Created
-  LICENSE, package.json, tsconfig*.json, vite.config.ts, vitest.config.ts, wrangler.jsonc
+  AGENTS.md, README.md, .env.example, .gitignore, .dockerignore
+  docs/{README,DESIGN,FEATURES,ARCHITECTURE,MODULARITY,STATE_MACHINES,IMPLEMENTATION_PLAN}.md
+  LICENSE, package.json, tsconfig.json, tsconfig.worker.json, tsconfig.test.json, vite.config.ts, vitest.config.ts, wrangler.jsonc
   Dockerfile.tools, docker-compose.yml             # Python + SQLite + optional Postgres profile
   .github/workflows/{ci.yml,deploy.yml}
-  migrations/{0001_init.sql,0002_seed_config.sql,0003_fts5_external_content_and_indexes.sql,0004_doc_intel_jobs.sql,0005_messages_uncompacted_partial_index.sql} # Shared by D1 & Python SQLite
-  public/{robots.txt,llms.md,starters/*}
+  migrations/{0001_init.sql,0002_seed_config.sql,0003_fts5_external_content_and_indexes.sql,0004_doc_intel_jobs.sql,0005_messages_uncompacted_partial_index.sql,0006_audit_and_synced_flush_indexes.sql} # Shared by D1 & Python SQLite
+  public/{_headers,favicon.svg,llms.md,og-preview.jpg,robots.txt,sitemap.xml,starters/*}
   tools/prism_tools/{__init__,models,db,validator,credits,entropy,protocols}.py
-  tools/tests/test_{validator,credits,entropy,db}.py
+  tools/tests/test_{validator,validator_perf,credits,migrations}.py
   src/
-    shared/{api-envelope,cartridge-schema,doc-intel,entropy,format-time,learning-map,line-diff,runtime-guards}.ts
-    shared/modes/{registry,types,diagnose,guided-chat,quest}.ts
+    shared/{api-envelope,cartridge-schema,doc-intel,entropy,format-time,learning-map,learning-map-starter,learning-map-types,line-diff,line-diff-algorithms,runtime-guards,sse-frame-reader}.ts
+    shared/modes/{registry,types,mode-ids,diagnose,guided-chat,quest}.ts
     worker/
-      {index,env,security,crypto,auth,rbac,idempotency,settings-store,credits,compaction,prompts,titles,audit,maintenance,cors,outbound-fetch,http-utils,git-export-guard,git-pack-push}.ts
+      {index,env,security,crypto,auth,rbac,d1-rows,idempotency,idempotency-stores,settings-store,credits,compaction,prompts,titles,audit,maintenance,cors,outbound-fetch,http-utils,git-export-guard,git-pack-codec,git-pack-push,git-pkt-line,recent-messages}.ts
+      auth/{admin-seed,cookies,oauth,session}.ts
       archive/archive-sink.ts                      # HTTP / Hyperdrive Postgres WAL archive sink
       observability/otlp-exporter.ts               # Multi-destination native fetch OTLP/JSON via waitUntil
       providers/
         auth/{provider,registry,discord,github,generic-oidc}.ts
-        ai/{openai-compat,sarvam-prism,bulbul}.ts
+        ai/{endpoint-url,openai-compat,openai-compat-chat,openai-compat-models,sarvam-prism,bulbul}.ts
         moderation/openai-moderation.ts
         doc-intel/{types,sarvam,azure}.ts
-      routes/{auth-routes,session-routes,workspace,admin}.ts
+      routes/
+        {auth-routes,session-routes,workspace,admin}.ts
+        workspace/{account,ai-credentials,doc-intel,doc-intel-helpers,doc-intel-poll,git-export,git-export-artifacts,git-export-db,hosted-credits,models,models-cache,sarvam-settings,thread-import,threads,threads-detail,tts,turn-credits,turn-pipeline,turn-preflight,turn-prepare,turns,workspace-helpers}.ts
+        admin/{admins,audit-debug,observability,prompts,settings-secrets}.ts
     client/
-      {main,App,api,routes,starters,minigame,workspace-state,tts-prefs,doc-intel-session}.ts(x)
+      {main,App}.tsx
+      {api,routes,starters,minigame,workspace-state,tts-prefs,doc-intel-languages,doc-intel-session,focus-management}.ts
+      styles.css
+      app/{AppHeader,AppFooter,RouteErrorBoundary}.tsx
+      app/{parsers,useAppSession,useWorkspaceLaunch}.ts
       components/
-        {BlueprintLanding,CircuitMiniGame,WorkspaceView,SettingsView,SplitDiffDemo,AdminConsole,LegalPages,SafeMarkdown,SafeMath}.tsx
+        {AdminConsole,AuthPopover,BlueprintLanding,CircuitMiniGame,CircuitMiniGamePanel,FormField,LegalPages,LiveAnnouncer,PanelHeader,SafeMarkdown,SafeMath,ScrollableRegion,SettingsView,SplitDiffDemo,StatusBanner,StreamingMarkdown,WorkspaceView}.tsx
+        {markdown-parser,math-parser,math-symbols,useAccessibleTabs}.ts
+        admin/*
+        markdown/*
+        settings/*
+        workspace/*
   tests/{fixtures/*,shared/*,worker/*,client/*}
 ```
 
@@ -156,6 +170,7 @@ npx wrangler d1 execute <DB_NAME> --local --file=migrations/0002_seed_config.sql
 npx wrangler d1 execute <DB_NAME> --local --file=migrations/0003_fts5_external_content_and_indexes.sql
 npx wrangler d1 execute <DB_NAME> --local --file=migrations/0004_doc_intel_jobs.sql
 npx wrangler d1 execute <DB_NAME> --local --file=migrations/0005_messages_uncompacted_partial_index.sql
+npx wrangler d1 execute <DB_NAME> --local --file=migrations/0006_audit_and_synced_flush_indexes.sql
 ```
 
 ### Automated Security Check
@@ -172,15 +187,15 @@ npx wrangler d1 execute <DB_NAME> --local --file=migrations/0005_messages_uncomp
 - [ ] Hosted `omni-moderation-latest` screens inputs only, respects opt-out policy, fails closed on outage.
 - [ ] Conditional flush never deletes unsynced rows or live config/identity/prompt tables.
 - [ ] Strict CSP, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Permissions-Policy`; Markdown/XML/JSON sanitized; zero `dangerouslySetInnerHTML`.
-- [ ] Text/doc extensions, binary/null-byte rejection, magic-byte validation (Slice 2), byte caps (`32 KB` turn, `64 KB` prompt, `256 KB` file, `5 MB` bundle, `10 MB` transient PDF/image), diff/export line caps, and path traversal enforced identically in TS & Python.
-- [ ] Subrequest budgets verified (turn `<= 14` with up to `3` active OTLP destinations, batched WAL sync, Cron Git delete cap `<= 20`, no unbounded polling loops); UI locks turn until action completes.
+- [ ] Text/doc extensions, binary/null-byte rejection, magic-byte validation (Slice 2), byte caps (`32 KB` turn, `64 KB` prompt, `256 KB` file, `5 MB` bundle, `21 MiB` multipart / `20 MB` Sarvam / `10 MB` Azure transient PDF/image), diff/export line caps, and path traversal enforced identically in TS & Python.
+- [ ] Subrequest budgets verified (turn `<= 14` with up to `3` active OTLP destinations, batched WAL sync, hourly Cron Git expiry cap `<= 20` D1 rows, no unbounded polling loops); UI locks turn until action completes.
 - [ ] Per-model compaction threshold tested for `32K`, `128K`, `1M`, unknown fallback, active-model execution, and prompt-send-only trigger after switching `1M -> 128K`.
 - [ ] Missing/expired D1 `app_settings` `credits.expires_at` or `credits.daily_limit_inr` fails closed (`402`).
 - [ ] `audit_logs` strictly scoped (`user` cannot view admin or other users' rows; `audit.user_log_enabled=false` returns `403`), redacted (`last4` only), `diff_json <= 2 KB`, and replicated in `WAL_REPLICATED_TABLES`.
 - [ ] Static pages bypass Worker; local dev/test servers bind `127.0.0.1` / `localhost`; `TODO(security)` notes preserved.
 
 ### Manual Verification
-1. Incognito: corner board mini-game, 3 starters, `/privacy`, `/terms`, `/llms.md`, `/robots.txt` load with zero `/api/*` calls.
+1. Incognito: corner board mini-game, 3 starters, `/privacy`, `/terms`, `/llms.md`, `/robots.txt`, `/sitemap.xml` load with zero `/api/*` calls.
 2. User login: create thread -> `<= 5`-word emoji-free title -> chat + graph + daily `% credits used` -> copy `Request ID` from response/banner -> moderation blocks flagged prompt & opt-out works -> compaction archive search -> JSON export/delete/import -> 24h Git export & re-export.
 3. Admin login: verify `requestId` lookup + OTLP trace correlation across configured destinations (including write-only `Authorization` replace/clear & `/test` probe); create/edit XML-tagged Markdown prompt -> inspect **split diff with hide-unchanged-lines** -> publish & rollback; edit a runtime setting live; toggle **`"View As User"`** -> confirm Admin Console & `/api/admin/*` blocked -> click `"Exit User View"`.
-4. WAL Postgres sync: verify writes arrive in Postgres ~5s later; stop local Postgres -> make writes -> restart Postgres -> confirm ordered catch-up & safe conditional flush (zero unsynced loss).
+4. WAL Postgres sync: verify writes arrive in Postgres on the 5-minute Cron trigger (`*/5 * * * *`); stop local Postgres -> make writes -> restart Postgres -> confirm ordered catch-up & safe conditional flush (zero unsynced loss).

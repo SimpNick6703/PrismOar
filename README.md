@@ -59,6 +59,7 @@ PrismOar brings structure to learning:
 - `/terms` - Terms of service
 - `/llms.md` - Public route and API summary for crawlers and LLMs
 - `/robots.txt` - Crawler access rules
+- `/sitemap.xml` - XML sitemap for public indexable routes
 - `/api/health` - Unauthenticated health check endpoint
 - `/auth/providers` - Active OAuth2 provider discovery (Discord and GitHub)
 - `/starters/outage-root-cause-lab.json`, `/starters/system-design-tradeoffs.json`, `/starters/auth-edge-security.json` - Curated starter bundles
