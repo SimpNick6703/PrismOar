@@ -117,7 +117,7 @@ textarea::placeholder {
 }
 
 a {
-  color: var(--accent);
+  color: var(--text-accent);
 }
 
 :is(
@@ -1935,6 +1935,16 @@ input[type="range"] {
   font-size: 0.88rem;
 }
 
+.panel-head.ws-git-panel-head {
+  background: transparent;
+  padding: 0;
+  border-bottom: 0;
+}
+
+.panel-head.ws-git-panel-head h2 {
+  white-space: normal;
+}
+
 .ws-git-panel-body {
   display: flex;
   flex-direction: column;
@@ -2205,7 +2215,7 @@ input[type="range"] {
 
 .footer-links a:hover,
 .footer-links a:focus-visible {
-  color: var(--accent);
+  color: var(--text-accent);
   text-decoration: underline;
   text-underline-offset: 2px;
 }

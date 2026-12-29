@@ -202,6 +202,18 @@ describe("WCAG 2.2 AA contrast tokens (dark and light themes)", () => {
         `${theme.name} .ws-seg-btn.active --accent vs composited --accent-soft`,
       ).toBeGreaterThanOrEqual(3.0);
     });
+
+    it(`meets SC 1.4.3 (>= 4.50:1) for --text-accent links across all surfaces in ${theme.name} theme`, () => {
+      const textAccent = requireToken(theme.tokens, "--text-accent");
+
+      for (const surfaceName of surfaceNames) {
+        const surface = requireToken(theme.tokens, surfaceName);
+        expect(
+          contrastRatio(textAccent, surface),
+          `${theme.name} --text-accent vs ${surfaceName}`,
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+    });
   }
 
   it("uses var(--border-control) for default SVG map node strokes and includes companion focus/heading/placeholder/seg rules", () => {
@@ -221,6 +233,10 @@ describe("WCAG 2.2 AA contrast tokens (dark and light themes)", () => {
     );
     expect(STYLES_CSS).toMatch(
       /\.ws-seg-btn\.active\s*\{[^}]*border-color:\s*var\(--accent\);[^}]*font-weight:\s*600;/,
+    );
+    expect(STYLES_CSS).toMatch(/(?:^|\n)a\s*\{[^}]*color:\s*var\(--text-accent\);/);
+    expect(STYLES_CSS).toMatch(
+      /\.footer-links a:hover,\s*\.footer-links a:focus-visible\s*\{[^}]*color:\s*var\(--text-accent\);/,
     );
   });
 });

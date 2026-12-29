@@ -1,6 +1,7 @@
 import { useState, type FormEvent, type ReactElement } from "react";
 import { formatLocalDateTime } from "../../../shared/format-time.js";
 import { FormField } from "../FormField.js";
+import { PanelHeader } from "../PanelHeader.js";
 import { StatusBanner } from "../StatusBanner.js";
 import type { GitSnapshotState } from "./git-export.js";
 
@@ -69,9 +70,10 @@ export function GitSnapshotPanel({
       className={`ws-git-panel${state.kind === "error" ? " is-error" : ""}`}
       aria-label="Git snapshot status"
     >
-      <div className="ws-git-panel-head">
-        <strong>
-          {state.kind === "prepared"
+      <PanelHeader
+        className="ws-git-panel-head"
+        title={
+          state.kind === "prepared"
             ? state.finalizedHeadSha !== null
               ? "Git Snapshot Ready to Clone"
               : "Git Snapshot Prepared"
@@ -79,8 +81,9 @@ export function GitSnapshotPanel({
               ? "NO_CHANGES_TO_EXPORT"
               : state.responseCode === "EXPORT_RATE_LIMITED"
                 ? "Git Snapshot Rate Limited (5-per-24h)"
-                : "Git Snapshot Error"}
-        </strong>
+                : "Git Snapshot Error"
+        }
+      >
         <button
           type="button"
           className="btn btn-sm"
@@ -89,7 +92,7 @@ export function GitSnapshotPanel({
         >
           Dismiss
         </button>
-      </div>
+      </PanelHeader>
 
       <StatusBanner
         message={panelStatusMessage}
