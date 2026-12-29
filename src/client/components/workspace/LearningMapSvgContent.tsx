@@ -4,14 +4,13 @@ import type {
   LearningNode,
 } from "../../../shared/learning-map.js";
 import {
-  MAP_NODE_HALF_H,
+  computeNodeBox,
   MAP_NODE_HALF_W,
-  MAP_NODE_HEIGHT,
+  MAP_NODE_LINE_HEIGHT,
   MAP_NODE_WIDTH,
   nodeStroke,
-  wrapNodeLabel,
   type Orientation,
-} from "./parsers.js";
+} from "./parsers-map-layout.js";
 
 export interface LearningMapSvgContentProps {
   readonly learningMap: LearningMapModel;
@@ -40,12 +39,25 @@ export interface EdgeLabelOffset {
   readonly dy: number;
 }
 
+export function statusTagForNode(node: Pick<LearningNode, "kind" | "status">): string {
+  if (node.kind === "detour") return "[detour]";
+  if (node.status === "covered") return "[done]";
+  if (node.status === "active") return "[active]";
+  return "[next]";
+}
+
 /**
  * Formats the accessible name for an interactive learning-map node using its
- * full untruncated label and kind.
+ * full untruncated label, kind, status, and optional brief summary.
  */
-export function describeMapNode(node: Pick<LearningNode, "label" | "kind">): string {
-  return `${node.label}, ${node.kind}`;
+export function describeMapNode(
+  node: Pick<LearningNode, "label" | "kind"> &
+    Partial<Pick<LearningNode, "fullLabel" | "summary" | "status">>,
+): string {
+  const full = node.fullLabel ?? node.label;
+  const tag = node.status !== undefined ? ` ${statusTagForNode({ kind: node.kind, status: node.status })}` : "";
+  const base = `${full}, ${node.kind}${tag}`;
+  return node.summary !== undefined && node.summary.length > 0 ? `${base}: ${node.summary}` : base;
 }
 
 /**
@@ -212,6 +224,8 @@ export const LearningMapSvgContent = memo(function LearningMapSvgContent({
         let y2: number;
         let d: string;
 
+        const srcHalfH = srcNode !== undefined ? computeNodeBox(srcNode).height / 2 : 28;
+        const dstHalfH = dstNode !== undefined ? computeNodeBox(dstNode).height / 2 : 28;
         if (useHorizontalPorts) {
           const goingRight = to.x >= from.x;
           x1 = goingRight ? from.x + MAP_NODE_HALF_W : from.x - MAP_NODE_HALF_W;
@@ -223,9 +237,9 @@ export const LearningMapSvgContent = memo(function LearningMapSvgContent({
         } else {
           const goingDown = to.y >= from.y;
           x1 = from.x;
-          y1 = goingDown ? from.y + MAP_NODE_HALF_H : from.y - MAP_NODE_HALF_H;
+          y1 = goingDown ? from.y + srcHalfH : from.y - srcHalfH;
           x2 = to.x;
-          y2 = goingDown ? to.y - MAP_NODE_HALF_H : to.y + MAP_NODE_HALF_H;
+          y2 = goingDown ? to.y - dstHalfH : to.y + dstHalfH;
           const cy = (y1 + y2) / 2;
           d = `M ${x1} ${y1} C ${x1} ${cy}, ${x2} ${cy}, ${x2} ${y2}`;
         }
@@ -292,11 +306,20 @@ export const LearningMapSvgContent = memo(function LearningMapSvgContent({
           return null;
         }
         const selected = node.id === selectedNodeId;
-        const wrapped = wrapNodeLabel(node.label);
-        const isTwoLine = wrapped.lines.length > 1;
+        const box = computeNodeBox(node);
+        const halfH = box.height / 2;
+        const totalTextH = box.lines.length * MAP_NODE_LINE_HEIGHT;
+        const firstLineY = pos.y - totalTextH / 2 + 2;
+        const captionY = pos.y + halfH - 9;
+        const fullTitle = node.fullLabel ?? node.label;
+        const statusTag = statusTagForNode(node);
         return (
           <g key={node.id} data-map-node="true" className="ws-map-node">
-            <title>{node.label}</title>
+            <title>
+              {node.summary !== undefined && node.summary.length > 0
+                ? `${fullTitle} — ${node.summary}`
+                : fullTitle}
+            </title>
             <rect
               role="button"
               tabIndex={0}
@@ -310,10 +333,10 @@ export const LearningMapSvgContent = memo(function LearningMapSvgContent({
                 }
               }}
               x={pos.x - MAP_NODE_HALF_W}
-              y={pos.y - MAP_NODE_HALF_H}
+              y={pos.y - halfH}
               width={MAP_NODE_WIDTH}
-              height={MAP_NODE_HEIGHT}
-              rx={node.kind === "start" || node.kind === "goal" ? MAP_NODE_HALF_H : 10}
+              height={box.height}
+              rx={node.kind === "start" || node.kind === "goal" ? halfH : 10}
               fill={
                 node.kind === "goal"
                   ? "var(--add-soft)"
@@ -329,14 +352,18 @@ export const LearningMapSvgContent = memo(function LearningMapSvgContent({
             <text
               aria-hidden="true"
               x={pos.x}
-              y={isTwoLine ? pos.y - 10 : pos.y - 2}
+              y={firstLineY}
               textAnchor="middle"
               fill="var(--text)"
               fontSize="10.5"
               fontWeight="600"
             >
-              {wrapped.lines.map((line, idx) => (
-                <tspan key={`${node.id}-ln-${idx}`} x={pos.x} dy={idx === 0 ? 0 : 12}>
+              {box.lines.map((line, idx) => (
+                <tspan
+                  key={`${node.id}-ln-${idx}`}
+                  x={pos.x}
+                  dy={idx === 0 ? 0 : MAP_NODE_LINE_HEIGHT}
+                >
                   {line}
                 </tspan>
               ))}
@@ -344,13 +371,13 @@ export const LearningMapSvgContent = memo(function LearningMapSvgContent({
             <text
               aria-hidden="true"
               x={pos.x}
-              y={isTwoLine ? pos.y + 18 : pos.y + 14}
+              y={captionY}
               textAnchor="middle"
               fill="var(--text-muted)"
               fontSize="8.5"
               fontFamily="monospace"
             >
-              {node.kind}
+              {statusTag} {node.kind}
             </text>
           </g>
         );

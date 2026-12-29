@@ -1,5 +1,6 @@
 import { memo, type ReactElement } from "react";
 import { formatLocalDateTime } from "../../../shared/format-time.js";
+import { isTokenLimitFinishReason } from "../../../shared/reasoning.js";
 import type { WorkspaceMessage } from "../../workspace-state.js";
 import { SafeMarkdown } from "../SafeMarkdown.js";
 import type { ThreadCompactionSummary } from "./parsers.js";
@@ -59,6 +60,8 @@ export interface MessageListProps {
   readonly ttsStatus: TtsStatus;
   readonly ttsErrorMessage: string | null;
   readonly onToggleSpeak: (messageId: string, text: string) => Promise<void>;
+  readonly onContinueReply?: (() => void) | undefined;
+  readonly sending?: boolean | undefined;
   readonly compaction?: ThreadCompactionSummary | null | undefined;
   readonly hasMoreMessages?: boolean | undefined;
   readonly loadingEarlier?: boolean | undefined;
@@ -74,6 +77,8 @@ export const MessageList = memo(function MessageList({
   ttsStatus,
   ttsErrorMessage,
   onToggleSpeak,
+  onContinueReply,
+  sending = false,
   compaction = null,
   hasMoreMessages = false,
   loadingEarlier = false,
@@ -157,11 +162,42 @@ export const MessageList = memo(function MessageList({
             </div>
             {msg.role === "assistant" ? (
               msg.text.length === 0 ? (
-                <div className="starter-meta" aria-hidden="true">
-                  Streaming response...
-                </div>
+                isTokenLimitFinishReason(msg.finishReason) ? (
+                  <div className="ws-finish-notice" role="status">
+                    <span>
+                      The model used its entire output token budget on reasoning before emitting
+                      visible text. Lower Reasoning Effort, narrow the prompt, or switch models.
+                    </span>
+                  </div>
+                ) : (
+                  <div className="starter-meta" aria-hidden="true">
+                    Streaming response...
+                  </div>
+                )
               ) : (
-                <SafeMarkdown text={msg.text} />
+                <>
+                  <SafeMarkdown text={msg.text} />
+                  {isTokenLimitFinishReason(msg.finishReason) && (
+                    <div className="ws-finish-notice" role="status">
+                      <span>Stopped at the model output token limit (partial reply shown).</span>
+                      {onContinueReply !== undefined && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={sending}
+                          onClick={onContinueReply}
+                        >
+                          Continue
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {msg.finishReason === "content_filter" && (
+                    <div className="ws-finish-notice" role="status">
+                      <span>Generation stopped due to the provider content filter.</span>
+                    </div>
+                  )}
+                </>
               )
             ) : (
               <div>{msg.text}</div>

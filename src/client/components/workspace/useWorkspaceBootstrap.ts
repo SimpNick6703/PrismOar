@@ -8,6 +8,10 @@ import {
 } from "react";
 import type { CartridgeBundle } from "../../../shared/cartridge-schema.js";
 import type { DocIntelProviderId } from "../../../shared/doc-intel.js";
+import {
+  normalizeReasoningEffortForModel,
+  type ReasoningEffort,
+} from "../../../shared/reasoning.js";
 import { apiFetch } from "../../api.js";
 import {
   formatSubmitError,
@@ -17,6 +21,7 @@ import {
   type WorkspaceModelItem,
 } from "../../workspace-state.js";
 import {
+  LAST_EFFORT_STORAGE_KEY,
   LAST_MODEL_STORAGE_KEY,
   parseCreditsSummary,
   parseModelsResponse,
@@ -116,6 +121,8 @@ export interface UseWorkspaceBootstrapResult {
   readonly models: readonly WorkspaceModelItem[];
   readonly selectedModel: string;
   readonly setSelectedModel: (next: string) => void;
+  readonly reasoningEffort: ReasoningEffort;
+  readonly setReasoningEffort: (next: ReasoningEffort) => void;
   readonly credits: CreditsSummary | null;
   readonly setCredits: (next: CreditsSummary | null) => void;
   readonly docIntelProvider: DocIntelProviderId;
@@ -151,8 +158,29 @@ export function useWorkspaceBootstrap({
       return "sarvam-105b";
     }
   });
+  const [reasoningEffort, setReasoningEffortState] = useState<ReasoningEffort>(() => {
+    try {
+      const savedModel = window.localStorage.getItem(LAST_MODEL_STORAGE_KEY) ?? "sarvam-105b";
+      const savedEffort = window.localStorage.getItem(LAST_EFFORT_STORAGE_KEY);
+      return normalizeReasoningEffortForModel(savedModel, savedEffort);
+    } catch {
+      return "default";
+    }
+  });
   const selectedModelRef = useRef<string>(selectedModel);
   selectedModelRef.current = selectedModel;
+  const setReasoningEffort = (next: ReasoningEffort): void => {
+    const normalized = normalizeReasoningEffortForModel(selectedModelRef.current, next);
+    setReasoningEffortState(normalized);
+    try {
+      window.localStorage.setItem(LAST_EFFORT_STORAGE_KEY, normalized);
+    } catch {
+      // Ignore storage errors.
+    }
+  };
+  useEffect(() => {
+    setReasoningEffortState((prev) => normalizeReasoningEffortForModel(selectedModel, prev));
+  }, [selectedModel]);
   const workspacePrefetchRef = useRef(workspacePrefetch);
   workspacePrefetchRef.current = workspacePrefetch;
 
@@ -290,6 +318,8 @@ export function useWorkspaceBootstrap({
     models,
     selectedModel,
     setSelectedModel,
+    reasoningEffort,
+    setReasoningEffort,
     credits,
     setCredits,
     docIntelProvider,

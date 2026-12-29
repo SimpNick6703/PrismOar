@@ -13,6 +13,7 @@ import {
 import { FormField } from "./FormField.js";
 import { PanelHeader } from "./PanelHeader.js";
 import type { CreditsData } from "./settings/parsers.js";
+import { OtlpDestinationCard } from "./settings/OtlpDestinationCard.js";
 import { SpeechPreferencesPanel } from "./settings/SpeechPreferencesPanel.js";
 import { useSettingsData } from "./settings/useSettingsData.js";
 
@@ -363,6 +364,8 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
         </div>
 
         <SpeechPreferencesPanel ttsPrefs={ttsPrefs} onUpdateTtsPrefs={updateTtsPrefs} />
+
+        <OtlpDestinationCard onStatus={setStatusMsg} />
 
         <div
           ref={connectedAccountsFallbackRef}
