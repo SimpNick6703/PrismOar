@@ -1,7 +1,7 @@
 # PrismOar — Product and System Design
 
 **Status:** Draft  
-**Last Updated:** 2026-12-28  
+**Last Updated:** 2026-12-30  
 **Project Name:** PrismOar (`prismoar.simpnick6703.dpdns.org`)  
 **Core Focus:** Modular Skill-Learning Chat, Decision-Graph Engine, Hot-Swappable Admin Console & WAL-Synced Persistence
 
@@ -10,7 +10,7 @@
 ## 1. Product Thesis
 
 PrismOar pairs **normal conversational skill-learning** with an **interactive decision-graph workspace**, designed from day one to be **modular, hot-swappable, observable, and easy to debug**:
-* **Learners (`user` role)** start from free-form input, 3–5 personalized suggestions, or 3 curated developer/system-designer starters. `Sarvam Prism` routes calibrated decisions (`noul`, `choice`, `score`); any model from `<BASE_URL>/models` handles conversation; `Bulbul` delivers click-to-play audio.
+* **Learners (`user` role)** start from free-form input, 3–5 personalized suggestions, or 3 curated developer/system-designer starters. The workspace defaults to **`TD` (left map)** with drag/keyboard-resizable panes, full wrapped node labels with `[done]`/`[active]`/`[next]`/`[detour]` tags and a selected-node inspector bar, `Sarvam Prism` calibrated routing (`noul`, `choice`, `score`), any model from `<BASE_URL>/models` with model-aware `max_tokens` + `Reasoning Effort` controls and partial-output `Continue`, optional `1` custom user-owned OTLP destination in Settings, and `Bulbul` click-to-play audio.
 * **Operators (`admin` role)** control nearly everything live from an Admin Console (no redeploy needed): D1-stored Markdown prompts with XML-like role tags & GitHub-style split diffs, encrypted provider API keys & OAuth settings, runtime limits/retention/flush windows, Postgres WAL sync status, hot-pluggable **multi-destination OTLP exporters** (write-only encrypted `Authorization`), and **`requestId`-indexed debug logs** linked directly to OTLP trace IDs.
 * **Admins can toggle `"View As User"`** (enforced server-side, not hidden UI alone) to verify the exact learner experience and catch permission or UX bugs.
 * **Cloudflare D1** is the hot primary DB, replicating changes in WAL-outbox style via a 5-minute Cron trigger (`*/5 * * * *`, automatic outage catch-up) to a **hosted Postgres** archive before conditionally flushing old **already-synced** rows.
@@ -202,7 +202,7 @@ Bootstrap secrets live in [`.env.example`](../.env.example); runtime knobs (`cre
 1. **Abuse Guardrail Caps:** Defaults of `500` lines/diff, `2,000` lines/export, and `5` Git exports/user/24h (configurable via `EXPORT_MAX_DIFF_LINES`, `EXPORT_MAX_TOTAL_LINES`, `GIT_EXPORT_MAX_PER_DAY`, and `app_settings`).
 2. **Initial Admin Bootstrap:** Set `INITIAL_ADMIN_IDENTITIES` as comma-separated `<provider>:<provider_user_id>` entries (for example, `discord:<id>`) in `.env` or Worker secrets.
 3. **Postgres Archive Sync Mode:** Toggle `postgres_sync.mode` (`disabled` | `http` | `hyperdrive`) inside the Admin Console. `hyperdrive` requires the five `POSTGRES_DB_*` connection fields bound as `env.HYPERDRIVE`; `http` uses `POSTGRES_SYNC_URL` and `POSTGRES_SYNC_AUTH_TOKEN`.
-4. **Credits & Multi-Destination OTLP:** Seeded `credits.daily_limit_inr` (`100`) and `credits.expires_at` (`2026-12-31T23:59:00+05:30`) live in `app_settings`; OTLP observability destinations (Langfuse, Grafana Cloud, Honeycomb, Axiom, or any OTLP/HTTP JSON collector) are managed in Admin Console -> Observability with write-only encrypted `Authorization` values in `encrypted_secrets` (`otlp.<id>.authorization`).
+4. **Credits & Multi-Destination OTLP:** Seeded `credits.daily_limit_inr` (`100`) and `credits.expires_at` (`2026-12-31T23:59:00+05:30`) live in `app_settings`; platform OTLP observability destinations (Langfuse, Grafana Cloud, Honeycomb, Axiom, or any OTLP/HTTP JSON collector) are managed in Admin Console -> Observability (`otlp.<id>.authorization`), and signed-in users may configure up to `1` optional personal OTLP destination in Settings -> Custom OTLP (`otlp_destination_owners`, `otlp.user.<userId>.authorization`, strictly write-only and receiving redacted turn metadata spans only).
 
 ---
 

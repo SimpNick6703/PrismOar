@@ -16,7 +16,7 @@ export function LegalPages({ kind }: LegalPageProps): ReactElement {
   if (kind === "privacy") {
     return (
       <article className="legal-card">
-        <span className="eyebrow">Static Policy · Effective 2026-12-26</span>
+        <span className="eyebrow">Static Policy · Effective 2026-12-30</span>
         <h1>Privacy Policy</h1>
         <p>
           PrismOar minimizes stored data and separates operational history from exported
@@ -41,18 +41,28 @@ export function LegalPages({ kind }: LegalPageProps): ReactElement {
             endpoint; users can opt out in settings.
           </li>
         </ul>
-        <h2>Document Intelligence, Speech &amp; Browser Storage</h2>
+        <h2>Document Intelligence, Speech, Custom OTLP &amp; Browser Storage</h2>
         <ul>
           <li>
             Document Intelligence uploads (PDF, PNG, and JPEG) are forwarded transiently to Sarvam
-            Document AI (up to 20 MB) or a user-provided Azure Document Intelligence endpoint (up
-            to 10 MB) for text extraction. Per-tab Azure BYOK endpoint and API key values live only
-            in browser sessionStorage and clear on tab close.
+            Document AI (up to 20 MB; PDFs longer than 20 pages are trimmed client-side to pages
+            1-20 before upload) or a user-provided Azure Document Intelligence endpoint (up to 10 MB)
+            for text extraction. Extracted text is attached to a chat turn only when you choose
+            Attach to Chat (up to 64,000 characters). Per-tab Azure BYOK endpoint and API key values
+            live only in browser sessionStorage and clear on tab close.
+          </li>
+          <li>
+            Users may optionally configure one personal HTTPS OTLP observability destination in
+            Settings. When enabled, redacted turn-level metadata spans (no prompt or reply text)
+            are exported to that endpoint; any authorization header is stored write-only with
+            AES-256-GCM encryption in D1.
           </li>
           <li>
             Bulbul TTS speech synthesis (POST /api/tts) forwards up to 2,000 characters of
             assistant text per request to Sarvam TTS. Voice, language, reading mode, and pace
-            preferences are saved locally in browser localStorage under prismoar.ttsPrefs.
+            preferences are saved locally in browser localStorage under prismoar.ttsPrefs;
+            workspace map orientation and pane sizes are saved under prismoar.mapOrientation and
+            prismoar.paneSizes.
           </li>
         </ul>
         <h2>Retention &amp; Audit Logs</h2>

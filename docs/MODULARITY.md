@@ -1,7 +1,7 @@
 # PrismOar — Modularity & Plug-and-Play Extension Guide
 
 **Status:** Draft  
-**Last Updated:** 2026-12-25  
+**Last Updated:** 2026-12-30  
 **Companion Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [DESIGN.md](DESIGN.md) · [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)
 
 This document defines **every swappable boundary** in PrismOar, how modules register themselves, and the exact steps to plug in a new provider without rewriting core routing or UI code.
@@ -19,12 +19,12 @@ We isolate **only genuine external or evolving boundaries** behind narrow, stric
 | **Chat / Model Discovery** | `ChatProvider` | `OpenAiCompatChatProvider` | Any OpenAI-compatible gateway or provider |
 | **Input Moderation** | `ModerationProvider` | `OpenAiModerationProvider` | Any `/moderations`-compatible service or no-op stub |
 | **Text-to-Speech** | `TtsProvider` | `BulbulTtsProvider` | Other REST TTS providers or disabled stub |
-| **Document Intelligence (Slice 2)** | `DocumentIngestAdapter` | `SarvamDocAiAdapter`, `AzureFoundryDocIntelAdapter` (BYOK: endpoint + key) | Local text extractor or future OCR vendors |
+| **Document Intelligence (Slice 2)** | `DocumentIngestAdapter` | `SarvamDocAiAdapter` (with lazy `pdf-lib` first-20-page PDF trim), `AzureFoundryDocIntelAdapter` (BYOK: endpoint + key) | Local text extractor or future OCR vendors |
 | **Transcript Search** | `TranscriptSearchProvider` | `Fts5SearchProvider` (BM25) | `LikeSearchProvider` fallback, future `HybridVectorSearchProvider` |
 | **Thread Titling** | `ThreadTitleGenerator` | `PromptedTitleGenerator` | Deterministic heuristic-only title generator |
 | **Compaction** | `ConversationCompactor` | `PromptedCompactor` | Sliding-window fallback compactor |
 | **Prompt Storage** | `PromptStore` | `D1PromptStore` | In-memory fixture store (tests), SQLite mirror |
-| **Observability / Tracing** | `TraceExporter` | `OtlpMultiExporter` (D1 `otlp_destinations`) | Any OTLP/HTTP JSON backend (Langfuse, Grafana, Honeycomb, Axiom) or no-op stub |
+| **Observability / Tracing** | `TraceExporter` | `OtlpMultiExporter` (D1 `otlp_destinations` + `otlp_destination_owners`, `emitTurnTrace`) | Any OTLP/HTTP JSON backend (Langfuse, Grafana, Honeycomb, Axiom) or no-op stub |
 | **Git / Document Export** | `ExportAdapter` | `ArtifactsGitExportAdapter` | Markdown ZIP bundle, GitHub export |
 | **Archive Replication** | `ArchiveSink` | `PostgresHttpSink` / `HyperdrivePgSink` | Disabled/local stub, custom HTTPS archive sink |
 | **Credit / Quota Policy** | `CreditLedger` | `DailyInrCreditLedger` | Request-count ledger, unlimited self-host mode |
