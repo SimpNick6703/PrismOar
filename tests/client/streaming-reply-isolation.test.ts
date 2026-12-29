@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { ChatComposer } from "../../src/client/components/workspace/ChatComposer.js";
-import { ChatPane, StreamingReplyBubble } from "../../src/client/components/workspace/ChatPane.js";
+import { ChatPane, StreamingReplyBubble, StreamingReplySubscriber } from "../../src/client/components/workspace/ChatPane.js";
 import { LearningMapCanvas } from "../../src/client/components/workspace/LearningMapCanvas.js";
 import { LearningMapSvgContent } from "../../src/client/components/workspace/LearningMapSvgContent.js";
 import { MessageList } from "../../src/client/components/workspace/MessageList.js";
@@ -12,8 +12,10 @@ import type {
   StreamTurnResult,
 } from "../../src/client/components/workspace/turn-stream.js";
 import {
+  createStreamingReplyStore,
   createTurnSubmissionController,
   type StreamingReply,
+  type StreamingReplyStore,
   type TurnSubmissionControllerDeps,
 } from "../../src/client/components/workspace/useTurnSubmission.js";
 import type { WorkspaceMessage } from "../../src/client/workspace-state.js";
@@ -532,6 +534,7 @@ describe("ChatPane isolated StreamingReplyBubble and memo boundaries", () => {
     expect((ChatComposer as unknown as { readonly $$typeof?: symbol }).$$typeof).toBe(memoSymbol);
     expect((MessageList as unknown as { readonly $$typeof?: symbol }).$$typeof).toBe(memoSymbol);
     expect((StreamingReplyBubble as unknown as { readonly $$typeof?: symbol }).$$typeof).toBe(memoSymbol);
+    expect((StreamingReplySubscriber as unknown as { readonly $$typeof?: symbol }).$$typeof).toBe(memoSymbol);
   });
 
   it("keeps WorkspaceView buildLearningMap, computeMapLayout, LearningMapCanvas props, ChatComposer props, and MessageList props completely stable across streamingReply frames", async () => {
@@ -544,7 +547,7 @@ describe("ChatPane isolated StreamingReplyBubble and memo boundaries", () => {
     let memoIdx = 0;
     let callbackIdx = 0;
 
-    let currentStreamingReply: StreamingReply | null = null;
+    const streamingReplyStore = createStreamingReplyStore();
     const stableSubmit = async (): Promise<boolean> => true;
     const stableReset = (): void => {};
     const stableNoopAsync = async (): Promise<void> => {};
@@ -638,30 +641,33 @@ describe("ChatPane isolated StreamingReplyBubble and memo boundaries", () => {
 
     const sendingSet = new Set<string>(["__pending_thread__"]);
     vi.doMock("../../src/client/components/workspace/useThreadActions.js", () => ({
-      useThreadActions: () => ({
-        sending: currentStreamingReply !== null,
-        sendingThreadIds: currentStreamingReply !== null ? sendingSet : new Set<string>(),
-        streamingReply: currentStreamingReply,
-        streamingMessageId: currentStreamingReply?.id ?? null,
-        streamStatusMessage: currentStreamingReply !== null ? "Assistant is responding" : null,
-        renaming: false,
-        renameError: null,
-        deletingThread: false,
-        deleteThreadError: null,
-        importing: false,
-        searchNote: null,
-        activeCompaction: null,
-        hasMoreMessages: false,
-        loadingEarlier: false,
-        resetThreadLocalState: stableReset,
-        handleOpenThread: stableNoopAsync,
-        handleLoadEarlierMessages: stableNoopAsync,
-        handleSubmitMessage: stableSubmit,
-        handleSearchTranscript: stableNoopAsync,
-        handleRenameThread: stableNoopBool,
-        handleDeleteThread: stableNoopBool,
-        handleImportJsonFile: stableNoopAsync,
-      }),
+      useThreadActions: () => {
+        const current = streamingReplyStore.getSnapshot();
+        return {
+          sending: current !== null,
+          sendingThreadIds: current !== null ? sendingSet : new Set<string>(),
+          streamingReplyStore,
+          streamingMessageId: current?.id ?? null,
+          streamStatusMessage: current !== null ? "Assistant is responding" : null,
+          renaming: false,
+          renameError: null,
+          deletingThread: false,
+          deleteThreadError: null,
+          importing: false,
+          searchNote: null,
+          activeCompaction: null,
+          hasMoreMessages: false,
+          loadingEarlier: false,
+          resetThreadLocalState: stableReset,
+          handleOpenThread: stableNoopAsync,
+          handleLoadEarlierMessages: stableNoopAsync,
+          handleSubmitMessage: stableSubmit,
+          handleSearchTranscript: stableNoopAsync,
+          handleRenameThread: stableNoopBool,
+          handleDeleteThread: stableNoopBool,
+          handleImportJsonFile: stableNoopAsync,
+        };
+      },
     }));
 
     try {
@@ -721,13 +727,13 @@ describe("ChatPane isolated StreamingReplyBubble and memo boundaries", () => {
       expect(canvas0).not.toBeNull();
       expect(chat0).not.toBeNull();
 
-      // Simulate 50 animation-frame streamingReply updates.
+      // Simulate 50 animation-frame streamingReply updates through the external store.
       for (let frame = 1; frame <= 50; frame += 1) {
-        currentStreamingReply = {
+        streamingReplyStore.set({
           id: "srv_a_stream",
           text: `Streamed content chunk ${frame}`,
           createdAtMs: 1_700_000_000_000,
-        };
+        });
         const treeFrame = renderWorkspace();
         const canvasFrame = findEl(treeFrame, (el) => el.type === FreshCanvas);
         const chatFrame = findEl(treeFrame, (el) => el.type === FreshChatPane);
@@ -737,12 +743,13 @@ describe("ChatPane isolated StreamingReplyBubble and memo boundaries", () => {
         expect(canvasFrame?.props?.nodeCoords).toBe(canvas0?.props?.nodeCoords);
         expect(canvasFrame?.props?.onSelectNode).toBe(canvas0?.props?.onSelectNode);
 
-        // ChatPane receives updated streamingReply while committed messages and onSubmitMessage stay stable.
+        // ChatPane receives the stable streamingReplyStore while committed messages stay stable.
         expect(chatFrame?.props?.messages).toBe(chat0?.props?.messages);
         expect(chatFrame?.props?.onSubmitMessage).toBe(chat0?.props?.onSubmitMessage);
-        expect((chatFrame?.props?.streamingReply as StreamingReply | null)?.text).toBe(
-          `Streamed content chunk ${frame}`,
-        );
+        expect(chatFrame?.props?.streamingReplyStore).toBe(streamingReplyStore);
+        expect(
+          (chatFrame?.props?.streamingReplyStore as StreamingReplyStore).getSnapshot()?.text,
+        ).toBe(`Streamed content chunk ${frame}`);
       }
 
       // Zero additional buildLearningMap or computeMapLayout calls during all 50 streaming frames.

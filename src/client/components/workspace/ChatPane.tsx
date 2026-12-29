@@ -4,6 +4,7 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactElement,
   type RefObject,
 } from "react";
@@ -13,8 +14,8 @@ import type { WorkspaceMessage } from "../../workspace-state.js";
 import { getTtsPreferences } from "../../tts-prefs.js";
 import { LiveAnnouncer } from "../LiveAnnouncer.js";
 import { PanelHeader } from "../PanelHeader.js";
-import { SafeMarkdown } from "../SafeMarkdown.js";
 import { ScrollableRegion } from "../ScrollableRegion.js";
+import { StreamingMarkdown } from "../StreamingMarkdown.js";
 import { ChatComposer } from "./ChatComposer.js";
 import {
   computeVisibleMessageWindow,
@@ -24,6 +25,7 @@ import {
   type MessageWindow,
 } from "./MessageList.js";
 import type { PrefillRequest, ThreadCompactionSummary } from "./parsers.js";
+import type { StreamingReplyStore } from "./streaming-reply-store.js";
 import { useTtsPlayer } from "./useTtsPlayer.js";
 import type { StreamingReply } from "./useTurnSubmission.js";
 
@@ -72,10 +74,22 @@ export const StreamingReplyBubble = memo(function StreamingReplyBubble({
           Streaming response...
         </div>
       ) : (
-        <SafeMarkdown text={reply.text} />
+        <StreamingMarkdown replyId={reply.id} text={reply.text} />
       )}
     </div>
   );
+});
+
+export const StreamingReplySubscriber = memo(function StreamingReplySubscriber({
+  store,
+}: {
+  readonly store: StreamingReplyStore;
+}): ReactElement | null {
+  const reply = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  if (reply === null) {
+    return null;
+  }
+  return <StreamingReplyBubble reply={reply} />;
 });
 
 export interface ChatPaneProps {
@@ -86,7 +100,8 @@ export interface ChatPaneProps {
   readonly onSignInClick?: (() => void) | undefined;
   readonly messages: readonly WorkspaceMessage[];
   readonly sending: boolean;
-  readonly streamingReply?: StreamingReply | null;
+  readonly streamingReplyStore?: StreamingReplyStore | null | undefined;
+  readonly streamingReply?: StreamingReply | null | undefined;
   readonly streamingMessageId?: string | null;
   readonly streamStatusMessage?: string | null;
   readonly prefillRequest: PrefillRequest | null;
@@ -107,6 +122,7 @@ export function ChatPane({
   onSignInClick,
   messages,
   sending,
+  streamingReplyStore = null,
   streamingReply = null,
   streamingMessageId = null,
   streamStatusMessage = null,
@@ -285,7 +301,11 @@ export function ChatPane({
             visibleCount={visibleCount}
             onRevealEarlierLocal={handleRevealEarlierLocal}
           />
-          {streamingReply !== null && <StreamingReplyBubble reply={streamingReply} />}
+          {streamingReplyStore !== null ? (
+            <StreamingReplySubscriber store={streamingReplyStore} />
+          ) : (
+            streamingReply !== null && <StreamingReplyBubble reply={streamingReply} />
+          )}
         </ScrollableRegion>
         <ChatComposer
           sending={sending}

@@ -20,7 +20,7 @@ import {
 import {
   PENDING_THREAD_LOCK_KEY,
   useTurnSubmission,
-  type StreamingReply,
+  type StreamingReplyStore,
 } from "./useTurnSubmission.js";
 import type { WorkspacePrefetch } from "./workspace-prefetch.js";
 
@@ -61,7 +61,7 @@ export interface UseThreadActionsParams {
 export interface UseThreadActionsResult {
   readonly sending: boolean;
   readonly sendingThreadIds: ReadonlySet<string>;
-  readonly streamingReply: StreamingReply | null;
+  readonly streamingReplyStore: StreamingReplyStore;
   readonly streamingMessageId: string | null;
   readonly streamStatusMessage: string | null;
   readonly renaming: boolean;
@@ -223,7 +223,7 @@ export function useThreadActions(params: UseThreadActionsParams): UseThreadActio
   return {
     sending,
     sendingThreadIds: turn.sendingThreadIds,
-    streamingReply: turn.streamingReply,
+    streamingReplyStore: turn.streamingReplyStore,
     streamingMessageId: turn.streamingMessageId,
     streamStatusMessage: turn.streamStatusMessage,
     renaming,
