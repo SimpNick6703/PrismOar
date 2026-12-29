@@ -1,8 +1,12 @@
 import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope } from "../../../shared/api-envelope.js";
-import { asTrimmedString } from "../../../shared/runtime-guards.js";
-import { writeAuditLog } from "../../audit.js";
+import { asTrimmedString, parseRecord, parseString } from "../../../shared/runtime-guards.js";
+import {
+  buildAuditLogStatement,
+  buildConditionalAuditLogStatement,
+} from "../../audit.js";
 import { decryptWithAad, encryptWithAad } from "../../crypto.js";
+import { readBatchRows } from "../../d1-rows.js";
 import type { AppEnv } from "../../env.js";
 import {
   isReservedOutboundHeader,
@@ -16,6 +20,44 @@ import {
 import { buildOtlpTracePayload, exportToDestinations } from "../../observability/otlp-exporter.js";
 import { assertSafeHttpsUrl } from "../../security.js";
 import { maskSecretHint } from "../../settings-store.js";
+
+interface OtlpDestinationTestRow {
+  readonly id: string;
+  readonly endpoint_url: string;
+  readonly auth_header_name: string;
+}
+
+interface EncryptedSecretRow {
+  readonly ciphertext: string;
+  readonly iv: string;
+}
+
+function parseOtlpDestinationTestRow(value: unknown): OtlpDestinationTestRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const endpointUrl = parseString(rec["endpoint_url"]);
+  const authHeaderName = parseString(rec["auth_header_name"]);
+  if (id === null || endpointUrl === null || authHeaderName === null) {
+    return null;
+  }
+  return {
+    id,
+    endpoint_url: endpointUrl,
+    auth_header_name: authHeaderName,
+  };
+}
+
+function parseEncryptedSecretRow(value: unknown): EncryptedSecretRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const ciphertext = parseString(rec["ciphertext"]);
+  const iv = parseString(rec["iv"]);
+  if (ciphertext === null || iv === null) {
+    return null;
+  }
+  return { ciphertext, iv };
+}
 
 /**
  * Registers Admin Console OTLP observability destination routes.
@@ -142,28 +184,14 @@ export function registerAdminObservabilityRoutes(
     }
     const id = `otlp_${crypto.randomUUID()}`;
     const now = Date.now();
-    await auth.db
+    const insertDestinationStmt = auth.db
       .prepare(
         `INSERT INTO otlp_destinations (id, name, enabled, endpoint_url, auth_header_name, headers_json, resource_attrs_json, updated_by, updated_at, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, '{}', '{}', ?6, ?7, ?8)`,
       )
-      .bind(id, name, enabled, endpointUrl, authHeaderName, auth.session.userId, now, now)
-      .run();
+      .bind(id, name, enabled, endpointUrl, authHeaderName, auth.session.userId, now, now);
 
-    let hasAuth = false;
-    if (authorization.length > 0 && encryptionKey.length > 0) {
-      const secretKey = `otlp.${id}.authorization`;
-      const encrypted = await encryptWithAad(authorization, encryptionKey, secretKey);
-      await auth.db
-        .prepare(
-          `INSERT INTO encrypted_secrets (key, ciphertext, iv, key_version, last4, updated_by, updated_at)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
-        )
-        .bind(secretKey, encrypted.ciphertext, encrypted.iv, c.env.CREDENTIAL_KEY_VERSION ?? "v1", maskSecretHint(authorization), auth.session.userId, now)
-        .run();
-      hasAuth = true;
-    }
-    await writeAuditLog(auth.db, {
+    const auditStmt = buildAuditLogStatement(auth.db, {
       scope: "admin",
       actorUserId: auth.session.userId,
       actorRole: "admin",
@@ -175,6 +203,30 @@ export function registerAdminObservabilityRoutes(
       requestId,
       nowMs: now,
     });
+
+    let hasAuth = false;
+    if (authorization.length > 0 && encryptionKey.length > 0) {
+      const secretKey = `otlp.${id}.authorization`;
+      const encrypted = await encryptWithAad(authorization, encryptionKey, secretKey);
+      const insertSecretStmt = auth.db
+        .prepare(
+          `INSERT INTO encrypted_secrets (key, ciphertext, iv, key_version, last4, updated_by, updated_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
+        )
+        .bind(
+          secretKey,
+          encrypted.ciphertext,
+          encrypted.iv,
+          c.env.CREDENTIAL_KEY_VERSION ?? "v1",
+          maskSecretHint(authorization),
+          auth.session.userId,
+          now,
+        );
+      await auth.db.batch([insertDestinationStmt, insertSecretStmt, auditStmt]);
+      hasAuth = true;
+    } else {
+      await auth.db.batch([insertDestinationStmt, auditStmt]);
+    }
     return jsonResponse(
       requestId,
       okEnvelope({
@@ -197,10 +249,18 @@ export function registerAdminObservabilityRoutes(
       return csrfErr;
     }
     const id = c.req.param("id") ?? "";
-    const dest = await auth.db
-      .prepare(`SELECT id, endpoint_url, auth_header_name FROM otlp_destinations WHERE id = ?1`)
-      .bind(id)
-      .first<{ id: string; endpoint_url: string; auth_header_name: string }>();
+    const secretKey = `otlp.${id}.authorization`;
+    const [destRes, secretRes] = await auth.db.batch([
+      auth.db
+        .prepare(
+          `SELECT id, endpoint_url, auth_header_name FROM otlp_destinations WHERE id = ?1 LIMIT 1`,
+        )
+        .bind(id),
+      auth.db
+        .prepare(`SELECT ciphertext, iv FROM encrypted_secrets WHERE key = ?1 LIMIT 1`)
+        .bind(secretKey),
+    ]);
+    const dest = readBatchRows(destRes, parseOtlpDestinationTestRow)[0] ?? null;
     if (dest === null) {
       return jsonResponse<null>(
         requestId,
@@ -213,15 +273,39 @@ export function registerAdminObservabilityRoutes(
         }),
       );
     }
+    const row = readBatchRows(secretRes, parseEncryptedSecretRow)[0] ?? null;
     let authHeaderValue: string | undefined;
-    if (c.env.CREDENTIAL_ENCRYPTION_KEY !== undefined) {
-      const secretKey = `otlp.${id}.authorization`;
-      const row = await auth.db
-        .prepare(`SELECT ciphertext, iv FROM encrypted_secrets WHERE key = ?1`)
-        .bind(secretKey)
-        .first<{ ciphertext: string; iv: string }>();
-      if (row !== null) {
-        authHeaderValue = await decryptWithAad(row, c.env.CREDENTIAL_ENCRYPTION_KEY, secretKey);
+    if (row !== null) {
+      const encryptionKey = c.env.CREDENTIAL_ENCRYPTION_KEY ?? "";
+      if (encryptionKey.length === 0) {
+        return jsonResponse(
+          requestId,
+          okEnvelope({
+            requestId,
+            data: {
+              destinationId: id,
+              ok: false,
+              error: "CREDENTIAL_ENCRYPTION_KEY is not configured for this destination's stored secret.",
+            },
+            message: "Test span failed.",
+          }),
+        );
+      }
+      try {
+        authHeaderValue = await decryptWithAad(row, encryptionKey, secretKey);
+      } catch {
+        return jsonResponse(
+          requestId,
+          okEnvelope({
+            requestId,
+            data: {
+              destinationId: id,
+              ok: false,
+              error: "Stored OTLP authorization secret could not be decrypted. Re-save destination credentials.",
+            },
+            message: "Test span failed.",
+          }),
+        );
       }
     }
     const nowNano = `${Date.now()}000000`;
@@ -260,21 +344,33 @@ export function registerAdminObservabilityRoutes(
       return csrfErr;
     }
     const id = c.req.param("id") ?? "";
-    await auth.db.batch([
+    const [deleteDestRes] = await auth.db.batch([
       auth.db.prepare(`DELETE FROM otlp_destinations WHERE id = ?1`).bind(id),
+      buildConditionalAuditLogStatement(auth.db, {
+        scope: "admin",
+        actorUserId: auth.session.userId,
+        actorRole: "admin",
+        actorDisplay: auth.session.displayName,
+        action: "otlp.delete",
+        resourceType: "otlp_destination",
+        resourceId: id,
+        summary: `Deleted OTLP destination ${id}.`,
+        requestId,
+      }),
       auth.db.prepare(`DELETE FROM encrypted_secrets WHERE key = ?1`).bind(`otlp.${id}.authorization`),
     ]);
-    await writeAuditLog(auth.db, {
-      scope: "admin",
-      actorUserId: auth.session.userId,
-      actorRole: "admin",
-      actorDisplay: auth.session.displayName,
-      action: "otlp.delete",
-      resourceType: "otlp_destination",
-      resourceId: id,
-      summary: `Deleted OTLP destination ${id}.`,
-      requestId,
-    });
+    if ((deleteDestRes?.meta.changes ?? 0) === 0) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 404,
+          responseCode: "DESTINATION_NOT_FOUND",
+          message: "OTLP destination not found.",
+          retryable: false,
+        }),
+      );
+    }
     return jsonResponse(
       requestId,
       okEnvelope({

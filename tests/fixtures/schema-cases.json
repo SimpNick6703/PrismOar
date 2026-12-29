@@ -96,6 +96,47 @@
       "edges": [],
       "valid": false,
       "code": "INVALID_NODE_ID"
+    },
+    {
+      "name": "empty graph without nodes",
+      "mode": "diagnose",
+      "nodes": [],
+      "edges": [],
+      "valid": false,
+      "code": "EMPTY_GRAPH"
+    },
+    {
+      "name": "duplicate node id",
+      "mode": "diagnose",
+      "nodes": [
+        { "id": "dup", "label": "First", "kind": "symptom" },
+        { "id": "dup", "label": "Second", "kind": "hypothesis" }
+      ],
+      "edges": [],
+      "valid": false,
+      "code": "INVALID_NODE_ID"
+    },
+    {
+      "name": "negative edge probability",
+      "mode": "diagnose",
+      "nodes": [
+        { "id": "a", "label": "A", "kind": "symptom" },
+        { "id": "b", "label": "B", "kind": "terminal" }
+      ],
+      "edges": [{ "src": "a", "dst": "b", "label": "neg", "probability": -0.1 }],
+      "valid": false,
+      "code": "INVALID_PROBABILITY"
+    },
+    {
+      "name": "edge probability above one",
+      "mode": "diagnose",
+      "nodes": [
+        { "id": "a", "label": "A", "kind": "symptom" },
+        { "id": "b", "label": "B", "kind": "terminal" }
+      ],
+      "edges": [{ "src": "a", "dst": "b", "label": "over", "probability": 1.2 }],
+      "valid": false,
+      "code": "INVALID_PROBABILITY"
     }
   ],
   "bundleCases": [
@@ -129,6 +170,18 @@
       "mode": "quest",
       "valid": false,
       "code": "INVALID_METADATA"
+    },
+    {
+      "name": "duplicate bundle file path",
+      "id": "dup-path-bundle",
+      "title": "Duplicate Path",
+      "mode": "diagnose",
+      "files": [
+        { "path": "notes/dup.md", "content": "# First" },
+        { "path": "notes/dup.md", "content": "# Second" }
+      ],
+      "valid": false,
+      "code": "DUPLICATE_PATH"
     }
   ],
   "entropyCases": [
@@ -183,6 +236,115 @@
       "nowIso": "2026-12-26T10:00:00Z",
       "allowed": false,
       "responseCode": "HOSTED_CREDITS_DISABLED"
+    },
+    {
+      "name": "naive iso timestamp without timezone",
+      "dailyLimitInr": 100,
+      "expiresAtIso": "2026-12-26T10:30:00",
+      "nowIso": "2026-12-26T10:00:00Z",
+      "allowed": false,
+      "responseCode": "HOSTED_CREDITS_DISABLED"
+    },
+    {
+      "name": "non-iso human date string",
+      "dailyLimitInr": 100,
+      "expiresAtIso": "Dec 31, 2026",
+      "nowIso": "2026-12-26T10:00:00Z",
+      "allowed": false,
+      "responseCode": "HOSTED_CREDITS_DISABLED"
+    },
+    {
+      "name": "date-only iso string without time or offset",
+      "dailyLimitInr": 100,
+      "expiresAtIso": "2026-12-31",
+      "nowIso": "2026-12-26T10:00:00Z",
+      "allowed": false,
+      "responseCode": "HOSTED_CREDITS_DISABLED"
+    },
+    {
+      "name": "invalid calendar date with timezone",
+      "dailyLimitInr": 100,
+      "expiresAtIso": "2026-02-30T10:00:00Z",
+      "nowIso": "2026-12-26T10:00:00Z",
+      "allowed": false,
+      "responseCode": "HOSTED_CREDITS_DISABLED"
+    },
+    {
+      "name": "active future expiry with negative timezone offset",
+      "dailyLimitInr": 100,
+      "expiresAtIso": "2026-12-26T06:00:00-05:00",
+      "nowIso": "2026-12-26T10:00:00Z",
+      "allowed": true
+    },
+    {
+      "name": "expired timestamp with positive timezone offset",
+      "dailyLimitInr": 100,
+      "expiresAtIso": "2026-12-26T14:00:00+05:30",
+      "nowIso": "2026-12-26T10:00:00Z",
+      "allowed": false,
+      "responseCode": "HOSTED_CREDITS_EXPIRED"
+    },
+    {
+      "name": "active future expiry with fractional seconds",
+      "dailyLimitInr": 100,
+      "expiresAtIso": "2026-12-26T10:00:00.500Z",
+      "nowIso": "2026-12-26T10:00:00Z",
+      "allowed": true
+    },
+    {
+      "name": "sub-millisecond expiry truncates to exact expiry boundary",
+      "dailyLimitInr": 100,
+      "expiresAtIso": "2026-12-26T10:00:00.000500Z",
+      "nowIso": "2026-12-26T10:00:00Z",
+      "allowed": false,
+      "responseCode": "HOSTED_CREDITS_EXPIRED"
+    },
+    {
+      "name": "sub-millisecond now timestamp truncates before expiry comparison",
+      "dailyLimitInr": 100,
+      "expiresAtIso": "2026-12-26T10:00:00.001000Z",
+      "nowIso": "2026-12-26T10:00:00.000900Z",
+      "allowed": true
+    },
+    {
+      "name": "year 0000 expiry fails closed as disabled",
+      "dailyLimitInr": 100,
+      "expiresAtIso": "0000-01-01T00:00:00Z",
+      "nowIso": "2026-12-26T10:00:00Z",
+      "allowed": false,
+      "responseCode": "HOSTED_CREDITS_DISABLED"
+    }
+  ],
+  "creditRoundingCases": [
+    {
+      "name": "fifth decimal 0.30005 matches IEEE-754 D1 ROUND to 0.3",
+      "input": 0.30005,
+      "expected": 0.3
+    },
+    {
+      "name": "fifth decimal 0.00015 matches IEEE-754 D1 ROUND to 0.0001",
+      "input": 0.00015,
+      "expected": 0.0001
+    },
+    {
+      "name": "fifth decimal 0.00035 matches IEEE-754 D1 ROUND to 0.0003",
+      "input": 0.00035,
+      "expected": 0.0003
+    },
+    {
+      "name": "fifth decimal 0.00045 matches IEEE-754 D1 ROUND to 0.0004",
+      "input": 0.00045,
+      "expected": 0.0004
+    },
+    {
+      "name": "fifth decimal 0.00025 matches IEEE-754 D1 ROUND to 0.0003",
+      "input": 0.00025,
+      "expected": 0.0003
+    },
+    {
+      "name": "exact binary tie 0.03125 rounds half away from zero to 0.0313",
+      "input": 0.03125,
+      "expected": 0.0313
     }
   ]
 }

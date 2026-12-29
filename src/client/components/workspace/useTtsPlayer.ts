@@ -260,7 +260,9 @@ export function createTtsPlayerController(deps: TtsControllerDeps): TtsPlayerCon
         headers.set("X-Sarvam-Key", sessionKey);
       }
 
-      const language = (languageOverride ?? prefs.language).trim();
+      // Only fall back to saved prefs.language when languageOverride is omitted (undefined).
+      // An explicit empty string ("") requests TTS Auto by omitting `language` from POST /api/tts.
+      const language = (languageOverride === undefined ? prefs.language : languageOverride).trim();
       const res = await fetchFn("/api/tts", {
         method: "POST",
         headers,

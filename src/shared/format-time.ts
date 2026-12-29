@@ -76,10 +76,30 @@ export function formatLocalTime(input: TimestampInput): string {
   return date === null ? "--" : TIME_FORMATTER.format(date);
 }
 
+export const MAX_SAFE_DATE_EPOCH_MS = 8_640_000_000_000_000;
+
+/**
+ * Returns true only when epochMs is finite and within JavaScript Date safe bounds.
+ */
+export function isValidEpochMs(epochMs: number): boolean {
+  return Number.isFinite(epochMs) && Math.abs(epochMs) <= MAX_SAFE_DATE_EPOCH_MS;
+}
+
 /**
  * Formats an epoch millisecond timestamp as a canonical YYYY-MM-DD UTC date key
  * for server-side daily ledger partitioning (`usage_date`). Never use for UI display.
  */
 export function utcDateKey(nowMs: number): string {
-  return new Date(nowMs).toISOString().slice(0, 10);
+  if (!isValidEpochMs(nowMs)) {
+    return "1970-01-01";
+  }
+  const date = new Date(nowMs);
+  const year = date.getUTCFullYear();
+  if (year < 0 || year > 9999) {
+    return "1970-01-01";
+  }
+  const yyyy = String(year).padStart(4, "0");
+  const mm = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(date.getUTCDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
 }

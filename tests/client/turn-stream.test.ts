@@ -1,6 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
+import { ScrollableRegion } from "../../src/client/components/ScrollableRegion.js";
 import { ChatPane } from "../../src/client/components/workspace/ChatPane.js";
 import {
   parseSseEventBlock,
@@ -104,6 +105,61 @@ describe("streamWorkspaceTurn", () => {
           route: "on_topic",
           confidence: 0.95,
           offTopicProb: 0.02,
+        },
+      },
+    });
+  });
+
+  it("delivers all start, delta, and done frames when CRLF delimiters split across chunk boundaries and with multi-line data", async () => {
+    const encoder = new TextEncoder();
+    const chunks = [
+      encoder.encode(
+        'id: 1\r\nevent: start\r\ndata: {"requestId":"req-crlf","threadId":"thr_1","userMessageId":"u1","assistantMessageId":"a1","model":"sarvam-105b"}\r\n\r',
+      ),
+      encoder.encode(
+        '\nid: 2\r\nevent: delta\r\ndata: {\r\ndata: "text":"First "\r\ndata: }\r\n\r',
+      ),
+      encoder.encode(
+        '\nevent: delta\rdata: {"text":"Second"}\r\r',
+      ),
+      encoder.encode(
+        'event: done\r\ndata: {"requestId":"req-crlf","title":"Split CRLF","assistantMessage":{"id":"a1","contentText":"First Second","createdAt":1700000000000}}\r\n\r',
+      ),
+      encoder.encode("\n"),
+    ];
+
+    const starts: string[] = [];
+    const deltas: string[] = [];
+    const res = await streamWorkspaceTurn(
+      "thr_1",
+      samplePayload,
+      {
+        onStart: (start) => starts.push(start.requestId),
+        onDelta: (delta) => deltas.push(delta),
+      },
+      vi.fn<typeof fetch>(
+        async () =>
+          new Response(createByteStream(chunks), {
+            status: 200,
+            headers: {
+              "Content-Type": "text/event-stream; charset=utf-8",
+              "X-Request-Id": "req-crlf",
+            },
+          }),
+      ),
+    );
+
+    expect(starts).toEqual(["req-crlf"]);
+    expect(deltas).toEqual(["First ", "Second"]);
+    expect(res).toEqual({
+      kind: "completed",
+      requestId: "req-crlf",
+      data: {
+        title: "Split CRLF",
+        assistantMessage: {
+          id: "a1",
+          contentText: "First Second",
+          createdAt: 1700000000000,
         },
       },
     });
@@ -238,6 +294,128 @@ describe("streamWorkspaceTurn", () => {
       expect(jsonOkRes.data.assistantMessage.contentText).toBe("Fallback body");
     }
   });
+
+  it("forwards AbortSignal to fetchImpl and returns kind=aborted when pre-aborted or aborted during fetch", async () => {
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const fetchShouldNotRun = vi.fn<typeof fetch>();
+    const preResult = await streamWorkspaceTurn(
+      "thr_1",
+      samplePayload,
+      { onDelta: () => {} },
+      fetchShouldNotRun,
+      preAborted.signal,
+    );
+    expect(preResult).toEqual({ kind: "aborted", requestId: null });
+    expect(fetchShouldNotRun).not.toHaveBeenCalled();
+
+    const fetchController = new AbortController();
+    let capturedSignal: AbortSignal | null | undefined;
+    const abortingFetch = vi.fn<typeof fetch>(async (_input, init) => {
+      capturedSignal = init?.signal;
+      fetchController.abort();
+      throw new DOMException("The operation was aborted.", "AbortError");
+    });
+    const fetchAbortResult = await streamWorkspaceTurn(
+      "thr_1",
+      samplePayload,
+      { onDelta: () => {} },
+      abortingFetch,
+      fetchController.signal,
+    );
+    expect(capturedSignal).toBe(fetchController.signal);
+    expect(fetchAbortResult).toEqual({ kind: "aborted", requestId: null });
+  });
+
+  it("cancels the stream reader and returns kind=aborted with requestId on mid-stream abort", async () => {
+    const controller = new AbortController();
+    let streamCancelled = false;
+    let streamControllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
+
+    const controllableStream = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        streamControllerRef = ctrl;
+        ctrl.enqueue(
+          new TextEncoder().encode(
+            'event: start\ndata: {"requestId":"req-mid","threadId":"thr_1","userMessageId":"u1","assistantMessageId":"a1","model":"sarvam-105b"}\n\n' +
+              'event: delta\ndata: {"text":"Part 1"}\n\n',
+          ),
+        );
+      },
+      cancel() {
+        streamCancelled = true;
+      },
+    });
+
+    const deltas: string[] = [];
+    const resultPromise = streamWorkspaceTurn(
+      "thr_1",
+      samplePayload,
+      {
+        onDelta: (delta) => {
+          deltas.push(delta);
+          if (delta === "Part 1") {
+            controller.abort();
+          }
+        },
+      },
+      vi.fn<typeof fetch>(
+        async () =>
+          new Response(controllableStream, {
+            status: 200,
+            headers: {
+              "Content-Type": "text/event-stream",
+              "X-Request-Id": "req-mid",
+            },
+          }),
+      ),
+      controller.signal,
+    );
+
+    const result = await resultPromise;
+    expect(streamControllerRef).not.toBeNull();
+    expect(streamCancelled).toBe(true);
+    expect(deltas).toEqual(["Part 1"]);
+    expect(result).toEqual({ kind: "aborted", requestId: "req-mid" });
+  });
+});
+
+describe("ScrollableRegion ariaBusy forwarding", () => {
+  it("omits aria-busy when omitted or false and sets aria-busy=true on div and pre when enabled", () => {
+    const defaultDiv = renderToStaticMarkup(
+      createElement(ScrollableRegion, { label: "Log", role: "log" }, "body"),
+    );
+    expect(defaultDiv).toContain('<div class="scrollable-region" tabindex="0" role="log" aria-label="Log">body</div>');
+    expect(defaultDiv).not.toContain("aria-busy");
+
+    const falseDiv = renderToStaticMarkup(
+      createElement(ScrollableRegion, { label: "Log", role: "log", ariaBusy: false }, "body"),
+    );
+    expect(falseDiv).not.toContain("aria-busy");
+
+    const busyDiv = renderToStaticMarkup(
+      createElement(
+        ScrollableRegion,
+        { label: "Log", role: "log", ariaLive: "polite", ariaBusy: true },
+        "body",
+      ),
+    );
+    expect(busyDiv).toContain(
+      '<div class="scrollable-region" tabindex="0" role="log" aria-label="Log" aria-live="polite" aria-busy="true">body</div>',
+    );
+
+    const defaultPre = renderToStaticMarkup(
+      createElement(ScrollableRegion, { as: "pre", label: "Code" }, "const x = 1;"),
+    );
+    expect(defaultPre).not.toContain("aria-busy");
+
+    const busyPre = renderToStaticMarkup(
+      createElement(ScrollableRegion, { as: "pre", label: "Code", ariaBusy: true }, "const x = 1;"),
+    );
+    expect(busyPre).toContain(
+      '<pre class="scrollable-region" tabindex="0" role="region" aria-label="Code" aria-busy="true">const x = 1;</pre>',
+    );
+  });
 });
 
 describe("ChatPane streaming placeholder", () => {
@@ -257,5 +435,82 @@ describe("ChatPane streaming placeholder", () => {
     );
     expect(html).toContain("Streaming response...");
     expect(html).not.toContain("ws-listen-btn");
+    expect(html).toContain(
+      '<div class="scrollable-region msg-list ws-msg-scroll" tabindex="0" role="log" aria-label="Conversation history" aria-live="polite" aria-busy="true">',
+    );
+    expect(html).toContain('<div class="starter-meta" aria-hidden="true">Streaming response...</div>');
+    expect(html).toContain(
+      '<span class="sr-only" role="status" aria-live="polite" aria-atomic="true">Streaming response...</span>',
+    );
+  });
+
+  it("toggles aria-busy on role=log, prevents nested role=status, and announces start, complete, and failure in sibling LiveAnnouncer", () => {
+    const respondingHtml = renderToStaticMarkup(
+      createElement(ChatPane, {
+        lastRequestId: "req-stream-2",
+        activeTopicTitle: "WAL",
+        signedIn: true,
+        messages: [
+          { id: "a-1", role: "assistant", text: "", createdAtMs: 1700000000000 },
+        ],
+        sending: true,
+        streamingMessageId: "a-1",
+        streamStatusMessage: "Assistant is responding",
+        prefillRequest: null,
+        onSubmitMessage: async () => true,
+      }),
+    );
+    expect(respondingHtml).toContain(
+      '<span class="sr-only" role="status" aria-live="polite" aria-atomic="true">Assistant is responding</span>',
+    );
+    expect(respondingHtml).toContain('role="log" aria-label="Conversation history" aria-live="polite" aria-busy="true"');
+    const logStart = respondingHtml.indexOf('role="log"');
+    const formStart = respondingHtml.indexOf('<form class="compose-row"');
+    expect(logStart).toBeGreaterThan(-1);
+    expect(formStart).toBeGreaterThan(logStart);
+    const logSubtree = respondingHtml.slice(logStart, formStart);
+    expect(logSubtree).not.toContain('role="status"');
+    expect(logSubtree).toContain('<div class="starter-meta" aria-hidden="true">Streaming response...</div>');
+
+    const completedHtml = renderToStaticMarkup(
+      createElement(ChatPane, {
+        lastRequestId: "req-stream-2",
+        activeTopicTitle: "WAL",
+        signedIn: true,
+        messages: [
+          { id: "a-1", role: "assistant", text: "WAL appends frames sequentially.", createdAtMs: 1700000000000 },
+        ],
+        sending: false,
+        streamingMessageId: null,
+        streamStatusMessage: "Assistant response complete",
+        prefillRequest: null,
+        onSubmitMessage: async () => true,
+      }),
+    );
+    expect(completedHtml).toContain(
+      '<span class="sr-only" role="status" aria-live="polite" aria-atomic="true">Assistant response complete</span>',
+    );
+    expect(completedHtml).toContain(
+      '<div class="scrollable-region msg-list ws-msg-scroll" tabindex="0" role="log" aria-label="Conversation history" aria-live="polite">',
+    );
+    expect(completedHtml).not.toContain('aria-busy="true"');
+
+    const failedHtml = renderToStaticMarkup(
+      createElement(ChatPane, {
+        lastRequestId: "req-stream-3",
+        activeTopicTitle: "WAL",
+        signedIn: true,
+        messages: [],
+        sending: false,
+        streamingMessageId: null,
+        streamStatusMessage: "Assistant response failed",
+        prefillRequest: null,
+        onSubmitMessage: async () => true,
+      }),
+    );
+    expect(failedHtml).toContain(
+      '<span class="sr-only" role="status" aria-live="polite" aria-atomic="true">Assistant response failed</span>',
+    );
+    expect(failedHtml).not.toContain('aria-busy="true"');
   });
 });

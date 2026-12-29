@@ -8,6 +8,7 @@ import { parseBoolean, parseRecord, parseString } from "../../src/shared/runtime
 import {
   D1IdempotencyStore,
   InMemoryIdempotencyStore,
+  MAX_IDEMPOTENCY_KEY_LENGTH,
   withIdempotency,
 } from "../../src/worker/idempotency.js";
 
@@ -67,6 +68,27 @@ function createSqliteD1(): InlineSqliteD1 {
         return row as unknown as T;
       },
       async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+        const trimmed = sql.trimStart().toUpperCase();
+        const returnsRows =
+          trimmed.startsWith("SELECT") ||
+          trimmed.startsWith("PRAGMA") ||
+          /\bRETURNING\b/i.test(sql);
+        if (returnsRows) {
+          const rows = sqlite.prepare(sql).all(...bound) as Record<string, unknown>[];
+          return {
+            results: rows.map((row) => ({ ...row }) as T),
+            success: true,
+            meta: {
+              duration: 0,
+              size_after: 0,
+              rows_read: rows.length,
+              rows_written: 0,
+              last_row_id: 0,
+              changed_db: false,
+              changes: rows.length,
+            },
+          };
+        }
         const res = sqlite.prepare(sql).run(...bound);
         return {
           results: [],
@@ -279,7 +301,7 @@ describe("withIdempotency state machine", () => {
 
   it("returns 500 IDEMPOTENCY_CACHE_CORRUPTED when replayed envelope fails runtime validation", async () => {
     const store = new InMemoryIdempotencyStore();
-    await store.tryClaim({
+    const claimed = await store.tryClaim({
       scope: "thread.turn",
       userId: "usr_1",
       key: "44444444-4444-4444-8444-444444444444",
@@ -287,6 +309,10 @@ describe("withIdempotency state machine", () => {
       nowMs: 1_000,
       leaseMs: 60_000,
     });
+    expect(claimed.kind).toBe("claimed");
+    if (claimed.kind !== "claimed") {
+      throw new Error("expected claimed");
+    }
     await store.complete(
       "thread.turn",
       "usr_1",
@@ -297,6 +323,7 @@ describe("withIdempotency state machine", () => {
         message: "Corrupted payload shape",
       }),
       1_500,
+      claimed.leaseUntil,
     );
 
     const replay = await withIdempotency(
@@ -525,6 +552,185 @@ describe("withIdempotency state machine", () => {
     expect(replay400.replayed).toBe(true);
     expect(replay400.envelope.statusCode).toBe(400);
     expect(deterministicCalls).toBe(1);
+  });
+
+  it("fences stale lease holders in InMemoryIdempotencyStore, detects corrupt null envelopes, and propagates requestId across error envelopes", async () => {
+    expect(MAX_IDEMPOTENCY_KEY_LENGTH).toBe(128);
+
+    const store = new InMemoryIdempotencyStore();
+    const key = "12121212-1212-4121-8121-121212121212";
+    const claim1 = await store.tryClaim({
+      scope: "thread.create",
+      userId: "usr_1",
+      key,
+      requestHash: "hash-fence",
+      nowMs: 1_000,
+      leaseMs: 60_000,
+    });
+    expect(claim1).toEqual({ kind: "claimed", leaseUntil: 61_000 });
+    if (claim1.kind !== "claimed") throw new Error("expected claim1");
+
+    // Worker 2 reclaims after lease expiry and completes.
+    const claim2 = await store.tryClaim({
+      scope: "thread.create",
+      userId: "usr_1",
+      key,
+      requestHash: "hash-fence",
+      nowMs: 70_000,
+      leaseMs: 60_000,
+    });
+    expect(claim2).toEqual({ kind: "claimed", leaseUntil: 130_000 });
+    if (claim2.kind !== "claimed") throw new Error("expected claim2");
+
+    const winnerEnvelope = okEnvelope({
+      requestId: "req-winner",
+      data: { id: "thr_winner" },
+      message: "Winner.",
+    });
+    await store.complete("thread.create", "usr_1", key, winnerEnvelope, 71_000, claim2.leaseUntil);
+
+    // Late failRetryable and late complete from Worker 1 must leave completed row intact.
+    await store.failRetryable("thread.create", "usr_1", key, claim1.leaseUntil);
+    await store.complete(
+      "thread.create",
+      "usr_1",
+      key,
+      okEnvelope({ requestId: "req-stale", data: { id: "thr_stale" }, message: "Stale." }),
+      72_000,
+      claim1.leaseUntil,
+    );
+
+    const replay = await store.tryClaim({
+      scope: "thread.create",
+      userId: "usr_1",
+      key,
+      requestHash: "hash-fence",
+      nowMs: 73_000,
+      leaseMs: 60_000,
+    });
+    expect(replay).toEqual({ kind: "replay", envelope: winnerEnvelope });
+
+    // Corrupt completed record with null envelope in InMemoryIdempotencyStore returns { kind: "corrupt" }.
+    const corruptKey = "13131313-1313-4131-8131-131313131313";
+    const corruptStore = new InMemoryIdempotencyStore([
+      [
+        `thread.create:usr_1:${corruptKey}`,
+        {
+          requestHash: "hash-corrupt",
+          state: "completed",
+          envelope: null,
+          leaseUntil: 1_000,
+          expiresAt: 100_000,
+        },
+      ],
+    ]);
+    const corruptClaim = await corruptStore.tryClaim({
+      scope: "thread.create",
+      userId: "usr_1",
+      key: corruptKey,
+      requestHash: "hash-corrupt",
+      nowMs: 2_000,
+      leaseMs: 60_000,
+    });
+    expect(corruptClaim).toEqual({ kind: "corrupt" });
+
+    // Propagate caller requestId across 409, 422, 500 (corrupt), and 500 (cache corrupted) envelopes.
+    const corruptRes = await withIdempotency(
+      corruptStore,
+      {
+        scope: "thread.create",
+        userId: "usr_1",
+        key: corruptKey,
+        payloadJson: "ignored",
+        requestHashOverride: "hash-corrupt",
+        nowMs: 2_000,
+        requestId: "req-caller-corrupt",
+      },
+      parseIdData,
+      async () => okEnvelope({ requestId: "unused", data: { id: "x" }, message: "unused" }),
+    );
+    expect(corruptRes.envelope.statusCode).toBe(500);
+    expect(corruptRes.envelope.responseCode).toBe("IDEMPOTENCY_STORAGE_CORRUPT");
+    expect(corruptRes.envelope.requestId).toBe("req-caller-corrupt");
+
+    const mismatchRes = await withIdempotency(
+      store,
+      {
+        scope: "thread.create",
+        userId: "usr_1",
+        key,
+        payloadJson: "different",
+        requestHashOverride: "hash-different",
+        nowMs: 74_000,
+        requestId: "req-caller-422",
+      },
+      parseIdData,
+      async () => okEnvelope({ requestId: "unused", data: { id: "x" }, message: "unused" }),
+    );
+    expect(mismatchRes.envelope.statusCode).toBe(422);
+    expect(mismatchRes.envelope.requestId).toBe("req-caller-422");
+
+    const inProgKey = "14141414-1414-4141-8141-141414141414";
+    await store.tryClaim({
+      scope: "thread.create",
+      userId: "usr_1",
+      key: inProgKey,
+      requestHash: "hash-inprog",
+      nowMs: 1_000,
+      leaseMs: 60_000,
+    });
+    const inProgRes = await withIdempotency(
+      store,
+      {
+        scope: "thread.create",
+        userId: "usr_1",
+        key: inProgKey,
+        payloadJson: "ignored",
+        requestHashOverride: "hash-inprog",
+        nowMs: 2_000,
+        requestId: "req-caller-409",
+      },
+      parseIdData,
+      async () => okEnvelope({ requestId: "unused", data: { id: "x" }, message: "unused" }),
+    );
+    expect(inProgRes.envelope.statusCode).toBe(409);
+    expect(inProgRes.envelope.requestId).toBe("req-caller-409");
+
+    const badShapeKey = "15151515-1515-4151-8151-151515151515";
+    const badShapeClaim = await store.tryClaim({
+      scope: "thread.create",
+      userId: "usr_1",
+      key: badShapeKey,
+      requestHash: "hash-badshape",
+      nowMs: 1_000,
+      leaseMs: 60_000,
+    });
+    if (badShapeClaim.kind !== "claimed") throw new Error("expected badShapeClaim");
+    await store.complete(
+      "thread.create",
+      "usr_1",
+      badShapeKey,
+      okEnvelope({ requestId: "req-orig", data: { id: 999 }, message: "Bad shape" }),
+      1_500,
+      badShapeClaim.leaseUntil,
+    );
+    const badShapeRes = await withIdempotency(
+      store,
+      {
+        scope: "thread.create",
+        userId: "usr_1",
+        key: badShapeKey,
+        payloadJson: "ignored",
+        requestHashOverride: "hash-badshape",
+        nowMs: 2_000,
+        requestId: "req-caller-cache-corrupt",
+      },
+      parseIdData,
+      async () => okEnvelope({ requestId: "unused", data: { id: "x" }, message: "unused" }),
+    );
+    expect(badShapeRes.envelope.statusCode).toBe(500);
+    expect(badShapeRes.envelope.responseCode).toBe("IDEMPOTENCY_CACHE_CORRUPTED");
+    expect(badShapeRes.envelope.requestId).toBe("req-caller-cache-corrupt");
   });
 });
 
@@ -843,6 +1049,286 @@ describe("D1IdempotencyStore", () => {
       expect(replay403.replayed).toBe(true);
       expect(replay403.envelope.statusCode).toBe(403);
       expect(calls403).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("executes exactly 1 D1 round-trip across all tryClaim outcomes", async () => {
+    const baseDb = createSqliteD1();
+    let rpcCount = 0;
+    const rawByWrapped = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
+    const wrapStmt = (stmt: D1PreparedStatement): D1PreparedStatement => {
+      const wrapped: D1PreparedStatement = {
+        bind(...values: unknown[]): D1PreparedStatement {
+          return wrapStmt(stmt.bind(...values));
+        },
+        async first<T = unknown>(colName?: string): Promise<T | null> {
+          rpcCount += 1;
+          return colName !== undefined ? stmt.first<T>(colName) : stmt.first<T>();
+        },
+        async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+          rpcCount += 1;
+          return stmt.run<T>();
+        },
+        async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+          rpcCount += 1;
+          return stmt.all<T>();
+        },
+        raw: (async (options?: { columnNames?: boolean }): Promise<unknown[]> => {
+          rpcCount += 1;
+          return options?.columnNames
+            ? stmt.raw({ columnNames: true })
+            : stmt.raw({ columnNames: false });
+        }) as D1PreparedStatement["raw"],
+      };
+      rawByWrapped.set(wrapped, stmt);
+      return wrapped;
+    };
+
+    const countingDb: D1Database = {
+      prepare(query: string): D1PreparedStatement {
+        return wrapStmt(baseDb.prepare(query));
+      },
+      async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+        rpcCount += 1;
+        return baseDb.batch<T>(statements.map((s) => rawByWrapped.get(s) ?? s));
+      },
+      async exec(query: string): Promise<D1ExecResult> {
+        rpcCount += 1;
+        return baseDb.exec(query);
+      },
+      withSession(): D1DatabaseSession {
+        return baseDb.withSession();
+      },
+      async dump(): Promise<ArrayBuffer> {
+        return baseDb.dump();
+      },
+    };
+
+    try {
+      const session = await seedUserSession(baseDb, { nowMs: 1_000 });
+      const store = new D1IdempotencyStore(countingDb);
+      const key = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+      // 1. Fresh claim: 1 D1 round-trip
+      rpcCount = 0;
+      const fresh = await store.tryClaim({
+        scope: "thread.turn",
+        userId: session.userId,
+        key,
+        requestHash: "hash-a",
+        nowMs: 1_000,
+        leaseMs: 60_000,
+      });
+      expect(fresh).toEqual({ kind: "claimed", leaseUntil: 61_000 });
+      expect(rpcCount).toBe(1);
+
+      // 2. Active in_progress conflict: 1 D1 round-trip
+      rpcCount = 0;
+      const inProgress = await store.tryClaim({
+        scope: "thread.turn",
+        userId: session.userId,
+        key,
+        requestHash: "hash-a",
+        nowMs: 5_000,
+        leaseMs: 60_000,
+      });
+      expect(inProgress).toEqual({ kind: "in_progress" });
+      expect(rpcCount).toBe(1);
+
+      // 3. Hash mismatch conflict: 1 D1 round-trip
+      rpcCount = 0;
+      const mismatch = await store.tryClaim({
+        scope: "thread.turn",
+        userId: session.userId,
+        key,
+        requestHash: "hash-other",
+        nowMs: 5_000,
+        leaseMs: 60_000,
+      });
+      expect(mismatch).toEqual({ kind: "hash_mismatch" });
+      expect(rpcCount).toBe(1);
+
+      // 4. Stale lease reclaim: 1 D1 round-trip
+      rpcCount = 0;
+      const reclaimedLease = await store.tryClaim({
+        scope: "thread.turn",
+        userId: session.userId,
+        key,
+        requestHash: "hash-a",
+        nowMs: 62_000,
+        leaseMs: 60_000,
+      });
+      expect(reclaimedLease).toEqual({ kind: "claimed", leaseUntil: 122_000 });
+      expect(rpcCount).toBe(1);
+      if (reclaimedLease.kind !== "claimed") throw new Error("expected reclaimedLease");
+
+      // 5. failed_retryable reclaim: 1 D1 round-trip
+      await store.failRetryable("thread.turn", session.userId, key, reclaimedLease.leaseUntil);
+      rpcCount = 0;
+      const reclaimedRetryable = await store.tryClaim({
+        scope: "thread.turn",
+        userId: session.userId,
+        key,
+        requestHash: "hash-a",
+        nowMs: 63_000,
+        leaseMs: 60_000,
+      });
+      expect(reclaimedRetryable).toEqual({ kind: "claimed", leaseUntil: 123_000 });
+      expect(rpcCount).toBe(1);
+      if (reclaimedRetryable.kind !== "claimed") throw new Error("expected reclaimedRetryable");
+
+      // 6. Completed replay: 1 D1 round-trip
+      const completedEnvelope = okEnvelope({
+        requestId: "req-rpc-1",
+        data: { ok: true },
+        message: "OK",
+      });
+      await store.complete(
+        "thread.turn",
+        session.userId,
+        key,
+        completedEnvelope,
+        64_000,
+        reclaimedRetryable.leaseUntil,
+      );
+      rpcCount = 0;
+      const replay = await store.tryClaim({
+        scope: "thread.turn",
+        userId: session.userId,
+        key,
+        requestHash: "hash-a",
+        nowMs: 65_000,
+        leaseMs: 60_000,
+      });
+      expect(replay).toEqual({ kind: "replay", envelope: completedEnvelope });
+      expect(rpcCount).toBe(1);
+
+      // 7. Corrupt payload: 1 D1 round-trip
+      await baseDb
+        .prepare(
+          `UPDATE idempotency_keys
+           SET response_json = '{corrupt'
+           WHERE scope = 'thread.turn' AND user_id = ?1 AND key = ?2`,
+        )
+        .bind(session.userId, key)
+        .run();
+      rpcCount = 0;
+      const corrupt = await store.tryClaim({
+        scope: "thread.turn",
+        userId: session.userId,
+        key,
+        requestHash: "hash-a",
+        nowMs: 66_000,
+        leaseMs: 60_000,
+      });
+      expect(corrupt).toEqual({ kind: "corrupt" });
+      expect(rpcCount).toBe(1);
+
+      // 8. Expired 24h TTL reclaim with different hash: 1 D1 round-trip
+      rpcCount = 0;
+      const reclaimedExpired = await store.tryClaim({
+        scope: "thread.turn",
+        userId: session.userId,
+        key,
+        requestHash: "hash-brand-new",
+        nowMs: 64_000 + 86_400_000 + 1,
+        leaseMs: 60_000,
+      });
+      expect(reclaimedExpired).toEqual({
+        kind: "claimed",
+        leaseUntil: 64_000 + 86_400_000 + 1 + 60_000,
+      });
+      expect(rpcCount).toBe(1);
+
+      // Edge case: leaseMs <= 0 still claims in 1 D1 round-trip
+      rpcCount = 0;
+      const zeroLease = await store.tryClaim({
+        scope: "thread.turn",
+        userId: session.userId,
+        key: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        requestHash: "hash-zero-lease",
+        nowMs: 100_000,
+        leaseMs: 0,
+      });
+      expect(zeroLease).toEqual({ kind: "claimed", leaseUntil: 100_000 });
+      expect(rpcCount).toBe(1);
+    } finally {
+      baseDb.close();
+    }
+  });
+
+  it("prevents a stalled lease holder from overwriting a reclaimed completed row in D1IdempotencyStore", async () => {
+    const db = createSqliteD1();
+    try {
+      const session = await seedUserSession(db, { nowMs: 1_000 });
+      const store = new D1IdempotencyStore(db);
+      const key = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+      const worker1Claim = await store.tryClaim({
+        scope: "thread.create",
+        userId: session.userId,
+        key,
+        requestHash: "hash-d1-fence",
+        nowMs: 1_000,
+        leaseMs: 60_000,
+      });
+      expect(worker1Claim).toEqual({ kind: "claimed", leaseUntil: 61_000 });
+      if (worker1Claim.kind !== "claimed") throw new Error("expected worker1Claim");
+
+      // Worker 2 reclaims expired lease and completes the mutation.
+      const worker2Claim = await store.tryClaim({
+        scope: "thread.create",
+        userId: session.userId,
+        key,
+        requestHash: "hash-d1-fence",
+        nowMs: 70_000,
+        leaseMs: 60_000,
+      });
+      expect(worker2Claim).toEqual({ kind: "claimed", leaseUntil: 130_000 });
+      if (worker2Claim.kind !== "claimed") throw new Error("expected worker2Claim");
+
+      const winnerEnvelope = okEnvelope({
+        requestId: "req-d1-winner",
+        statusCode: 201,
+        data: { id: "thr_winner" },
+        message: "Created.",
+      });
+      await store.complete(
+        "thread.create",
+        session.userId,
+        key,
+        winnerEnvelope,
+        71_000,
+        worker2Claim.leaseUntil,
+      );
+
+      // Late failRetryable and complete calls from Worker 1 must modify zero rows.
+      await store.failRetryable("thread.create", session.userId, key, worker1Claim.leaseUntil);
+      await store.complete(
+        "thread.create",
+        session.userId,
+        key,
+        okEnvelope({
+          requestId: "req-d1-stale",
+          statusCode: 201,
+          data: { id: "thr_stale" },
+          message: "Stale.",
+        }),
+        72_000,
+        worker1Claim.leaseUntil,
+      );
+
+      const replay = await store.tryClaim({
+        scope: "thread.create",
+        userId: session.userId,
+        key,
+        requestHash: "hash-d1-fence",
+        nowMs: 73_000,
+        leaseMs: 60_000,
+      });
+      expect(replay).toEqual({ kind: "replay", envelope: winnerEnvelope });
     } finally {
       db.close();
     }

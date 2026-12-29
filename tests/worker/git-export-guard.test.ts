@@ -5,6 +5,7 @@ import {
   MAX_PATH_DEPTH,
   MAX_PATH_LENGTH,
   MAX_TOTAL_DIRECTORIES,
+  validateAndEncodeExportFiles,
   validateExportFiles,
 } from "../../src/worker/git-export-guard.js";
 
@@ -127,6 +128,43 @@ describe("git-export-guard", () => {
       .map((b) => b.toString(16).padStart(2, "0"))
       .join("");
     expect(mixedHash).toBe(expectedHex);
+  });
+
+  it("returns pre-encoded UTF-8 bytes from validateAndEncodeExportFiles while preserving strict validateExportFiles output and multi-byte canonical hash parity", async () => {
+    const encoder = new TextEncoder();
+    // Multi-byte UTF-8 content (2-byte accented Latin, 3-byte CJK, 4-byte astral math symbol)
+    // where UTF-16 code-unit length differs from UTF-8 byteLength.
+    const multiByteContent = "caf\u00e9 \u65e5\u672c\u8a9e \u03c0 \u{1d400}\n";
+    expect(multiByteContent.length).not.toBe(encoder.encode(multiByteContent).byteLength);
+
+    const files = [
+      { path: "notes/unicode.md", content: multiByteContent },
+      { path: "empty.txt", content: "" },
+    ] as const;
+
+    expect(validateExportFiles(files)).toEqual({ ok: true });
+
+    const validated = validateAndEncodeExportFiles(files);
+    expect(validated.ok).toBe(true);
+    if (!validated.ok) {
+      throw new Error("Expected validateAndEncodeExportFiles to succeed.");
+    }
+    expect(validated.encodedFiles).toHaveLength(2);
+    expect(validated.encodedFiles[0]?.contentBytes).toEqual(encoder.encode(multiByteContent));
+    expect(validated.encodedFiles[1]?.contentBytes).toEqual(new Uint8Array(0));
+
+    const hashFromStrings = await computeCanonicalExportHash(files);
+    const hashFromEncoded = await computeCanonicalExportHash(validated.encodedFiles);
+    expect(hashFromEncoded).toBe(hashFromStrings);
+
+    // Must match legacy canonical format using UTF-16 content.length (not UTF-8 byteLength).
+    const legacyCanonical =
+      `empty.txt\n0\n\n---\nnotes/unicode.md\n${multiByteContent.length}\n${multiByteContent}`;
+    const legacyDigest = await crypto.subtle.digest("SHA-256", encoder.encode(legacyCanonical));
+    const legacyHex = Array.from(new Uint8Array(legacyDigest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    expect(hashFromEncoded).toBe(legacyHex);
   });
 
   it("returns no-op on identical hash and rate-limits above 5 exports/24h", () => {

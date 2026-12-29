@@ -170,6 +170,57 @@ describe("parseApiEnvelope", () => {
       error: "not-an-object",
     };
     expect(parseApiEnvelope(badError, parsePayload)).toBeNull();
+
+    const successWithError = {
+      ...okEnvelope({
+        requestId: "req-12345678",
+        data: { status: "ok" as const },
+        message: "Contradictory success",
+      }),
+      error: { code: "CONFLICT", retryable: false },
+    };
+    expect(parseApiEnvelope(successWithError, parsePayload)).toBeNull();
+
+    const errorWithNullDetail = {
+      ...errorEnvelope({
+        requestId: "req-12345678",
+        statusCode: 400,
+        responseCode: "BAD_REQUEST",
+        message: "Missing error detail",
+        retryable: false,
+      }),
+      error: null,
+    };
+    expect(parseApiEnvelope(errorWithNullDetail, parsePayload)).toBeNull();
+
+    let parseDataCalls = 0;
+    const countingParser = (value: unknown): { readonly status: "ok" } | null => {
+      parseDataCalls += 1;
+      return parsePayload(value);
+    };
+
+    const errorWithData = {
+      ...errorEnvelope({
+        requestId: "req-12345678",
+        statusCode: 400,
+        responseCode: "BAD_REQUEST",
+        message: "Contradictory error with data",
+        retryable: false,
+      }),
+      data: { status: "ok" as const },
+    };
+    expect(parseApiEnvelope(errorWithData, countingParser)).toBeNull();
+    expect(parseDataCalls).toBe(0);
+
+    const validErr = errorEnvelope({
+      requestId: "req-12345678",
+      statusCode: 422,
+      responseCode: "VALIDATION_ERROR",
+      message: "Invalid field.",
+      retryable: false,
+    });
+    expect(parseApiEnvelope(validErr, countingParser)).toEqual(validErr);
+    expect(parseDataCalls).toBe(0);
   });
 });
 

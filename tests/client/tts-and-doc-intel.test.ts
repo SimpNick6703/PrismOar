@@ -89,6 +89,23 @@ describe("tts-prefs storage helpers", () => {
     localStorage.setItem(TTS_PREFS_STORAGE_KEY, JSON.stringify(["unexpected"]));
     expect(getTtsPreferences()).toEqual(DEFAULT_TTS_PREFERENCES);
 
+    for (const nonRecord of [null, 42, "bulbul:v3", true]) {
+      localStorage.setItem(TTS_PREFS_STORAGE_KEY, JSON.stringify(nonRecord));
+      expect(getTtsPreferences()).toEqual(DEFAULT_TTS_PREFERENCES);
+    }
+
+    localStorage.setItem(
+      TTS_PREFS_STORAGE_KEY,
+      JSON.stringify({
+        model: "unknown-model",
+        voice: 123,
+        language: null,
+        mode: "invalid-mode",
+        pace: "fast",
+      }),
+    );
+    expect(getTtsPreferences()).toEqual(DEFAULT_TTS_PREFERENCES);
+
     localStorage.setItem(
       TTS_PREFS_STORAGE_KEY,
       JSON.stringify({
@@ -300,6 +317,49 @@ describe("useTtsPlayer controller abort and teardown races", () => {
 
     // Request 2's non-AbortError rejection must NOT tear down Request 3.
     expect(latest).toEqual({ activeMessageId: "msg-3", status: "playing", errorMessage: null });
+  });
+
+  it("omits language from POST /api/tts when languageOverride is empty string (TTS Auto) and falls back to saved preference only when undefined", async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+
+    const controller = createTtsPlayerController({
+      fetchImpl: async (_input, init) => {
+        capturedBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(new Blob(["audio"], { type: "audio/mpeg" }), {
+          status: 200,
+          headers: { "Content-Type": "audio/mpeg" },
+        });
+      },
+      createObjectUrl: () => "blob:tts-lang",
+      revokeObjectUrl: () => {},
+      createAudio: (url) => ({
+        src: url,
+        onended: null,
+        onerror: null,
+        pause() {},
+        async play() {},
+      }),
+      getPrefs: () => ({
+        ...DEFAULT_TTS_PREFERENCES,
+        language: "hi-IN",
+      }),
+      readCsrf: () => "csrf-1",
+      getSessionKey: () => "",
+      onStateChange: () => {},
+    });
+
+    // Explicit empty string override (TTS Auto) must omit language even though prefs.language is "hi-IN".
+    await controller.toggleSpeak("msg-auto", "Hello world", "");
+    expect(capturedBodies[0]).toBeDefined();
+    expect("language" in (capturedBodies[0] ?? {})).toBe(false);
+
+    // Omitting languageOverride (undefined) must fall back to saved preference "hi-IN".
+    await controller.toggleSpeak("msg-default", "Hello world");
+    expect(capturedBodies[1]?.language).toBe("hi-IN");
+
+    // Explicit language override must be sent verbatim.
+    await controller.toggleSpeak("msg-explicit", "Hello world", "ta-IN");
+    expect(capturedBodies[2]?.language).toBe("ta-IN");
   });
 });
 

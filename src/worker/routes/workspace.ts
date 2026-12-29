@@ -6,7 +6,7 @@ import { registerWorkspaceDocIntelRoutes } from "./workspace/doc-intel.js";
 import {
   clearHostedModelsCache,
   clearModelsCatalogCache,
-} from "./workspace/ai-credentials.js";
+} from "./workspace/models-cache.js";
 import { registerWorkspaceGitExportRoutes } from "./workspace/git-export.js";
 import { registerWorkspaceModelRoutes } from "./workspace/models.js";
 import { registerWorkspaceSarvamSettingsRoutes } from "./workspace/sarvam-settings.js";

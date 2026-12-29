@@ -1,3 +1,5 @@
+import { parseRecord } from "../shared/runtime-guards.js";
+
 export type TtsModelId = "bulbul:v4-flash" | "bulbul:v3";
 export type TtsReadingMode = "summary" | "headings" | "full";
 
@@ -85,11 +87,10 @@ export function getTtsPreferences(): TtsPreferences {
     if (raw === null || raw.trim().length === 0) {
       return DEFAULT_TTS_PREFERENCES;
     }
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    const rec = parseRecord(JSON.parse(raw));
+    if (rec === null) {
       return DEFAULT_TTS_PREFERENCES;
     }
-    const rec = parsed as Record<string, unknown>;
     const model: TtsModelId = rec["model"] === "bulbul:v3" ? "bulbul:v3" : "bulbul:v4-flash";
     const voice = typeof rec["voice"] === "string" ? rec["voice"].trim().slice(0, 64) : "";
     const language = typeof rec["language"] === "string" ? rec["language"].trim().slice(0, 16) : "";

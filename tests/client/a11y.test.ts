@@ -6,6 +6,7 @@ import { App, getDocumentTitle, ROUTE_META, type RouteTab } from "../../src/clie
 import { AdminConsole } from "../../src/client/components/AdminConsole.js";
 import { BlueprintLanding } from "../../src/client/components/BlueprintLanding.js";
 import { CircuitMiniGame } from "../../src/client/components/CircuitMiniGame.js";
+import { CircuitMiniGamePanel } from "../../src/client/components/CircuitMiniGamePanel.js";
 import { FormField } from "../../src/client/components/FormField.js";
 import { SettingsView } from "../../src/client/components/SettingsView.js";
 import { SplitDiffDemo } from "../../src/client/components/SplitDiffDemo.js";
@@ -142,6 +143,11 @@ describe("Route metadata, landmarks, and single h1 per view", () => {
     expect(html).not.toContain('role="menu"');
     expect(html).toContain('role="status" aria-live="polite"');
     expect(html.match(/<h1[\s>]/g)).toHaveLength(1);
+    const mainMatch = html.match(/<main[^>]*>([\s\S]*?)<\/main>/);
+    expect(mainMatch).not.toBeNull();
+    const mainHtml = mainMatch?.[1] ?? "";
+    expect(mainHtml).toContain('<section class="overview-duel-rail" aria-label="Optional mini-game">');
+    expect(mainHtml).not.toContain("<aside");
   });
 
   it("renders aria-pressed on BlueprintLanding mode pills, manifest starter titles, and semantic h2 recent heading", () => {
@@ -241,17 +247,39 @@ describe("SettingsView and AdminConsole accessibility", () => {
     expect(html).toContain(`id="${byokLabel?.[1] ?? ""}"`);
   });
 
-  it("renders single h1, live status region, aria-pressed tabs, and FormField labels in AdminConsole", () => {
+  it("renders single h1, live status region, ARIA tablist/tabs/tabpanel, and FormField labels in AdminConsole", () => {
     const html = renderToStaticMarkup(createElement(AdminConsole));
 
     expect(html.match(/<h1[\s>]/g)).toHaveLength(1);
     expect(html).toContain("<h1>Admin Console</h1>");
     expect(html).toContain('role="status" aria-live="polite"');
-    expect(html).toContain('aria-pressed="true">Prompts</button>');
-    expect(html).toContain('aria-pressed="false">Secrets</button>');
-    expect(html).toContain('aria-pressed="false">OTLP</button>');
-    expect(html).toContain('aria-pressed="false">Debug</button>');
-    expect(html).toContain('aria-pressed="false">Admins</button>');
+    expect(html).toContain(
+      '<div class="hero-actions admin-tab-bar" role="tablist" aria-label="Admin console sections">',
+    );
+    expect(html).not.toContain("aria-pressed=");
+
+    const panelMatch = html.match(
+      /<div id="([^"]+)" role="tabpanel" aria-labelledby="([^"]+)" tabindex="0">/,
+    );
+    expect(panelMatch).not.toBeNull();
+    const panelId = panelMatch?.[1] ?? "";
+    const activeTabId = panelMatch?.[2] ?? "";
+    expect(panelId.length).toBeGreaterThan(0);
+    expect(activeTabId.length).toBeGreaterThan(0);
+
+    expect(html).toContain(
+      `id="${activeTabId}" role="tab" aria-selected="true" aria-controls="${panelId}" tabindex="0"`,
+    );
+    expect(html).toContain(">Prompts</button>");
+
+    const tabButtons = html.match(/role="tab"/g);
+    expect(tabButtons).toHaveLength(7);
+
+    for (const label of ["Settings", "Secrets", "OTLP", "Audit Logs", "Debug", "Admins"]) {
+      expect(html).toContain(
+        `role="tab" aria-selected="false" aria-controls="${panelId}" tabindex="-1" class="btn btn-sm">${label}</button>`,
+      );
+    }
 
     const promptLabel = html.match(
       /<label for="([^"]+)" class="field-label">Prompt template markdown<\/label>/,
@@ -268,11 +296,23 @@ describe("SettingsView and AdminConsole accessibility", () => {
 });
 
 describe("CircuitMiniGame and SplitDiffDemo accessibility", () => {
-  it("renders disclosure ARIA attributes on Board Duel launcher", () => {
+  it("renders disclosure ARIA attributes on Board Duel launcher and role=group on panel without aside", () => {
     const html = renderToStaticMarkup(createElement(CircuitMiniGame));
     expect(html).toContain('aria-expanded="false"');
     expect(html).toContain('aria-controls="board-duel-panel"');
     expect(html).toContain(">Board Duel</button>");
+    expect(html).not.toContain("<aside");
+
+    const panelHtml = renderToStaticMarkup(
+      createElement(CircuitMiniGamePanel, {
+        open: true,
+        onHide: () => undefined,
+      }),
+    );
+    expect(panelHtml).toContain(
+      '<div role="group" id="board-duel-panel" class="minigame-popover" aria-label="Adjacent Alignment Duel vs AI">',
+    );
+    expect(panelHtml).not.toContain("<aside");
   });
 
   it("renders h1, aria-pressed toggle, caption, thead th scope=col, and non-color markers in SplitDiffDemo", () => {

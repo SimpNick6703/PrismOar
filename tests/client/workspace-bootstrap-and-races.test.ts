@@ -180,6 +180,182 @@ describe("ChatPane compaction summary, pagination button, and >30 message window
     expect(html).not.toContain("Message number 1<");
     expect(html).toContain("Message number 42");
   });
+
+  it("expands visibleCount when older messages are prepended for the active thread and resets on thread switch or sign-out", async () => {
+    const stateSlots: unknown[] = [];
+    const refSlots: Array<{ current: unknown }> = [];
+    const callbackSlots: Array<{ fn: unknown; deps: readonly unknown[] }> = [];
+    const effectSlots: Array<{
+      deps: readonly unknown[] | undefined;
+      cleanup: (() => void) | void;
+    }> = [];
+    const pendingEffects: Array<() => void> = [];
+    let stateIdx = 0;
+    let refIdx = 0;
+    let callbackIdx = 0;
+    let effectIdx = 0;
+
+    const { vi } = await import("vitest");
+    vi.resetModules();
+    vi.doMock("react", async () => {
+      const actual = await vi.importActual<typeof import("react")>("react");
+      return {
+        ...actual,
+        useState: <T,>(initial: T | (() => T)) => {
+          const idx = stateIdx++;
+          if (!(idx in stateSlots)) {
+            stateSlots[idx] = typeof initial === "function" ? (initial as () => T)() : initial;
+          }
+          const setState = (next: T | ((prev: T) => T)) => {
+            const prev = stateSlots[idx] as T;
+            stateSlots[idx] = typeof next === "function" ? (next as (p: T) => T)(prev) : next;
+          };
+          return [stateSlots[idx] as T, setState] as const;
+        },
+        useRef: <T,>(initial: T) => {
+          const idx = refIdx++;
+          if (refSlots[idx] === undefined) {
+            refSlots[idx] = { current: initial };
+          }
+          return refSlots[idx] as { current: T };
+        },
+        useCallback: <T extends (...args: never[]) => unknown>(
+          fn: T,
+          deps: readonly unknown[],
+        ): T => {
+          const idx = callbackIdx++;
+          const prev = callbackSlots[idx];
+          if (
+            prev !== undefined &&
+            prev.deps.length === deps.length &&
+            prev.deps.every((d, i) => Object.is(d, deps[i]))
+          ) {
+            return prev.fn as T;
+          }
+          callbackSlots[idx] = { fn, deps: [...deps] };
+          return fn;
+        },
+        useEffect: (effect: () => (() => void) | void, deps?: readonly unknown[]) => {
+          const idx = effectIdx++;
+          const prev = effectSlots[idx];
+          const changed =
+            prev === undefined ||
+            deps === undefined ||
+            prev.deps === undefined ||
+            prev.deps.length !== deps.length ||
+            deps.some((d, i) => !Object.is(d, prev.deps?.[i]));
+          if (changed) {
+            pendingEffects.push(() => {
+              prev?.cleanup?.();
+              const cleanup = effect();
+              effectSlots[idx] = { deps: deps ? [...deps] : undefined, cleanup };
+            });
+          }
+        },
+      };
+    });
+
+    try {
+      const { ChatPane: FreshChatPane } = await import(
+        "../../src/client/components/workspace/ChatPane.js"
+      );
+      const renderPane = (props: Parameters<typeof FreshChatPane>[0]) => {
+        stateIdx = 0;
+        refIdx = 0;
+        callbackIdx = 0;
+        effectIdx = 0;
+        pendingEffects.length = 0;
+        const tree = FreshChatPane(props);
+        while (pendingEffects.length > 0) {
+          const fn = pendingEffects.shift();
+          fn?.();
+        }
+        return tree;
+      };
+
+      const findMessageListProps = (
+        node: unknown,
+      ): { visibleCount: number; messages: readonly unknown[] } | null => {
+        if (node === null || node === undefined || typeof node !== "object") return null;
+        if (Array.isArray(node)) {
+          for (const child of node) {
+            const found = findMessageListProps(child);
+            if (found !== null) return found;
+          }
+          return null;
+        }
+        const el = node as { props?: Record<string, unknown> };
+        if (el.props !== undefined) {
+          if (typeof el.props.visibleCount === "number" && Array.isArray(el.props.messages)) {
+            return {
+              visibleCount: el.props.visibleCount,
+              messages: el.props.messages,
+            };
+          }
+          if ("children" in el.props) {
+            return findMessageListProps(el.props.children);
+          }
+        }
+        return null;
+      };
+
+      const page1 = Array.from({ length: 30 }, (_, idx) => ({
+        id: `m_${idx + 21}`,
+        role: (idx % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+        text: `Recent ${idx + 21}`,
+        createdAtMs: 1_700_000_020_000 + idx * 1000,
+      }));
+      const olderPage = Array.from({ length: 20 }, (_, idx) => ({
+        id: `m_${idx + 1}`,
+        role: (idx % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+        text: `Older ${idx + 1}`,
+        createdAtMs: 1_700_000_000_000 + idx * 1000,
+      }));
+      const baseProps = {
+        lastRequestId: null,
+        activeTopicTitle: "Long Thread",
+        activeThreadId: "thr_1",
+        signedIn: true,
+        sending: false,
+        prefillRequest: null,
+        onSubmitMessage: async () => true,
+      };
+
+      // Initial 30 messages on thr_1.
+      renderPane({ ...baseProps, messages: page1 });
+      const initialList = findMessageListProps(renderPane({ ...baseProps, messages: page1 }));
+      expect(initialList?.visibleCount).toBe(DEFAULT_VISIBLE_MESSAGES);
+
+      // Prepend 20 older messages on the same thread -> visibleCount expands to 50 (0 hidden).
+      renderPane({ ...baseProps, messages: [...olderPage, ...page1] });
+      const afterPrepend = findMessageListProps(
+        renderPane({ ...baseProps, messages: [...olderPage, ...page1] }),
+      );
+      expect(afterPrepend?.visibleCount).toBe(50);
+      expect(
+        computeVisibleMessageWindow(50, afterPrepend?.visibleCount ?? DEFAULT_VISIBLE_MESSAGES)
+          .hiddenCount,
+      ).toBe(0);
+
+      // Switch to thr_2 -> visibleCount resets to DEFAULT_VISIBLE_MESSAGES (30).
+      renderPane({ ...baseProps, activeThreadId: "thr_2", messages: page1 });
+      const afterSwitch = findMessageListProps(
+        renderPane({ ...baseProps, activeThreadId: "thr_2", messages: page1 }),
+      );
+      expect(afterSwitch?.visibleCount).toBe(DEFAULT_VISIBLE_MESSAGES);
+
+      // Expand again on thr_2, then sign out -> visibleCount resets to DEFAULT_VISIBLE_MESSAGES (30).
+      renderPane({ ...baseProps, activeThreadId: "thr_2", messages: [...olderPage, ...page1] });
+      renderPane({ ...baseProps, activeThreadId: "thr_2", signedIn: false, messages: [] });
+      const afterSignOut = findMessageListProps(
+        renderPane({ ...baseProps, activeThreadId: "thr_2", signedIn: false, messages: [] }),
+      );
+      expect(afterSignOut?.visibleCount).toBe(DEFAULT_VISIBLE_MESSAGES);
+    } finally {
+      vi.doUnmock("react");
+      vi.resetModules();
+    }
+  });
 });
 
 describe("workspace parallel prefetch, non-blocking credits, and Git thread binding", () => {

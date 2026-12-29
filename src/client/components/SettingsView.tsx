@@ -1,9 +1,10 @@
-import { useState, type ReactElement } from "react";
+import { useCallback, useMemo, useRef, useState, type ReactElement } from "react";
 import { formatLocalDateTime } from "../../shared/format-time.js";
 import {
   getSessionAzureDocConfig,
   setSessionAzureDocConfig,
 } from "../doc-intel-session.js";
+import { useListRemovalFocus } from "../focus-management.js";
 import {
   getTtsPreferences,
   setTtsPreferences,
@@ -89,6 +90,10 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
     setSaveToD1,
     statusMsg,
     setStatusMsg,
+    isSavingPrefs,
+    isSavingByok,
+    isDeletingByok,
+    unlinkingProvider,
     handleSavePrefs,
     handleSaveByok,
     handleDeleteSavedByok,
@@ -109,6 +114,71 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
       return false;
     }
   });
+  const hostedCreditsFallbackRef = useRef<HTMLDivElement | null>(null);
+  const connectedAccountsFallbackRef = useRef<HTMLDivElement | null>(null);
+  const unlinkButtonRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
+
+  const savedByokKeys = useMemo(
+    () => (credits?.byokSaved ? ["saved-byok"] : []),
+    [credits?.byokSaved],
+  );
+
+  const focusSavedByokItem = useCallback((_key: string): void => {
+    // Single-item list: removing the saved BYOK key always falls back to hostedCreditsFallbackRef.
+  }, []);
+
+  const focusHostedCreditsFallback = useCallback((): void => {
+    hostedCreditsFallbackRef.current?.focus();
+  }, []);
+
+  const {
+    recordRemoval: recordByokRemoval,
+    clearPendingRemoval: clearPendingByokRemoval,
+  } = useListRemovalFocus({
+    itemKeys: savedByokKeys,
+    focusItemByKey: focusSavedByokItem,
+    focusFallback: focusHostedCreditsFallback,
+  });
+
+  async function handleDeleteByokKey(): Promise<void> {
+    recordByokRemoval("saved-byok", 0);
+    const ok = await handleDeleteSavedByok();
+    if (!ok) {
+      clearPendingByokRemoval();
+    }
+  }
+
+  const identityKeys = useMemo(
+    () => identities.map((id) => `${id.provider}-${id.providerUserId}`),
+    [identities],
+  );
+
+  const focusUnlinkButtonByKey = useCallback((identityKey: string): void => {
+    unlinkButtonRefs.current.get(identityKey)?.focus();
+  }, []);
+
+  const focusConnectedAccountsFallback = useCallback((): void => {
+    connectedAccountsFallbackRef.current?.focus();
+  }, []);
+
+  const { recordRemoval, clearPendingRemoval } = useListRemovalFocus({
+    itemKeys: identityKeys,
+    minFocusableCount: 2,
+    focusItemByKey: focusUnlinkButtonByKey,
+    focusFallback: focusConnectedAccountsFallback,
+  });
+
+  async function handleUnlinkIdentity(
+    provider: string,
+    identityKey: string,
+    index: number,
+  ): Promise<void> {
+    recordRemoval(identityKey, index);
+    const ok = await handleUnlink(provider);
+    if (!ok) {
+      clearPendingRemoval();
+    }
+  }
 
   function updateTtsPrefs(next: TtsPreferences): void {
     setTtsPrefsState(next);
@@ -126,7 +196,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
       </div>
 
       <div className="settings-grid">
-        <div className="panel">
+        <div ref={hostedCreditsFallbackRef} className="panel" tabIndex={-1}>
           <PanelHeader title="Hosted Credits">
             <span className="tile-tag">
               {buildCreditMeterProps(credits, sessionByokActive).valueText}
@@ -146,7 +216,8 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() => void handleDeleteSavedByok()}
+                disabled={isDeletingByok || isSavingByok}
+                onClick={() => void handleDeleteByokKey()}
               >
                 Delete saved D1 BYOK key
               </button>
@@ -166,6 +237,7 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
                   type="password"
                   className="text-input"
                   value={byokInput}
+                  disabled={isSavingByok || isDeletingByok}
                   onChange={(e) => setByokInput(e.target.value)}
                   placeholder="Paste provider API key..."
                   autoComplete="off"
@@ -176,11 +248,12 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
               <input
                 type="checkbox"
                 checked={saveToD1}
+                disabled={isSavingByok || isDeletingByok}
                 onChange={(e) => setSaveToD1(e.target.checked)}
               />
               <span>Opt in to save encrypted in D1 (AES-256-GCM, 15d TTL)</span>
             </label>
-            <button type="submit" className="btn btn-sm btn-primary">
+            <button type="submit" className="btn btn-sm btn-primary" disabled={isSavingByok || isDeletingByok}>
               {saveToD1 ? "Save Encrypted Key" : "Use For This Tab"}
             </button>
           </form>
@@ -193,9 +266,8 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
               <input
                 type="checkbox"
                 checked={prefs.moderationOptOut}
-                onChange={(e) =>
-                  void handleSavePrefs({ ...prefs, moderationOptOut: e.target.checked })
-                }
+                disabled={isSavingPrefs}
+                onChange={(e) => void handleSavePrefs({ moderationOptOut: e.target.checked })}
               />
               <span>Opt out of input moderation screening</span>
             </label>
@@ -230,9 +302,9 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
               id="doc-intel-select"
               className="text-input"
               value={prefs.docIntelProvider}
+              disabled={isSavingPrefs}
               onChange={(e) =>
                 void handleSavePrefs({
-                  ...prefs,
                   docIntelProvider: e.target.value === "azure" ? "azure" : "sarvam",
                 })
               }
@@ -292,25 +364,39 @@ export function SettingsView({ userAuditLogEnabled }: SettingsViewProps): ReactE
 
         <SpeechPreferencesPanel ttsPrefs={ttsPrefs} onUpdateTtsPrefs={updateTtsPrefs} />
 
-        <div className="panel settings-card-wide">
+        <div
+          ref={connectedAccountsFallbackRef}
+          className="panel settings-card-wide"
+          tabIndex={-1}
+        >
           <PanelHeader title="Connected Accounts" />
           <div className="panel-body">
-            {identities.map((id) => (
-              <div key={`${id.provider}-${id.providerUserId}`} className="list-row">
-                <span>
-                  <strong>{id.provider}</strong> · {id.providerUserId}
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  aria-label={`Unlink ${id.provider}`}
-                  disabled={identities.length <= 1}
-                  onClick={() => void handleUnlink(id.provider)}
-                >
-                  Unlink
-                </button>
-              </div>
-            ))}
+            {identities.map((id, index) => {
+              const identityKey = `${id.provider}-${id.providerUserId}`;
+              return (
+                <div key={identityKey} className="list-row">
+                  <span>
+                    <strong>{id.provider}</strong> · {id.providerUserId}
+                  </span>
+                  <button
+                    ref={(el) => {
+                      if (el !== null) {
+                        unlinkButtonRefs.current.set(identityKey, el);
+                      } else {
+                        unlinkButtonRefs.current.delete(identityKey);
+                      }
+                    }}
+                    type="button"
+                    className="btn btn-sm"
+                    aria-label={`Unlink ${id.provider}`}
+                    disabled={identities.length <= 1 || unlinkingProvider !== null}
+                    onClick={() => void handleUnlinkIdentity(id.provider, identityKey, index)}
+                  >
+                    Unlink
+                  </button>
+                </div>
+              );
+            })}
           </div>
         </div>
       </div>

@@ -29,25 +29,28 @@ export function SettingsSecretsTab({
     return (
       <div className="panel">
         <div className="panel-body">
-          {settings.map((s) => (
-            <div key={s.key} className="list-row">
-              <div>
-                <code>{s.key}</code>
-                <div className="starter-meta">{s.description ?? ""}</div>
+          {settings.map((s) => {
+            const visibleLabel = `Edit (${s.value_json})`;
+            return (
+              <div key={s.key} className="list-row">
+                <div>
+                  <code>{s.key}</code>
+                  <div className="starter-meta">{s.description ?? ""}</div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-label={`${visibleLabel} for ${s.key}`}
+                  onClick={() => {
+                    const nextVal = window.prompt(`JSON value for ${s.key}`, s.value_json);
+                    if (nextVal !== null) onUpdateSetting(s.key, nextVal);
+                  }}
+                >
+                  {visibleLabel}
+                </button>
               </div>
-              <button
-                type="button"
-                className="btn btn-sm"
-                aria-label={`Edit ${s.key} (current value ${s.value_json})`}
-                onClick={() => {
-                  const nextVal = window.prompt(`JSON value for ${s.key}`, s.value_json);
-                  if (nextVal !== null) onUpdateSetting(s.key, nextVal);
-                }}
-              >
-                Edit ({s.value_json})
-              </button>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
     );

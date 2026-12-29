@@ -1,10 +1,13 @@
 import { useState, type ReactElement } from "react";
 import {
-  DOC_INTEL_LANGUAGES,
   DOC_INTEL_LIMITS,
+  isSupportedDocIntelLanguage,
   type DocIntelProviderId,
 } from "../../../shared/doc-intel.js";
+import { DOC_INTEL_LANGUAGES } from "../../doc-intel-languages.js";
+import { PanelHeader } from "../PanelHeader.js";
 import { SafeMarkdown } from "../SafeMarkdown.js";
+import { ScrollableRegion } from "../ScrollableRegion.js";
 import { StatusBanner } from "../StatusBanner.js";
 import type { DocIntelUiState } from "./useDocIntel.js";
 
@@ -15,6 +18,19 @@ export interface DocIntelPanelProps {
   readonly onInsertIntoChat: (markdown: string, language: string) => void;
   readonly onReset: () => void;
   readonly onDismiss: () => void;
+}
+
+/**
+ * Validates the extracted document language code against the supported allowlist
+ * and normalizes Sarvam's non-standard Odia code (`od-IN`) to canonical BCP-47 (`or-IN`)
+ * for the HTML `lang` attribute (WCAG 2.2 SC 3.1.2, Technique H58).
+ */
+function resolvePreviewLang(language: string): string | undefined {
+  const trimmed = language.trim();
+  if (!isSupportedDocIntelLanguage(trimmed)) {
+    return undefined;
+  }
+  return trimmed === "od-IN" ? "or-IN" : trimmed;
 }
 
 /**
@@ -48,16 +64,20 @@ export function DocIntelPanel({
             ? `Extracted ${state.pageCount} page(s) · ${state.language}${state.truncated ? " · truncated to 64K chars" : ""}`
             : null;
   const statusBannerTone = state.kind === "error" ? "assertive" : "polite";
+  const previewLang =
+    state.kind === "completed" && state.markdown.trim().length > 0
+      ? resolvePreviewLang(state.language)
+      : undefined;
 
   return (
     <section
       className={`ws-git-panel ws-doc-panel${state.kind === "error" ? " is-error" : ""}`}
       aria-label="Document AI extractor"
     >
-      <div className="ws-git-panel-head">
-        <strong>
-          Document AI ({provider === "azure" ? "Azure Foundry BYOK" : "Sarvam"})
-        </strong>
+      <PanelHeader
+        className="ws-git-panel-head"
+        title={`Document AI (${provider === "azure" ? "Azure Foundry BYOK" : "Sarvam"})`}
+      >
         <button
           type="button"
           className="btn btn-sm"
@@ -66,7 +86,7 @@ export function DocIntelPanel({
         >
           Close
         </button>
-      </div>
+      </PanelHeader>
 
       <div className="ws-doc-controls">
         <div className="ws-doc-lang-field">
@@ -142,13 +162,17 @@ export function DocIntelPanel({
               Insert into Chat
             </button>
           </div>
-          <div className="ws-doc-preview">
+          <ScrollableRegion
+            className="ws-doc-preview"
+            label="Extracted document preview"
+            lang={previewLang}
+          >
             {state.markdown.trim().length > 0 ? (
               <SafeMarkdown text={state.markdown} />
             ) : (
               <span className="starter-meta">No readable text was detected in this document.</span>
             )}
-          </div>
+          </ScrollableRegion>
         </div>
       )}
     </section>

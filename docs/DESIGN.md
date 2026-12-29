@@ -1,7 +1,7 @@
 # PrismOar — Product and System Design
 
 **Status:** Draft  
-**Last Updated:** 2026-12-26  
+**Last Updated:** 2026-12-28  
 **Project Name:** PrismOar (`prismoar.simpnick6703.dpdns.org`)  
 **Core Focus:** Modular Skill-Learning Chat, Decision-Graph Engine, Hot-Swappable Admin Console & WAL-Synced Persistence
 
@@ -22,7 +22,7 @@ PrismOar pairs **normal conversational skill-learning** with an **interactive de
 
 | Capability | `user` | `admin` (default) | `admin` in `"View As User"` |
 | :--- | :---: | :---: | :---: |
-| Public landing, mini-game, 3 starters, `/privacy`, `/terms`, `/llms.md`, `/robots.txt` | Yes | Yes | Yes |
+| Public landing, mini-game, 3 starters, `/privacy`, `/terms`, `/llms.md`, `/robots.txt`, `/sitemap.xml` | Yes | Yes | Yes |
 | Own threads, chat, graph probing, JSON export/import, 24h Git export, BYOK, moderation opt-out | Yes | Yes | Yes |
 | Admin Console UI & `/api/admin/*` endpoints | `403` | Yes | **`403`** *(simulated user)* |
 | Prompts CRUD / publish / rollback | `403` | Yes | **`403`** |
@@ -173,7 +173,7 @@ Error example:
 * **Compacted Transcript Search:** **`FTS5 (BM25)`** behind `TranscriptSearchProvider` (with `LikeSearchProvider` fallback and optional Slice 3 `HybridVectorSearchProvider`).
 * **Daily Credits:** `100` INR/day default stored in D1 `app_settings` (`credits.daily_limit_inr`, `credits.expires_at` = `2026-12-31T23:59:00+05:30`), fetched dynamically on need, hot-configurable in Admin Console, BYOK exempt, shown as **`% used`**.
 * **On-Demand Git Export:** Text/doc-only allow-list (`.md`, `.json`, `.txt`, `.log`, `.diff`), line-capped diffs/exports + `5` exports/user/24h cap, **24h fixed TTL from `created_at`** (recreatable from D1).
-* **License & Public Files:** **MIT License** + `/privacy`, `/terms`, `/llms.md`, `/robots.txt` served as Static Assets (0 ms Worker CPU).
+* **License & Public Files:** **MIT License** + `/privacy`, `/terms`, `/llms.md`, `/robots.txt`, `/sitemap.xml` served as Static Assets (0 ms Worker CPU).
 * **UI Direction — Playful Differentiated Routes & Micro-Worlds:** Inspired by the tactile blueprint aesthetic of `artifacts.cloudflare.app` (**soft and low-glare on the eyes**, muted slate/warm-neutral grid + dark mode toggle). Instead of uniform boxes, each primitive and route gets its own interactive micro-world framed with subtle `Explore` blueprint chrome:
   * **Isometric Stacked-Tower Probability Ramp:** Bar heights and muted gradient shift live from `Sarvam Prism` calibrated probabilities as branches are weighed.
   * **Isometric Fanned File-Stack Deck:** Tilted floating doc/folder tabs previewing `manifest.json`, `graph.json`, `nodes/*.md`, `logs/*.log`, and `patches/*.diff` before Git export.
@@ -189,7 +189,7 @@ Error example:
 ## 7. Hot-Swappable Settings & Security Boundary
 
 * **Editable Live in Admin Console (Schema-Driven from `ConfigFieldSchema[]` — [MODULARITY.md §2](MODULARITY.md#2-how-plug-and-play-works)):**
-  * Non-secret config (`app_settings` / `user_preferences`): credit limit & expiry (`credits.daily_limit_inr`, `credits.expires_at`), Postgres sync mode (`postgres_sync.mode`: `disabled | http | hyperdrive`), user audit log toggle (`audit.user_log_enabled`), per-user Doc AI provider (`user_preferences.doc_intel_provider`: `sarvam | azure`), retention/flush days, compaction ratio/max tokens/effort, title model/effort, export line/rate caps, WAL debounce/batch size, moderation fail mode, active OTLP destination cap (`observability.max_active_destinations`, default `3`), OAuth provider configs (`authorizeUrl`, `tokenUrl`, `userInfoUrl`, `redirectUri`, `scopes`, `enabled`), starter toggles, feature flags.
+  * Non-secret config (`app_settings` / `user_preferences`): credit limit & expiry (`credits.daily_limit_inr`, `credits.expires_at`), Postgres sync mode (`postgres_sync.mode`: `disabled | http | hyperdrive`), user audit log toggle (`audit.user_log_enabled`), per-user Doc AI provider (`user_preferences.doc_intel_provider`: `sarvam | azure`), retention/flush days, compaction ratio/max tokens/effort, title model/effort, export line/rate caps, WAL batch size, moderation fail mode, active OTLP destination cap (`observability.max_active_destinations`, default `3`), OAuth provider configs (`authorizeUrl`, `tokenUrl`, `userInfoUrl`, `redirectUri`, `scopes`, `enabled`), starter toggles, feature flags.
   * Secret/credential overrides (AES-256-GCM encrypted in D1 `encrypted_secrets` with master `CREDENTIAL_ENCRYPTION_KEY`): per-provider OAuth client ID/secret, hosted AI base URL/key (`SARVAM_API_KEY`), Prism/TTS URLs, Moderation URL/key/model, Postgres sync URL/token, and per-destination **OTLP `Authorization` headers** (`otlp.<id>.authorization` — **strictly write-only: `hasAuth` boolean only, zero characters ever displayed; update/clear only**). (Other overrides use masked `last4` display and `"Reset to env default"` where an env fallback exists.)
 * **Never Editable from Admin UI (Bootstrap Safety):** `CREDENTIAL_ENCRYPTION_KEY` and fallback env `OAUTH_DISCORD_*` / `API_AUTH_SECRET` remain in Worker secrets so a bad UI edit cannot permanently lock out admin recovery.
 
@@ -203,3 +203,49 @@ Bootstrap secrets live in [`.env.example`](../.env.example); runtime knobs (`cre
 2. **Initial Admin Bootstrap:** Set `INITIAL_ADMIN_IDENTITIES` as comma-separated `<provider>:<provider_user_id>` entries (for example, `discord:<id>`) in `.env` or Worker secrets.
 3. **Postgres Archive Sync Mode:** Toggle `postgres_sync.mode` (`disabled` | `http` | `hyperdrive`) inside the Admin Console. `hyperdrive` requires the five `POSTGRES_DB_*` connection fields bound as `env.HYPERDRIVE`; `http` uses `POSTGRES_SYNC_URL` and `POSTGRES_SYNC_AUTH_TOKEN`.
 4. **Credits & Multi-Destination OTLP:** Seeded `credits.daily_limit_inr` (`100`) and `credits.expires_at` (`2026-12-31T23:59:00+05:30`) live in `app_settings`; OTLP observability destinations (Langfuse, Grafana Cloud, Honeycomb, Axiom, or any OTLP/HTTP JSON collector) are managed in Admin Console -> Observability with write-only encrypted `Authorization` values in `encrypted_secrets` (`otlp.<id>.authorization`).
+
+---
+
+## 9. Design Guidelines & Visual Verification
+
+These guidelines are mirrored in repo-root [`AGENTS.md`](../AGENTS.md) and checked for drift by `tests/shared/docs-drift.test.ts`.
+
+### Corner Radius and Shapes
+1. Use different corner radii for components of different sizes.
+2. Adjust inner corner radii based on the outer corner radius and spacing.
+3. Do not make all buttons and tags pill-shaped.
+4. Keep the corner radius consistent for components of the same type.
+
+### Spacing and White Space
+5. Prioritize pixel spacings: `4`, `8`, `12`, `16`, `24`, `32`, `48`.
+6. Spacing within a group must be smaller than spacing between groups.
+7. Text must not sit flush against card edges.
+8. Avoid large areas of pointless white space.
+
+### Alignment and Layout
+9. Strictly align headings, body text, icons, and buttons.
+10. Standardize icon size, stroke weight, and text spacing.
+11. Use indentation to distinguish menu levels.
+12. Do not force all content into equal-sized cards.
+
+### Typography and Information Hierarchy
+13. Every section needs a clear visual focal point.
+14. Avoid bolding all text at once.
+15. Secondary text should be de-emphasized while remaining readable (WCAG AA).
+16. Highlight key numbers and align numbers consistently.
+
+### Color and Decoration
+17. Do not default to blue-purple gradients or glow effects.
+18. Do not give every icon a colored background.
+19. Reduce nested cards and redundant borders.
+20. Keep shadows soft and natural; avoid heavy shadows.
+21. Do not rely on color alone to distinguish different states.
+
+### Product Identity
+22. Avoid cookie-cutter homepage templates.
+23. Choose a design style grounded in PrismOar's engineering-blueprint purpose.
+24. Use real content; never fabricate data or features.
+25. Keep brand, typography, and interaction style consistent across dark and light themes.
+
+### Mandatory Visual Verification Before Delivery
+Before marking any UI or CSS PR complete, open a real browser and capture screenshots across desktop (`1440x900`), tablet (`768x1024`), and phone (`390x844`) in both dark and light themes. Inspect every viewport for corner radius, spacing, alignment, visual focal points, decoration, information density, color/contrast, multi-screen adaptation, and product identity. Fix any defects found and re-capture to confirm before finishing.

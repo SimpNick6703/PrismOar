@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseApiEnvelope, parseArray, parseFiniteNumber, parseRecord, parseString, isNullableString } from "../../src/shared/runtime-guards.js";
 import type { ApiEnvelope } from "../../src/shared/api-envelope.js";
 import { sha256Hex } from "../../src/worker/crypto.js";
@@ -111,6 +111,23 @@ function createAdminMockDb(): D1Database {
         return null;
       },
       all: async () => {
+        if (normalized.includes("FROM prompts WHERE slug")) {
+          return {
+            results: [
+              {
+                slug: "system-tutor",
+                title: "System Tutor",
+                description: "Default tutor prompt",
+                active_version_id: "pv_1",
+                allowed_vars_json: "[]",
+                updated_by: "usr_admin",
+                updated_at: 1_700_000_000_000,
+              },
+            ],
+            success: true,
+            meta: {},
+          };
+        }
         if (normalized.includes("FROM prompt_versions")) {
           return {
             results: [
@@ -168,7 +185,8 @@ function createAdminMockDb(): D1Database {
   };
   return {
     prepare,
-    batch: async () => [],
+    batch: async (stmts: readonly D1PreparedStatement[]) =>
+      Promise.all(stmts.map((s) => s.all())),
     exec: async () => ({ count: 0, duration: 0 }),
     withSession: () => {
       throw new Error("not implemented");
@@ -211,6 +229,24 @@ function createAdminSessionDb(sessionTokenHash: string, csrfHash: string): D1Dat
           };
         },
       };
+    },
+    async batch<T = unknown>(statements: readonly D1PreparedStatement[]): Promise<D1Result<T>[]> {
+      return statements.map(
+        () =>
+          ({
+            success: true,
+            results: [],
+            meta: {
+              duration: 0,
+              size_after: 0,
+              rows_read: 0,
+              rows_written: 1,
+              last_row_id: 0,
+              changed_db: true,
+              changes: 1,
+            },
+          }) as unknown as D1Result<T>,
+      );
     },
   };
   return mockDb as unknown as D1Database;
@@ -663,6 +699,440 @@ describe("atomic last-admin and last-identity delete guards", () => {
         .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'identity.unlink'")
         .get() as { cnt: number };
       expect(auditRows.cnt).toBe(0);
+    } finally {
+      harness.close();
+    }
+  });
+});
+
+describe("admin OTLP atomicity and missing-delete 404 guards", () => {
+  it("leaves zero rows in otlp_destinations, encrypted_secrets, and audit_logs when OTLP secret encryption fails", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      const creds = await seedAuthenticatedUser(
+        harness.db,
+        "usr_otlp_atom",
+        [{ provider: "github", providerUserId: "otlp_admin" }],
+        [{ provider: "github", providerUserId: "otlp_admin" }],
+      );
+      const env = {
+        DB: harness.db,
+        APP_ORIGIN: TEST_ORIGIN,
+        ENVIRONMENT: "production",
+        // Invalid key length (decodes to 5 bytes instead of 32) causes encryptWithAad to throw.
+        CREDENTIAL_ENCRYPTION_KEY: "c2hvcnQ=",
+      };
+
+      const res = await worker.fetch(
+        new Request(`${TEST_ORIGIN}/api/admin/observability/destinations`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: TEST_ORIGIN,
+            Cookie: `__Host-session=${creds.sessionToken}; __Host-csrf=${creds.csrfToken}`,
+            "X-CSRF-Token": creds.csrfToken,
+          },
+          body: JSON.stringify({
+            name: "Broken Enc OTLP",
+            endpointUrl: "https://otlp.example.com/v1/traces",
+            authorization: "Bearer super-secret-value",
+          }),
+        }),
+        env,
+      );
+      expect(res.status).toBe(500);
+
+      const destCount = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM otlp_destinations")
+        .get() as { cnt: number };
+      expect(destCount.cnt).toBe(0);
+
+      const secretCount = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM encrypted_secrets")
+        .get() as { cnt: number };
+      expect(secretCount.cnt).toBe(0);
+
+      const auditCount = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'otlp.create'")
+        .get() as { cnt: number };
+      expect(auditCount.cnt).toBe(0);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("commits otlp_destinations and encrypted_secrets together and returns 404 without audit logs on missing deletes", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      const creds = await seedAuthenticatedUser(
+        harness.db,
+        "usr_admin_del_404",
+        [{ provider: "github", providerUserId: "del_admin" }],
+        [{ provider: "github", providerUserId: "del_admin" }],
+      );
+      const validKey = btoa("0123456789abcdef0123456789abcdef");
+      const env = {
+        DB: harness.db,
+        APP_ORIGIN: TEST_ORIGIN,
+        ENVIRONMENT: "production",
+        CREDENTIAL_ENCRYPTION_KEY: validKey,
+      };
+
+      // Deleting a nonexistent OTLP destination returns 404 and writes 0 audit logs.
+      const missingDestRes = await worker.fetch(
+        buildDeleteRequest("/api/admin/observability/destinations/otlp_does_not_exist", creds),
+        env,
+      );
+      expect(missingDestRes.status).toBe(404);
+      const missingDestBody = (await missingDestRes.json()) as ApiEnvelope<null>;
+      expect(missingDestBody.responseCode).toBe("DESTINATION_NOT_FOUND");
+
+      const otlpDeleteAuditsBefore = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'otlp.delete'")
+        .get() as { cnt: number };
+      expect(otlpDeleteAuditsBefore.cnt).toBe(0);
+
+      // Deleting a nonexistent secret returns 404 and writes 0 audit logs.
+      const missingSecretRes = await worker.fetch(
+        buildDeleteRequest("/api/admin/secrets/NONEXISTENT_KEY", creds),
+        env,
+      );
+      expect(missingSecretRes.status).toBe(404);
+      const missingSecretBody = (await missingSecretRes.json()) as ApiEnvelope<null>;
+      expect(missingSecretBody.responseCode).toBe("SECRET_NOT_FOUND");
+
+      const secretDeleteAuditsBefore = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'secret.delete'")
+        .get() as { cnt: number };
+      expect(secretDeleteAuditsBefore.cnt).toBe(0);
+
+      // Creating an OTLP destination with authorization commits both rows atomically.
+      const createRes = await worker.fetch(
+        new Request(`${TEST_ORIGIN}/api/admin/observability/destinations`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: TEST_ORIGIN,
+            Cookie: `__Host-session=${creds.sessionToken}; __Host-csrf=${creds.csrfToken}`,
+            "X-CSRF-Token": creds.csrfToken,
+          },
+          body: JSON.stringify({
+            name: "Valid OTLP",
+            endpointUrl: "https://otlp.example.com/v1/traces",
+            authorization: "Bearer valid-token-1234",
+          }),
+        }),
+        env,
+      );
+      expect(createRes.status).toBe(201);
+      const createBody = (await createRes.json()) as ApiEnvelope<{ id: string; hasAuth: boolean }>;
+      expect(createBody.data?.hasAuth).toBe(true);
+      const createdId = createBody.data?.id ?? "";
+      expect(createdId.startsWith("otlp_")).toBe(true);
+
+      // Deleting the existing destination succeeds with 200 and writes 1 audit log.
+      const deleteDestRes = await worker.fetch(
+        buildDeleteRequest(`/api/admin/observability/destinations/${createdId}`, creds),
+        env,
+      );
+      expect(deleteDestRes.status).toBe(200);
+      const otlpDeleteAuditsAfter = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'otlp.delete'")
+        .get() as { cnt: number };
+      expect(otlpDeleteAuditsAfter.cnt).toBe(1);
+
+      // Upserting and deleting an existing secret succeeds with 200 and writes 1 audit log.
+      const upsertRes = await worker.fetch(
+        new Request(`${TEST_ORIGIN}/api/admin/secrets/TEST_SECRET_KEY`, {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: TEST_ORIGIN,
+            Cookie: `__Host-session=${creds.sessionToken}; __Host-csrf=${creds.csrfToken}`,
+            "X-CSRF-Token": creds.csrfToken,
+          },
+          body: JSON.stringify({ value: "secret-value-9999" }),
+        }),
+        env,
+      );
+      expect(upsertRes.status).toBe(200);
+
+      const deleteSecretRes = await worker.fetch(
+        buildDeleteRequest("/api/admin/secrets/TEST_SECRET_KEY", creds),
+        env,
+      );
+      expect(deleteSecretRes.status).toBe(200);
+      const secretDeleteAuditsAfter = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'secret.delete'")
+        .get() as { cnt: number };
+      expect(secretDeleteAuditsAfter.cnt).toBe(1);
+    } finally {
+      harness.close();
+    }
+  });
+});
+
+describe("PATCH /api/me/preferences validation and partial updates", () => {
+  it("rejects malformed, empty, non-object, and invalid payloads with HTTP 400 without modifying stored preferences or audit logs", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      const creds = await seedAuthenticatedUser(harness.db, "usr_pref_invalid", [
+        { provider: "github", providerUserId: "pref_invalid_1" },
+      ]);
+      const now = Date.now();
+      await harness.db
+        .prepare(
+          `INSERT INTO user_preferences (user_id, moderation_opt_out, doc_intel_provider, updated_at)
+           VALUES (?1, 1, 'azure', ?2)`,
+        )
+        .bind("usr_pref_invalid", now)
+        .run();
+
+      const env = {
+        DB: harness.db,
+        APP_ORIGIN: TEST_ORIGIN,
+        ENVIRONMENT: "production",
+      };
+
+      const invalidBodies = [
+        "",
+        "{invalid-json",
+        "null",
+        "[]",
+        '"sarvam"',
+        "123",
+        "{}",
+        JSON.stringify({ unknownField: true }),
+        JSON.stringify({ moderationOptOut: "true" }),
+        JSON.stringify({ moderationOptOut: null }),
+        JSON.stringify({ docIntelProvider: "openai" }),
+        JSON.stringify({ docIntelProvider: "" }),
+        JSON.stringify({ docIntelProvider: 42 }),
+        JSON.stringify({ moderationOptOut: true, docIntelProvider: "invalid" }),
+      ];
+
+      for (const rawBody of invalidBodies) {
+        const res = await worker.fetch(
+          new Request(`${TEST_ORIGIN}/api/me/preferences`, {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Origin: TEST_ORIGIN,
+              Cookie: `__Host-session=${creds.sessionToken}; __Host-csrf=${creds.csrfToken}`,
+              "X-CSRF-Token": creds.csrfToken,
+            },
+            body: rawBody,
+          }),
+          env,
+        );
+        expect(res.status, `body=${rawBody}`).toBe(400);
+        const body = (await res.json()) as ApiEnvelope<null>;
+        expect(body.success).toBe(false);
+        expect(body.responseCode).toBe("INVALID_PREFERENCES");
+      }
+
+      const stored = harness.sqlite
+        .prepare("SELECT moderation_opt_out, doc_intel_provider FROM user_preferences WHERE user_id = ?")
+        .get("usr_pref_invalid") as { moderation_opt_out: number; doc_intel_provider: string };
+      expect(stored).toEqual({ moderation_opt_out: 1, doc_intel_provider: "azure" });
+
+      const auditCount = harness.sqlite
+        .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'preferences.update'")
+        .get() as { cnt: number };
+      expect(auditCount.cnt).toBe(0);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("applies schema defaults on first-time partial PATCH and preserves omitted columns on subsequent partial PATCHes", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      const creds = await seedAuthenticatedUser(harness.db, "usr_pref_partial", [
+        { provider: "github", providerUserId: "pref_partial_1" },
+      ]);
+      const env = {
+        DB: harness.db,
+        APP_ORIGIN: TEST_ORIGIN,
+        ENVIRONMENT: "production",
+      };
+
+      const patchPrefs = (payload: Record<string, unknown>) =>
+        worker.fetch(
+          new Request(`${TEST_ORIGIN}/api/me/preferences`, {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Origin: TEST_ORIGIN,
+              Cookie: `__Host-session=${creds.sessionToken}; __Host-csrf=${creds.csrfToken}`,
+              "X-CSRF-Token": creds.csrfToken,
+            },
+            body: JSON.stringify(payload),
+          }),
+          env,
+        );
+
+      // First-time partial PATCH sets docIntelProvider and defaults moderationOptOut to false.
+      const firstRes = await patchPrefs({ docIntelProvider: "azure" });
+      expect(firstRes.status).toBe(200);
+      const firstBody = (await firstRes.json()) as ApiEnvelope<{
+        moderationOptOut: boolean;
+        docIntelProvider: string;
+      }>;
+      expect(firstBody.data).toEqual({ moderationOptOut: false, docIntelProvider: "azure" });
+
+      // Second partial PATCH updates moderationOptOut while preserving docIntelProvider = "azure".
+      const secondRes = await patchPrefs({ moderationOptOut: true });
+      expect(secondRes.status).toBe(200);
+      const secondBody = (await secondRes.json()) as ApiEnvelope<{
+        moderationOptOut: boolean;
+        docIntelProvider: string;
+      }>;
+      expect(secondBody.data).toEqual({ moderationOptOut: true, docIntelProvider: "azure" });
+
+      // Third partial PATCH updates docIntelProvider while preserving moderationOptOut = true.
+      const thirdRes = await patchPrefs({ docIntelProvider: "sarvam" });
+      expect(thirdRes.status).toBe(200);
+      const thirdBody = (await thirdRes.json()) as ApiEnvelope<{
+        moderationOptOut: boolean;
+        docIntelProvider: string;
+      }>;
+      expect(thirdBody.data).toEqual({ moderationOptOut: true, docIntelProvider: "sarvam" });
+
+      // Verify audit logs recorded the persisted values (including preserved omitted fields).
+      const auditRows = harness.sqlite
+        .prepare("SELECT diff_json FROM audit_logs WHERE action = 'preferences.update' ORDER BY rowid ASC")
+        .all() as Array<{ diff_json: string }>;
+      expect(auditRows).toHaveLength(3);
+      expect(JSON.parse(auditRows[0]?.diff_json ?? "{}")).toEqual({
+        moderationOptOut: false,
+        docIntelProvider: "azure",
+      });
+      expect(JSON.parse(auditRows[1]?.diff_json ?? "{}")).toEqual({
+        moderationOptOut: true,
+        docIntelProvider: "azure",
+      });
+      expect(JSON.parse(auditRows[2]?.diff_json ?? "{}")).toEqual({
+        moderationOptOut: true,
+        docIntelProvider: "sarvam",
+      });
+    } finally {
+      harness.close();
+    }
+  });
+});
+
+describe("POST /api/admin/observability/destinations/:id/test decryption guards", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("returns a safe failed test result without outbound fetch when stored OTLP secret cannot be decrypted or key is missing", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      const creds = await seedAuthenticatedUser(
+        harness.db,
+        "usr_otlp_test_guard",
+        [{ provider: "github", providerUserId: "otlp_test_admin" }],
+        [{ provider: "github", providerUserId: "otlp_test_admin" }],
+      );
+      const originalKey = btoa("0123456789abcdef0123456789abcdef");
+      const rotatedKey = btoa("fedcba9876543210fedcba9876543210");
+
+      const createRes = await worker.fetch(
+        new Request(`${TEST_ORIGIN}/api/admin/observability/destinations`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: TEST_ORIGIN,
+            Cookie: `__Host-session=${creds.sessionToken}; __Host-csrf=${creds.csrfToken}`,
+            "X-CSRF-Token": creds.csrfToken,
+          },
+          body: JSON.stringify({
+            name: "Auth OTLP",
+            endpointUrl: "https://otlp.example.com/v1/traces",
+            authorization: "Bearer super-secret-otlp-token-9876",
+          }),
+        }),
+        {
+          DB: harness.db,
+          APP_ORIGIN: TEST_ORIGIN,
+          ENVIRONMENT: "production",
+          CREDENTIAL_ENCRYPTION_KEY: originalKey,
+        },
+      );
+      expect(createRes.status).toBe(201);
+      const created = (await createRes.json()) as ApiEnvelope<{ id: string }>;
+      const destId = created.data?.id ?? "";
+      expect(destId.startsWith("otlp_")).toBe(true);
+
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+
+      const makeTestReq = () =>
+        new Request(`${TEST_ORIGIN}/api/admin/observability/destinations/${destId}/test`, {
+          method: "POST",
+          headers: {
+            Origin: TEST_ORIGIN,
+            Cookie: `__Host-session=${creds.sessionToken}; __Host-csrf=${creds.csrfToken}`,
+            "X-CSRF-Token": creds.csrfToken,
+          },
+        });
+
+      // 1. Rotated key causes decryption failure -> HTTP 200 okEnvelope with ok: false, no outbound fetch, no secret leak.
+      const rotatedRes = await worker.fetch(makeTestReq(), {
+        DB: harness.db,
+        APP_ORIGIN: TEST_ORIGIN,
+        ENVIRONMENT: "production",
+        CREDENTIAL_ENCRYPTION_KEY: rotatedKey,
+      });
+      expect(rotatedRes.status).toBe(200);
+      const rotatedBody = (await rotatedRes.json()) as ApiEnvelope<{
+        destinationId: string;
+        ok: boolean;
+        error?: string;
+      }>;
+      expect(rotatedBody.success).toBe(true);
+      expect(rotatedBody.data?.destinationId).toBe(destId);
+      expect(rotatedBody.data?.ok).toBe(false);
+      expect(typeof rotatedBody.data?.error).toBe("string");
+      expect(rotatedBody.data?.error).not.toContain("super-secret-otlp-token");
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // 2. Missing CREDENTIAL_ENCRYPTION_KEY with stored secret -> HTTP 200 okEnvelope with ok: false, no outbound fetch.
+      const missingKeyRes = await worker.fetch(makeTestReq(), {
+        DB: harness.db,
+        APP_ORIGIN: TEST_ORIGIN,
+        ENVIRONMENT: "production",
+      });
+      expect(missingKeyRes.status).toBe(200);
+      const missingKeyBody = (await missingKeyRes.json()) as ApiEnvelope<{
+        destinationId: string;
+        ok: boolean;
+        error?: string;
+      }>;
+      expect(missingKeyBody.success).toBe(true);
+      expect(missingKeyBody.data?.destinationId).toBe(destId);
+      expect(missingKeyBody.data?.ok).toBe(false);
+      expect(typeof missingKeyBody.data?.error).toBe("string");
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // 3. Valid key decrypts and sends the outbound request with the decrypted header.
+      const validRes = await worker.fetch(makeTestReq(), {
+        DB: harness.db,
+        APP_ORIGIN: TEST_ORIGIN,
+        ENVIRONMENT: "production",
+        CREDENTIAL_ENCRYPTION_KEY: originalKey,
+      });
+      expect(validRes.status).toBe(200);
+      const validBody = (await validRes.json()) as ApiEnvelope<{
+        destinationId: string;
+        ok: boolean;
+      }>;
+      expect(validBody.success).toBe(true);
+      expect(validBody.data?.ok).toBe(true);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
     } finally {
       harness.close();
     }

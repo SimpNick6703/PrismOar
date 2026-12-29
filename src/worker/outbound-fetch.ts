@@ -36,10 +36,10 @@ export function clampOutboundTimeoutMs(
 }
 
 /**
- * Safely cancels an unconsumed Response body stream to release Workers connection slots.
+ * Safely cancels an unlocked Response body stream to release Workers connection slots.
  */
 export async function cancelResponseBody(response: Response): Promise<void> {
-  if (!response.bodyUsed && response.body !== null) {
+  if (response.body !== null && !response.body.locked) {
     try {
       await response.body.cancel();
     } catch {
@@ -53,6 +53,7 @@ export interface SafeFetchOptions {
   readonly headers?: HeadersInit | undefined;
   readonly body?: BodyInit | null | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
 }
 
@@ -72,13 +73,18 @@ export async function safeFetch<T>(
   headers.set("User-Agent", DEFAULT_USER_AGENT);
 
   const timeoutMs = clampOutboundTimeoutMs(options.timeoutMs);
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal =
+    options.signal !== undefined
+      ? AbortSignal.any([options.signal, timeoutSignal])
+      : timeoutSignal;
   const fetchFn = options.fetchImpl ?? fetch;
 
   const init: RequestInit = {
     method: options.method ?? "GET",
     headers,
     redirect: "manual",
-    signal: AbortSignal.timeout(timeoutMs),
+    signal,
     ...(options.body !== undefined ? { body: options.body } : {}),
   };
 
@@ -91,6 +97,22 @@ export async function safeFetch<T>(
 }
 
 const RESPONSE_TEXT_DECODER = new TextDecoder();
+
+/**
+ * Thrown when an upstream Response body exceeds the configured byte ceiling.
+ */
+export class ResponseSizeLimitError extends Error {
+  readonly maxBytes: number;
+  readonly actualBytes: number | undefined;
+
+  constructor(maxBytes: number, actualBytes?: number) {
+    super(`Upstream response body exceeds the ${maxBytes}-byte limit.`);
+    this.name = "ResponseSizeLimitError";
+    this.maxBytes = maxBytes;
+    this.actualBytes = actualBytes;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
 
 /**
  * Reads an upstream Response body as bytes while enforcing a strict byte ceiling.
@@ -107,7 +129,7 @@ export async function readBoundedResponseBytes(
     const declaredBytes = Number(contentLengthHeader);
     if (Number.isFinite(declaredBytes) && declaredBytes > safeMaxBytes) {
       await cancelResponseBody(response);
-      throw new Error(`Upstream response body exceeds the ${safeMaxBytes}-byte limit.`);
+      throw new ResponseSizeLimitError(safeMaxBytes, declaredBytes);
     }
   }
 
@@ -136,7 +158,7 @@ export async function readBoundedResponseBytes(
         } catch {
           // Ignore cancellation errors on synthetic or closed streams.
         }
-        throw new Error(`Upstream response body exceeds the ${safeMaxBytes}-byte limit.`);
+        throw new ResponseSizeLimitError(safeMaxBytes, totalBytes);
       }
       chunks.push(value);
     }

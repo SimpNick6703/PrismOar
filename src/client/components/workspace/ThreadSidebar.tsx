@@ -7,12 +7,18 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type KeyboardEvent,
   type ReactElement,
   type RefObject,
 } from "react";
 import type { CartridgeBundle } from "../../../shared/cartridge-schema.js";
 import { formatLocalDateTime } from "../../../shared/format-time.js";
-import { useAlertDialogFocus, useListRemovalFocus } from "../../focus-management.js";
+import {
+  handleEscapeKey,
+  useAlertDialogFocus,
+  useDisclosureFocus,
+  useListRemovalFocus,
+} from "../../focus-management.js";
 import { FormField } from "../FormField.js";
 import type { ThreadSummary } from "./parsers.js";
 
@@ -95,6 +101,8 @@ export function ThreadSidebar({
   const [draftTitle, setDraftTitle] = useState(activeTopicTitle);
   const deleteWarningId = useId();
   const newThreadButtonRef = useRef<HTMLButtonElement | null>(null);
+  const renameButtonRef = useRef<HTMLButtonElement | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
   const deleteButtonRef = useRef<HTMLButtonElement | null>(null);
   const cancelDeleteButtonRef = useRef<HTMLButtonElement | null>(null);
   const threadButtonRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
@@ -128,16 +136,51 @@ export function ThreadSidebar({
     focusFallback: focusNewThreadButton,
   });
 
+  const {
+    markOpenFromUser: markRenameOpenFromUser,
+    markCloseFromUser: markRenameCloseFromUser,
+    markProgrammatic: markRenameProgrammatic,
+  } = useDisclosureFocus({
+    open: signedIn && activeThreadId !== null && renameOpen,
+    triggerRef: renameButtonRef,
+    panelFocusRef: renameInputRef,
+  });
+
   useEffect(() => {
+    markRenameProgrammatic();
     setRenameOpen(false);
     setConfirmDeleteOpen(false);
     setDraftTitle(activeTopicTitle);
-  }, [activeThreadId]);
+  }, [activeThreadId, markRenameProgrammatic]);
 
   function handleOpenRename(): void {
     setConfirmDeleteOpen(false);
     setDraftTitle(activeTopicTitle);
+    if (renameOpen) {
+      renameInputRef.current?.focus();
+      return;
+    }
+    markRenameOpenFromUser();
     setRenameOpen(true);
+  }
+
+  function handleCancelRename(): void {
+    markRenameCloseFromUser();
+    setRenameOpen(false);
+  }
+
+  function handleRenameKeyDown(e: KeyboardEvent<HTMLFormElement>): void {
+    if (renaming) {
+      return;
+    }
+    if (
+      handleEscapeKey(e.key, () => {
+        markRenameCloseFromUser();
+        setRenameOpen(false);
+      })
+    ) {
+      e.preventDefault();
+    }
   }
 
   function handleCancelDelete(): void {
@@ -172,12 +215,13 @@ export function ThreadSidebar({
     }
     const ok = await onRenameThread(trimmed);
     if (ok) {
+      markRenameCloseFromUser();
       setRenameOpen(false);
     }
   }
 
   return (
-    <aside className="ws-col ws-sidebar" aria-label="Workspace threads">
+    <section className="ws-col ws-sidebar" aria-label="Workspace threads">
       <div className="panel">
         <div className="panel-body">
           <div className="ws-pane-head-row">
@@ -208,6 +252,7 @@ export function ThreadSidebar({
             {signedIn && activeThreadId !== null && (
               <>
                 <button
+                  ref={renameButtonRef}
                   type="button"
                   className="btn btn-sm"
                   aria-expanded={renameOpen}
@@ -223,6 +268,7 @@ export function ThreadSidebar({
                     aria-expanded={confirmDeleteOpen}
                     disabled={deleting}
                     onClick={() => {
+                      markRenameProgrammatic();
                       setRenameOpen(false);
                       setConfirmDeleteOpen((prev) => !prev);
                     }}
@@ -275,10 +321,15 @@ export function ThreadSidebar({
             </span>
           )}
           {signedIn && activeThreadId !== null && renameOpen && (
-            <form className="ws-rename-form" onSubmit={(e) => void handleRenameSubmit(e)}>
+            <form
+              className="ws-rename-form"
+              onSubmit={(e) => void handleRenameSubmit(e)}
+              onKeyDown={handleRenameKeyDown}
+            >
               <FormField label="Rename active thread" visuallyHidden>
                 {({ id }) => (
                   <input
+                    ref={renameInputRef}
                     id={id}
                     type="text"
                     className="text-input"
@@ -302,7 +353,7 @@ export function ThreadSidebar({
                   type="button"
                   className="btn btn-sm"
                   disabled={renaming}
-                  onClick={() => setRenameOpen(false)}
+                  onClick={handleCancelRename}
                 >
                   Cancel
                 </button>
@@ -366,6 +417,6 @@ export function ThreadSidebar({
           {exportStatus !== null && <span className="tile-tag">{exportStatus}</span>}
         </div>
       </div>
-    </aside>
+    </section>
   );
 }

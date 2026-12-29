@@ -1,12 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
   DOC_INTEL_LANGUAGES,
-  DOC_INTEL_LIMITS,
   TTS_LANGUAGES,
+} from "../../src/client/doc-intel-languages.js";
+import {
+  DOC_INTEL_LANGUAGE_CODES,
+  DOC_INTEL_LIMITS,
+  TTS_LANGUAGE_CODES,
   detectDocMagicMime,
   extractLowerExtension,
   isSupportedDocIntelLanguage,
   isSupportedTtsLanguage,
+  isValidDocIntelJobId,
   validateDocUpload,
 } from "../../src/shared/doc-intel.js";
 
@@ -35,6 +40,23 @@ describe("Document Intelligence language catalog", () => {
     expect(isSupportedTtsLanguage("as-IN")).toBe(false);
     expect(isSupportedTtsLanguage("ur-IN")).toBe(false);
     expect(isSupportedTtsLanguage("xx-ZZ")).toBe(false);
+  });
+
+  it("keeps client language metadata in exact 1-to-1 parity with shared BCP-47 code arrays", () => {
+    const clientDocCodes = DOC_INTEL_LANGUAGES.map((lang) => lang.code);
+    const clientTtsCodes = TTS_LANGUAGES.map((lang) => lang.code);
+
+    expect(clientDocCodes).toEqual(DOC_INTEL_LANGUAGE_CODES);
+    expect(clientTtsCodes).toEqual(TTS_LANGUAGE_CODES);
+    expect(new Set(DOC_INTEL_LANGUAGE_CODES).size).toBe(DOC_INTEL_LANGUAGE_CODES.length);
+    expect(new Set(TTS_LANGUAGE_CODES).size).toBe(TTS_LANGUAGE_CODES.length);
+
+    for (const code of DOC_INTEL_LANGUAGE_CODES) {
+      expect(isSupportedDocIntelLanguage(code)).toBe(true);
+    }
+    for (const code of TTS_LANGUAGE_CODES) {
+      expect(isSupportedTtsLanguage(code)).toBe(true);
+    }
   });
 });
 
@@ -120,5 +142,29 @@ describe("Document Intelligence magic-byte and limit checks", () => {
     });
     expect(empty.ok).toBe(false);
     if (!empty.ok) expect(empty.status).toBe(400);
+  });
+
+  it("validates Document Intelligence job IDs against length, charset, path traversal, and control chars", () => {
+    expect(isValidDocIntelJobId("ab12_3-4")).toBe(true);
+    expect(isValidDocIntelJobId("a".repeat(128))).toBe(true);
+
+    expect(isValidDocIntelJobId("")).toBe(false);
+    expect(isValidDocIntelJobId("ab12345")).toBe(false);
+    expect(isValidDocIntelJobId("a".repeat(129))).toBe(false);
+
+    for (const unsafeId of [
+      "../etc/passwd",
+      "job_1234/../other",
+      "job/12345678",
+      "job\\12345678",
+      "job_1234\n",
+      "job_1234\r\n",
+      "job_1234\x00",
+      "job_1234\t56",
+      "job 123456",
+      "job.123456",
+    ]) {
+      expect(isValidDocIntelJobId(unsafeId), `expected "${unsafeId}" to be rejected`).toBe(false);
+    }
   });
 });

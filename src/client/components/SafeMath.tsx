@@ -1,4 +1,5 @@
 import { createElement, memo, type ReactElement, type ReactNode } from "react";
+import { ScrollableRegion } from "./ScrollableRegion.js";
 import { parseLatexToMathMl, type MathAttrs, type MathNode } from "./math-parser.js";
 
 function mNode(tag: string, key: string, children: ReactNode, attrs?: MathAttrs): ReactElement {
@@ -44,5 +45,9 @@ export const SafeMath = memo(function SafeMath({ tex, display }: SafeMathProps):
   if (!display) {
     return mathEl;
   }
-  return <div className="md-math-block">{mathEl}</div>;
+  return (
+    <ScrollableRegion className="md-math-block" label="Mathematical equation">
+      {mathEl}
+    </ScrollableRegion>
+  );
 });

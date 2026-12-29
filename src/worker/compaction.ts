@@ -1,9 +1,19 @@
 import {
+  parseFiniteNumber,
+  parseRecord,
+  parseString,
+} from "../shared/runtime-guards.js";
+import {
   createChatCompletion,
   type ChatUsage,
   type OpenAiCompatConfig,
 } from "./providers/ai/openai-compat.js";
 import { renderPromptTemplate } from "./prompts.js";
+import {
+  buildRecentUncompactedMessagesStatement,
+  readRecentUncompactedMessagesFromBatch,
+  type RecentMessageRow,
+} from "./recent-messages.js";
 
 const ABSOLUTE_COMPACTION_CAP_TOKENS = 600_000;
 const CONTEXT_COMPACTION_RATIO = 0.9;
@@ -34,6 +44,8 @@ export interface TranscriptSearchHit {
   readonly rank: number;
 }
 
+export type CompactionRefreshedMessage = RecentMessageRow;
+
 export interface CompactionResult {
   readonly compacted: boolean;
   readonly compactionId?: string | undefined;
@@ -41,6 +53,7 @@ export interface CompactionResult {
   readonly coveredMessageCount: number;
   readonly sourceTokenEstimate: number;
   readonly usage?: ChatUsage | undefined;
+  readonly refreshedMessages?: readonly CompactionRefreshedMessage[] | undefined;
 }
 
 /**
@@ -116,20 +129,50 @@ export function buildThreadScopedFtsQuery(threadId: string, rawQuery: string): s
 }
 
 /**
- * Searches archived/full thread messages via SQLite FTS5 BM25 ranking.
+ * Runtime parser for FTS5 transcript search rows returned by D1 queries and db.batch().
  */
-export async function searchTranscriptFts(
+export function parseTranscriptSearchRow(value: unknown): TranscriptSearchHit | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const messageId = parseString(rec["message_id"]);
+  const role = parseString(rec["role"]);
+  const snippet = parseString(rec["snippet"]);
+  const createdAt = parseFiniteNumber(rec["created_at"]);
+  const rank = parseFiniteNumber(rec["rank"]);
+  if (
+    messageId === null ||
+    role === null ||
+    snippet === null ||
+    createdAt === null ||
+    rank === null
+  ) {
+    return null;
+  }
+  return {
+    messageId,
+    role,
+    snippet,
+    createdAt,
+    rank,
+  };
+}
+
+/**
+ * Prepares a bounded thread-scoped FTS5 transcript search statement for standalone or db.batch() use.
+ * Returns null when the sanitized query is empty.
+ */
+export function buildTranscriptFtsStatement(
   db: D1Database,
   threadId: string,
   rawQuery: string,
   limit = 10,
-): Promise<TranscriptSearchHit[]> {
+): D1PreparedStatement | null {
   const scopedQuery = buildThreadScopedFtsQuery(threadId, rawQuery);
   if (scopedQuery.length === 0) {
-    return [];
+    return null;
   }
   const safeLimit = Math.max(1, Math.min(25, Math.floor(limit)));
-  const rows = await db
+  return db
     .prepare(
       `SELECT m.id AS message_id, m.role, snippet(messages_fts, 0, '[', ']', '...', 18) AS snippet,
               m.created_at, bm25(messages_fts, 1.0, 0.0) AS rank
@@ -139,22 +182,31 @@ export async function searchTranscriptFts(
        ORDER BY rank
        LIMIT ?3`,
     )
-    .bind(scopedQuery, threadId, safeLimit)
-    .all<{
-      message_id: string;
-      role: string;
-      snippet: string;
-      created_at: number;
-      rank: number;
-    }>();
+    .bind(scopedQuery, threadId, safeLimit);
+}
 
-  return (rows.results ?? []).map((row) => ({
-    messageId: row.message_id,
-    role: row.role,
-    snippet: row.snippet,
-    createdAt: row.created_at,
-    rank: row.rank,
-  }));
+/**
+ * Searches archived/full thread messages via SQLite FTS5 BM25 ranking.
+ */
+export async function searchTranscriptFts(
+  db: D1Database,
+  threadId: string,
+  rawQuery: string,
+  limit = 10,
+): Promise<TranscriptSearchHit[]> {
+  const stmt = buildTranscriptFtsStatement(db, threadId, rawQuery, limit);
+  if (stmt === null) {
+    return [];
+  }
+  const rows = await stmt.all<unknown>();
+  const hits: TranscriptSearchHit[] = [];
+  for (const rawRow of rows.results ?? []) {
+    const parsed = parseTranscriptSearchRow(rawRow);
+    if (parsed !== null) {
+      hits.push(parsed);
+    }
+  }
+  return hits;
 }
 
 export const COMPACTION_PRECHECK_SQL = `SELECT COUNT(*) AS cnt,
@@ -165,6 +217,7 @@ WHERE thread_id = ?1 AND compaction_id IS NULL`;
 export interface CompactionPrecheck {
   readonly messageCount: number;
   readonly totalTokens: number;
+  readonly includeRefreshedMessages?: boolean | undefined;
 }
 
 /**
@@ -275,7 +328,8 @@ export async function runCompactionIfNeeded(
     0,
   );
 
-  await db.batch([
+  const includeRefreshedMessages = precheck?.includeRefreshedMessages === true;
+  const commitStmts: D1PreparedStatement[] = [
     db
       .prepare(
         `INSERT INTO compactions (id, thread_id, summary_markdown, covered_message_count, source_token_estimate, model_used, created_at)
@@ -294,7 +348,15 @@ export async function runCompactionIfNeeded(
            AND (created_at < ?3 OR (created_at = ?3 AND id <= ?4))`,
       )
       .bind(compactionId, threadId, lastCompacted.created_at, lastCompacted.id),
-  ]);
+  ];
+  if (includeRefreshedMessages) {
+    commitStmts.push(buildRecentUncompactedMessagesStatement(db, threadId));
+  }
+
+  const batchResults = await db.batch(commitStmts);
+  const refreshedMessages = includeRefreshedMessages
+    ? readRecentUncompactedMessagesFromBatch(batchResults[3])
+    : undefined;
 
   return {
     compacted: true,
@@ -303,5 +365,6 @@ export async function runCompactionIfNeeded(
     coveredMessageCount: toCompact.length,
     sourceTokenEstimate,
     usage: completion.usage,
+    ...(refreshedMessages !== undefined ? { refreshedMessages } : {}),
   };
 }

@@ -614,4 +614,174 @@ describe("net-new Worker state guards, prompt archiving, title stripping, and D1
       db.close();
     }
   });
+
+  it("allocates prompt versions atomically under concurrent publishes and retries transient UNIQUE conflicts up to 3 attempts", async () => {
+    const db = createSqliteD1();
+    try {
+      const admin = await seedSession(db, { isAdmin: true });
+
+      // 1. Wrap db.batch to fail once with a SQLite UNIQUE constraint error, then succeed on retry.
+      let transientAttempts = 0;
+      const retryDb: D1Database = {
+        prepare: (query: string) => db.prepare(query),
+        exec: (query: string) => db.exec(query),
+        withSession: (constraintOrBookmark?: string) => db.withSession(constraintOrBookmark),
+        dump: () => db.dump(),
+        async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+          transientAttempts += 1;
+          if (transientAttempts === 1) {
+            throw new Error(
+              "D1_ERROR: UNIQUE constraint failed: prompt_versions.prompt_slug, prompt_versions.version_number: SQLITE_CONSTRAINT",
+            );
+          }
+          return db.batch<T>(statements);
+        },
+      };
+
+      const retryRes = await worker.fetch(
+        new Request("https://prismoar.test/api/admin/prompts/chat.system/versions", {
+          method: "POST",
+          headers: authHeaders(admin),
+          body: JSON.stringify({
+            contentMd: "<role>Retried system mentor v2</role>",
+            changeSummary: "Publish v2 after transient conflict",
+            publish: true,
+          }),
+        }),
+        makeEnv(retryDb),
+      );
+      expect(retryRes.status).toBe(201);
+      expect(transientAttempts).toBe(2);
+      const retryBody = (await retryRes.json()) as {
+        readonly success: boolean;
+        readonly data: { readonly id: string; readonly versionNumber: number; readonly published: boolean };
+      };
+      expect(retryBody.success).toBe(true);
+      expect(retryBody.data.versionNumber).toBe(2);
+      expect(retryBody.data.published).toBe(true);
+
+      const activeAfterRetry = await db
+        .prepare(`SELECT active_version_id FROM prompts WHERE slug = 'chat.system'`)
+        .first<{ active_version_id: string }>();
+      expect(activeAfterRetry?.active_version_id).toBe(retryBody.data.id);
+
+      const auditsAfterRetry = await db
+        .prepare(`SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'prompt.publish'`)
+        .first<{ cnt: number }>();
+      expect(auditsAfterRetry?.cnt).toBe(1);
+
+      // 2. Concurrent publishes with delayed first() reads both succeed with distinct version numbers.
+      const delayedDb: D1Database = {
+        prepare(query: string): D1PreparedStatement {
+          const inner = db.prepare(query);
+          const wrap = (stmt: D1PreparedStatement): D1PreparedStatement => ({
+            bind: (...values: unknown[]) => wrap(stmt.bind(...values)),
+            first: async <T = unknown>(colName?: string): Promise<T | null> => {
+              await new Promise((r) => setTimeout(r, 15));
+              return colName !== undefined ? stmt.first<T>(colName) : stmt.first<T>();
+            },
+            run: <T = Record<string, unknown>>() => stmt.run<T>(),
+            all: <T = Record<string, unknown>>() => stmt.all<T>(),
+            raw: stmt.raw.bind(stmt),
+          });
+          return wrap(inner);
+        },
+        batch: <T = unknown>(statements: D1PreparedStatement[]) => db.batch<T>(statements),
+        exec: (query: string) => db.exec(query),
+        withSession: (constraintOrBookmark?: string) => db.withSession(constraintOrBookmark),
+        dump: () => db.dump(),
+      };
+
+      const [conc1, conc2] = await Promise.all([
+        worker.fetch(
+          new Request("https://prismoar.test/api/admin/prompts/chat.system/versions", {
+            method: "POST",
+            headers: authHeaders(admin),
+            body: JSON.stringify({
+              contentMd: "<role>Concurrent publish A</role>",
+              changeSummary: "Concurrent A",
+              publish: true,
+            }),
+          }),
+          makeEnv(delayedDb),
+        ),
+        worker.fetch(
+          new Request("https://prismoar.test/api/admin/prompts/chat.system/versions", {
+            method: "POST",
+            headers: authHeaders(admin),
+            body: JSON.stringify({
+              contentMd: "<role>Concurrent publish B</role>",
+              changeSummary: "Concurrent B",
+              publish: true,
+            }),
+          }),
+          makeEnv(delayedDb),
+        ),
+      ]);
+      expect(conc1.status).toBe(201);
+      expect(conc2.status).toBe(201);
+      const conc1Body = (await conc1.json()) as { data: { id: string; versionNumber: number } };
+      const conc2Body = (await conc2.json()) as { data: { id: string; versionNumber: number } };
+      expect([conc1Body.data.versionNumber, conc2Body.data.versionNumber].sort((a, b) => a - b)).toEqual([3, 4]);
+
+      const publishedRows = await db
+        .prepare(`SELECT id FROM prompt_versions WHERE prompt_slug = 'chat.system' AND status = 'published'`)
+        .all<{ id: string }>();
+      expect(publishedRows.results).toHaveLength(1);
+      const activeAfterConc = await db
+        .prepare(`SELECT active_version_id FROM prompts WHERE slug = 'chat.system'`)
+        .first<{ active_version_id: string }>();
+      expect(activeAfterConc?.active_version_id).toBe(publishedRows.results[0]?.id);
+
+      // 3. Persistent UNIQUE constraint errors exhaust 3 retries and return HTTP 409 retryable: true without audit logs or stale active_version_id.
+      let conflictAttempts = 0;
+      const alwaysConflictDb: D1Database = {
+        prepare: (query: string) => db.prepare(query),
+        exec: (query: string) => db.exec(query),
+        withSession: (constraintOrBookmark?: string) => db.withSession(constraintOrBookmark),
+        dump: () => db.dump(),
+        async batch<T = unknown>(_statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+          conflictAttempts += 1;
+          throw new Error(
+            "UNIQUE constraint failed: prompt_versions.prompt_slug, prompt_versions.version_number",
+          );
+        },
+      };
+
+      const conflictRes = await worker.fetch(
+        new Request("https://prismoar.test/api/admin/prompts/chat.system/versions", {
+          method: "POST",
+          headers: authHeaders(admin),
+          body: JSON.stringify({
+            contentMd: "<role>Conflicting publish</role>",
+            changeSummary: "Always conflicts",
+            publish: true,
+          }),
+        }),
+        makeEnv(alwaysConflictDb),
+      );
+      expect(conflictRes.status).toBe(409);
+      expect(conflictAttempts).toBe(3);
+      const conflictBody = (await conflictRes.json()) as {
+        readonly success: boolean;
+        readonly responseCode: string;
+        readonly error: { readonly retryable: boolean } | null;
+      };
+      expect(conflictBody.success).toBe(false);
+      expect(conflictBody.responseCode).toBe("PROMPT_VERSION_CONFLICT");
+      expect(conflictBody.error?.retryable).toBe(true);
+
+      const activeAfterConflict = await db
+        .prepare(`SELECT active_version_id FROM prompts WHERE slug = 'chat.system'`)
+        .first<{ active_version_id: string }>();
+      expect(activeAfterConflict?.active_version_id).toBe(activeAfterConc?.active_version_id);
+
+      const auditsAfterConflict = await db
+        .prepare(`SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'prompt.publish'`)
+        .first<{ cnt: number }>();
+      expect(auditsAfterConflict?.cnt).toBe(3);
+    } finally {
+      db.close();
+    }
+  });
 });

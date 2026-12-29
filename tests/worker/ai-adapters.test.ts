@@ -5,6 +5,7 @@ import {
   fetchModels,
   filterChatModels,
   parseModelsResponse,
+  streamChatCompletion,
 } from "../../src/worker/providers/ai/openai-compat.js";
 import {
   buildPrismSystemOneUrl,
@@ -13,7 +14,6 @@ import {
 } from "../../src/worker/providers/ai/sarvam-prism.js";
 import {
   decodeBase64Audio,
-  decodeBase64WithLookupTable,
   synthesizeSpeech,
 } from "../../src/worker/providers/ai/bulbul.js";
 
@@ -152,6 +152,213 @@ describe("openai-compat adapter", () => {
 
     const withProvisioned = filterChatModels(parsed, true);
     expect(withProvisioned.map((m) => m.id)).toEqual(["prismoar-chat-v1", "provisioned-chat"]);
+  });
+
+  it("preserves query parameters, strips fragments, and avoids double slashes in buildEndpointUrl", () => {
+    expect(buildEndpointUrl("https://api.example.com/v1?api-version=2024", "/models")).toBe(
+      "https://api.example.com/v1/models?api-version=2024",
+    );
+    expect(buildEndpointUrl("https://api.example.com/v1/?api-version=2024", "chat/completions")).toBe(
+      "https://api.example.com/v1/chat/completions?api-version=2024",
+    );
+    expect(buildEndpointUrl("https://api.example.com/v1#frag", "/models")).toBe(
+      "https://api.example.com/v1/models",
+    );
+    expect(buildEndpointUrl("  https://api.example.com/v1?ver=1#frag  ", "//models")).toBe(
+      "https://api.example.com/v1/models?ver=1",
+    );
+  });
+
+  it("rejects oversized JSON responses across fetchModels, createChatCompletion, and streamChatCompletion JSON fallback", async () => {
+    const oversizedModelsFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response("{}", {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": String(128 * 1024),
+        },
+      }),
+    );
+    await expect(
+      fetchModels({ baseUrl: "https://api.example.com/v1", apiKey: "k" }, oversizedModelsFetch),
+    ).rejects.toThrow(/exceeds/i);
+
+    const oversizedCompletionFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response("{}", {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": String(1024 * 1024),
+        },
+      }),
+    );
+    await expect(
+      createChatCompletion(
+        { baseUrl: "https://api.example.com/v1", apiKey: "k" },
+        { model: "m", messages: [{ role: "user", content: "hi" }] },
+        oversizedCompletionFetch,
+      ),
+    ).rejects.toThrow(/exceeds/i);
+
+    await expect(
+      streamChatCompletion(
+        { baseUrl: "https://api.example.com/v1", apiKey: "k" },
+        { model: "m", messages: [{ role: "user", content: "hi" }] },
+        () => {},
+        oversizedCompletionFetch,
+      ),
+    ).rejects.toThrow(/exceeds/i);
+  });
+
+  it("clamps negative usage counters to non-negative integers in JSON and SSE completions", async () => {
+    const jsonFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          model: "sarvam-105b",
+          choices: [{ message: { content: "ok" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: -50, completion_tokens: -20, total_tokens: -70 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const jsonRes = await createChatCompletion(
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "k" },
+      { model: "sarvam-105b", messages: [{ role: "user", content: "hi" }] },
+      jsonFetch,
+    );
+    expect(jsonRes.usage).toEqual({ promptTokens: 0, completionTokens: 0, totalTokens: 0 });
+
+    const ssePayload = [
+      'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}',
+      'data: {"model":"sarvam-105b","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":-5,"total_tokens":-15}}',
+      "data: [DONE]",
+      "",
+    ].join("\n\n");
+    const sseFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(ssePayload));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      ),
+    );
+    const sseRes = await streamChatCompletion(
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "k" },
+      { model: "sarvam-105b", messages: [{ role: "user", content: "hi" }] },
+      () => {},
+      sseFetch,
+    );
+    expect(sseRes.usage).toEqual({ promptTokens: 10, completionTokens: 0, totalTokens: 10 });
+  });
+
+  it("parses multi-line SSE data payloads and rejects event: error, JSON error payloads, and empty 200 streams with reader cancellation", async () => {
+    const multiLineSse = [
+      'data: {"model":"sarvam-105b","choices":[{"delta":',
+      'data: {"content":"multi-line ok"},"finish_reason":"stop"}]}',
+      "",
+      "data: [DONE]",
+      "",
+    ].join("\n");
+    const multiLineFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(multiLineSse));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      ),
+    );
+    const deltas: string[] = [];
+    const multiRes = await streamChatCompletion(
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "k" },
+      { model: "sarvam-105b", messages: [{ role: "user", content: "hi" }] },
+      (d) => {
+        deltas.push(d);
+      },
+      multiLineFetch,
+    );
+    expect(deltas).toEqual(["multi-line ok"]);
+    expect(multiRes.content).toBe("multi-line ok");
+
+    // Upstream event: error must reject and cancel reader
+    let errorEventCanceled = false;
+    const errorEventFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode('event: error\ndata: {"message":"rate limited"}\n\n'),
+            );
+          },
+          cancel() {
+            errorEventCanceled = true;
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      ),
+    );
+    await expect(
+      streamChatCompletion(
+        { baseUrl: "https://api.sarvam.ai/v2", apiKey: "k" },
+        { model: "sarvam-105b", messages: [{ role: "user", content: "hi" }] },
+        () => {},
+        errorEventFetch,
+      ),
+    ).rejects.toThrow(/error/i);
+    expect(errorEventCanceled).toBe(true);
+
+    // JSON error payload inside SSE data frame must reject
+    let jsonErrorCanceled = false;
+    const jsonErrorFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode('data: {"error":{"message":"upstream overloaded"}}\n\n'),
+            );
+          },
+          cancel() {
+            jsonErrorCanceled = true;
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      ),
+    );
+    await expect(
+      streamChatCompletion(
+        { baseUrl: "https://api.sarvam.ai/v2", apiKey: "k" },
+        { model: "sarvam-105b", messages: [{ role: "user", content: "hi" }] },
+        () => {},
+        jsonErrorFetch,
+      ),
+    ).rejects.toThrow(/error/i);
+    expect(jsonErrorCanceled).toBe(true);
+
+    // Empty 200 SSE stream with no content and no completion marker must reject
+    const emptyStreamFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(": keepalive only\n\n"));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      ),
+    );
+    await expect(
+      streamChatCompletion(
+        { baseUrl: "https://api.sarvam.ai/v2", apiKey: "k" },
+        { model: "sarvam-105b", messages: [{ role: "user", content: "hi" }] },
+        () => {},
+        emptyStreamFetch,
+      ),
+    ).rejects.toThrow(/without content or completion/i);
   });
 });
 
@@ -295,6 +502,43 @@ describe("sarvam-prism adapter", () => {
       ),
     ).rejects.toThrow(/exceeds/i);
   });
+
+  it("trims whitespace before checking /v2 in buildPrismSystemOneUrl and respects input.model override", async () => {
+    expect(buildPrismSystemOneUrl("https://api.sarvam.ai/v2 ")).toBe(
+      "https://api.sarvam.ai/v2/systemone",
+    );
+    expect(buildPrismSystemOneUrl("  https://api.sarvam.ai/v2/  ")).toBe(
+      "https://api.sarvam.ai/v2/systemone",
+    );
+
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { model: string };
+      expect(body.model).toBe("custom-prism-v2");
+      return new Response(
+        JSON.stringify({
+          model: "custom-prism-v2",
+          answers: {
+            route: { choice: "on_topic", confidence: 0.95 },
+            off_topic: { noul: 0.05 },
+          },
+          usage: { input_tokens: 12, output_tokens: 2 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const res = await classifyTurnWithPrism(
+      { baseUrl: "https://api.sarvam.ai/v2 ", apiKey: "prism-test-key", model: "config-prism" },
+      {
+        topicTitle: "Topic",
+        activeNodeContext: "Node",
+        message: "Question",
+        model: "custom-prism-v2",
+      },
+      fetchMock,
+    );
+    expect(res.model).toBe("custom-prism-v2");
+  });
 });
 
 describe("bulbul TTS adapter", () => {
@@ -365,7 +609,7 @@ describe("bulbul TTS adapter", () => {
     ).rejects.toThrow("Unsupported audio content type");
   });
 
-  it("validates audio magic bytes in decodeBase64Audio, matches lookup-table fallback, and rejects oversized Bulbul responses", async () => {
+  it("validates audio magic bytes in decodeBase64Audio and rejects oversized Bulbul responses", async () => {
     const wavBytes = new Uint8Array([
       0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74,
     ]);
@@ -385,7 +629,6 @@ describe("bulbul TTS adapter", () => {
       const decoded = decodeBase64Audio(b64);
       expect(decoded.contentType).toBe(sample.mime);
       expect(new Uint8Array(decoded.bytes)).toEqual(sample.bytes);
-      expect(decodeBase64WithLookupTable(b64)).toEqual(sample.bytes);
     }
 
     // Truncated 8-byte RIFF header without WAVE must be rejected
@@ -432,5 +675,21 @@ describe("bulbul TTS adapter", () => {
         oversizedBinaryFetch,
       ),
     ).rejects.toThrow(/exceeds/i);
+  });
+
+  it("enforces strict RFC 4648 base64 validation in decodeBase64Audio via Uint8Array.fromBase64", () => {
+    const invalidInputs = ["===", "==", "AA=", "AAAA!=", "====", "A", "AAAAA", "AAAA!", "AA!=", "A==="];
+    for (const bad of invalidInputs) {
+      expect(() => decodeBase64Audio(bad), `expected "${bad}" to throw`).toThrow(
+        /invalid base64/i,
+      );
+    }
+
+    const mp3Sync = new Uint8Array([0xff, 0xfb]);
+    const padded = Buffer.from(mp3Sync).toString("base64");
+    const unpadded = padded.replace(/=+$/, "");
+    expect(decodeBase64Audio(padded).contentType).toBe("audio/mpeg");
+    expect(new Uint8Array(decodeBase64Audio(unpadded).bytes)).toEqual(mp3Sync);
+    expect(decodeBase64Audio(`data:audio/mpeg;base64,${padded}`).contentType).toBe("audio/mpeg");
   });
 });

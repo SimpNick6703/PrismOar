@@ -18,6 +18,7 @@ import { synthesizeSpeech } from "../../src/worker/providers/ai/bulbul.js";
 import {
   createChatCompletion,
   fetchModels,
+  streamChatCompletion,
 } from "../../src/worker/providers/ai/openai-compat.js";
 import { routeDecision } from "../../src/worker/providers/ai/sarvam-prism.js";
 import { githubAuthProvider } from "../../src/worker/providers/auth/github.js";
@@ -358,5 +359,202 @@ describe("safeFetch and outbound response body hygiene", () => {
       readBoundedResponseJson(new Response(oversizedJsonStream, { status: 200 }), 64),
     ).rejects.toThrow(/exceeds/i);
     expect(jsonCanceled).toBe(true);
+  });
+
+  it("composes caller AbortSignal with AbortSignal.timeout in safeFetch", async () => {
+    const controller = new AbortController();
+    let capturedSignal: AbortSignal | undefined;
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation((_url, init) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        if (capturedSignal?.aborted) {
+          reject(new DOMException("Aborted", "AbortError"));
+          return;
+        }
+        capturedSignal?.addEventListener(
+          "abort",
+          () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          },
+          { once: true },
+        );
+      });
+    });
+
+    const pending = safeFetch(
+      "https://api.example.com/v1/slow",
+      {
+        timeoutMs: 30_000,
+        signal: controller.signal,
+        fetchImpl: fetchMock,
+      },
+      (res) => res.status,
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(capturedSignal).toBeInstanceOf(AbortSignal);
+    expect(capturedSignal?.aborted).toBe(false);
+
+    controller.abort(new Error("caller disconnected"));
+    await expect(pending).rejects.toThrow();
+    expect(capturedSignal?.aborted).toBe(true);
+  });
+
+  it("cancels unlocked partially-read response streams in cancelResponseBody", async () => {
+    let canceled = false;
+    let chunkCount = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunkCount += 1;
+        if (chunkCount === 1) {
+          controller.enqueue(new TextEncoder().encode("chunk-1"));
+          return;
+        }
+        controller.enqueue(new TextEncoder().encode("chunk-2"));
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+
+    const response = new Response(stream, { status: 200 });
+    const reader = response.body?.getReader();
+    expect(reader).toBeDefined();
+    await reader?.read();
+    reader?.releaseLock();
+
+    expect(response.bodyUsed).toBe(true);
+    expect(response.body?.locked).toBe(false);
+
+    await cancelResponseBody(response);
+    expect(canceled).toBe(true);
+  });
+
+  it("enforces bounded JSON limits on fetchModels, createChatCompletion, and streamChatCompletion JSON fallback", async () => {
+    // fetchModels: 64 KiB cap (Content-Length + chunked overflow)
+    const modelsHeaderOverflow = createTrackedResponse("{}", {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": String(64 * 1024 + 1),
+      },
+    });
+    await expect(
+      fetchModels(
+        { baseUrl: "https://ai.example.com/v1", apiKey: "k" },
+        vi.fn<typeof fetch>().mockResolvedValue(modelsHeaderOverflow.response),
+      ),
+    ).rejects.toThrow(/exceeds/i);
+    expect(modelsHeaderOverflow.isCanceled()).toBe(true);
+
+    let modelsChunkCanceled = false;
+    const modelsChunkStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(16 * 1024).fill(65));
+      },
+      cancel() {
+        modelsChunkCanceled = true;
+      },
+    });
+    await expect(
+      fetchModels(
+        { baseUrl: "https://ai.example.com/v1", apiKey: "k" },
+        vi
+          .fn<typeof fetch>()
+          .mockResolvedValue(
+            new Response(modelsChunkStream, {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          ),
+      ),
+    ).rejects.toThrow(/exceeds/i);
+    expect(modelsChunkCanceled).toBe(true);
+
+    // createChatCompletion: 512 KiB cap (Content-Length + chunked overflow)
+    const chatHeaderOverflow = createTrackedResponse("{}", {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": String(512 * 1024 + 1),
+      },
+    });
+    await expect(
+      createChatCompletion(
+        { baseUrl: "https://ai.example.com/v1", apiKey: "k" },
+        { model: "m1", messages: [{ role: "user", content: "hi" }] },
+        vi.fn<typeof fetch>().mockResolvedValue(chatHeaderOverflow.response),
+      ),
+    ).rejects.toThrow(/exceeds/i);
+    expect(chatHeaderOverflow.isCanceled()).toBe(true);
+
+    let chatChunkCanceled = false;
+    const chatChunkStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(64 * 1024).fill(65));
+      },
+      cancel() {
+        chatChunkCanceled = true;
+      },
+    });
+    await expect(
+      createChatCompletion(
+        { baseUrl: "https://ai.example.com/v1", apiKey: "k" },
+        { model: "m1", messages: [{ role: "user", content: "hi" }] },
+        vi
+          .fn<typeof fetch>()
+          .mockResolvedValue(
+            new Response(chatChunkStream, {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          ),
+      ),
+    ).rejects.toThrow(/exceeds/i);
+    expect(chatChunkCanceled).toBe(true);
+
+    // streamChatCompletion JSON fallback: 512 KiB cap (Content-Length + chunked overflow)
+    const fallbackHeaderOverflow = createTrackedResponse("{}", {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": String(512 * 1024 + 1),
+      },
+    });
+    await expect(
+      streamChatCompletion(
+        { baseUrl: "https://ai.example.com/v1", apiKey: "k" },
+        { model: "m1", messages: [{ role: "user", content: "hi" }] },
+        () => {},
+        vi.fn<typeof fetch>().mockResolvedValue(fallbackHeaderOverflow.response),
+      ),
+    ).rejects.toThrow(/exceeds/i);
+    expect(fallbackHeaderOverflow.isCanceled()).toBe(true);
+
+    let fallbackChunkCanceled = false;
+    const fallbackChunkStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(64 * 1024).fill(65));
+      },
+      cancel() {
+        fallbackChunkCanceled = true;
+      },
+    });
+    await expect(
+      streamChatCompletion(
+        { baseUrl: "https://ai.example.com/v1", apiKey: "k" },
+        { model: "m1", messages: [{ role: "user", content: "hi" }] },
+        () => {},
+        vi
+          .fn<typeof fetch>()
+          .mockResolvedValue(
+            new Response(fallbackChunkStream, {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          ),
+      ),
+    ).rejects.toThrow(/exceeds/i);
+    expect(fallbackChunkCanceled).toBe(true);
   });
 });

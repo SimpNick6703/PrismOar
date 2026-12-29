@@ -2,6 +2,11 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
+  computeMinInitialZoom,
+  MAX_MAP_ZOOM,
+  MIN_MAP_NODE_TARGET_PX,
+} from "../../src/client/components/workspace/LearningMapCanvas.js";
+import {
   computeEdgeLabelOffset,
   computeEdgeLabelPill,
   describeMapNode,
@@ -12,7 +17,9 @@ import {
   computeMapLayout,
   MAP_NODE_HALF_H,
   MAP_NODE_HALF_W,
+  MAP_NODE_HEIGHT,
 } from "../../src/client/components/workspace/parsers.js";
+import { WorkspaceView } from "../../src/client/components/WorkspaceView.js";
 import { buildStarterLearningMap } from "../../src/shared/learning-map.js";
 
 interface Box {
@@ -233,5 +240,79 @@ describe("LearningMap accessible node hit targets", () => {
     expect(html).toContain('stroke="var(--border-control)"');
     expect(html).not.toContain('aria-labelledby="');
     expect(html.match(/<text aria-hidden="true"/g)).toHaveLength(2);
+  });
+
+  it("computes a responsive minimum initial zoom floor so wide LR graphs keep >= 24px node height", () => {
+    // Desktop 1280px viewport with typical LR starter map keeps zoom at 1.
+    expect(computeMinInitialZoom(1168, 300, 980, 220)).toBe(1);
+
+    // Mobile 390px viewport (~360px canvas) in TD orientation keeps zoom at 1.
+    expect(computeMinInitialZoom(560, 532, 360, 460)).toBe(1);
+
+    // Mobile 390px viewport (~360px x 220px) in LR orientation lifts zoom so node height >= 24px.
+    const mobileLrZoom = computeMinInitialZoom(1168, 300, 360, 220);
+    expect(mobileLrZoom).toBeGreaterThan(1);
+    const mobileBaseScale = Math.min(360 / 1168, 220 / 300);
+    expect(MAP_NODE_HEIGHT * mobileBaseScale * mobileLrZoom).toBeGreaterThanOrEqual(
+      MIN_MAP_NODE_TARGET_PX,
+    );
+
+    // Extremely wide graph caps at MAX_MAP_ZOOM.
+    expect(computeMinInitialZoom(4000, 300, 360, 220)).toBe(MAX_MAP_ZOOM);
+
+    // Non-positive or invalid dimensions safely fall back to 1.
+    expect(computeMinInitialZoom(0, 300, 360, 220)).toBe(1);
+    expect(computeMinInitialZoom(1168, 300, 0, 220)).toBe(1);
+  });
+
+  it("defaults WorkspaceView orientation to TD on narrow viewports (< 768px) and LR on wider viewports", () => {
+    const starterBundle = {
+      id: "s1",
+      title: "Outage Lab",
+      mode: "diagnose" as const,
+      graph: { nodes: [{ id: "n1", label: "Start", kind: "start" }], edges: [] },
+      files: [{ path: "nodes/n1.md", content: "# Note" }],
+    };
+
+    const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    try {
+      Object.defineProperty(globalThis, "window", {
+        value: { innerWidth: 390 },
+        configurable: true,
+        writable: true,
+      });
+      const mobileHtml = renderToStaticMarkup(
+        createElement(WorkspaceView, {
+          starters: [starterBundle],
+          activeBundle: starterBundle,
+          onSelectBundle: () => {},
+          signedIn: false,
+        }),
+      );
+      expect(mobileHtml).toContain("LEARNING MAP (TD)");
+      expect(mobileHtml).toContain("ws-layout-td");
+
+      Object.defineProperty(globalThis, "window", {
+        value: { innerWidth: 1280 },
+        configurable: true,
+        writable: true,
+      });
+      const desktopHtml = renderToStaticMarkup(
+        createElement(WorkspaceView, {
+          starters: [starterBundle],
+          activeBundle: starterBundle,
+          onSelectBundle: () => {},
+          signedIn: false,
+        }),
+      );
+      expect(desktopHtml).toContain("LEARNING MAP (LR)");
+      expect(desktopHtml).toContain("ws-layout-lr");
+    } finally {
+      if (originalWindow !== undefined) {
+        Object.defineProperty(globalThis, "window", originalWindow);
+      } else {
+        delete (globalThis as { window?: unknown }).window;
+      }
+    }
   });
 });

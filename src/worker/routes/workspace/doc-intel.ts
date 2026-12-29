@@ -6,148 +6,53 @@ import {
   validateDocUpload,
   type DocIntelProviderId,
 } from "../../../shared/doc-intel.js";
+import type { CreditPolicy } from "../../credits.js";
+import { readBatchRows } from "../../d1-rows.js";
 import type { AppEnv } from "../../env.js";
 import {
   jsonResponse,
-  readBoundedBytes,
+  readBoundedFormData,
   requireCsrf,
   requireSession,
-  setDebugInfo,
   type AppContext,
   type AppVariables,
 } from "../../http-utils.js";
-import { pollAzureDocJob, submitAzureDocJob } from "../../providers/doc-intel/azure.js";
+import { submitAzureDocJob } from "../../providers/doc-intel/azure.js";
 import {
   DEFAULT_SARVAM_DOC_AI_BASE_URL,
-  pollSarvamDocJob,
   submitSarvamDocJob,
 } from "../../providers/doc-intel/sarvam.js";
-import { assertSafeHttpsUrl } from "../../security.js";
-import { resolveAiCredentials } from "./ai-credentials.js";
+import { parseCreditPolicyRows } from "../../settings-store.js";
+import {
+  buildSavedByokStatement,
+  normalizeSessionApiKey,
+  parseAppSettingRow,
+  parseSavedByokRow,
+  resolveAiCredentialsFromSavedRow,
+  type ResolvedAiCreds,
+  type SavedByokRow,
+} from "./ai-credentials.js";
+import {
+  AZURE_CREDENTIAL_SOURCE,
+  buildUserPreferredDocProviderStatement,
+  parseExplicitProviderParam,
+  parseUserPreferredDocProviderRow,
+  readAzureSessionHeaders,
+  recordDocIntelJobOwnership,
+  recordDocIntelUpstreamDebug,
+  resolvePreferredDocProvider,
+} from "./doc-intel-helpers.js";
+import { handlePollDocIntelJob } from "./doc-intel-poll.js";
 import {
   acquireHostedCreditReservation,
-  checkHostedCreditPolicy,
+  buildCreditPolicyStatement,
   estimateDocIntelInr,
+  evaluateHostedCreditPolicy,
   releaseHostedCreditReservation,
+  runHostedPreflight,
   settleHostedCreditReservation,
   type HostedCreditReservation,
 } from "./hosted-credits.js";
-
-const SAFE_JOB_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
-const DOC_INTEL_JOB_TTL_MS = 2 * 60 * 60 * 1000;
-const AZURE_CREDENTIAL_SOURCE = "azure_byok";
-
-async function recordDocIntelJobOwnership(
-  db: D1Database,
-  params: {
-    readonly jobId: string;
-    readonly provider: DocIntelProviderId;
-    readonly userId: string;
-    readonly credentialSource: string;
-    readonly nowMs: number;
-  },
-): Promise<boolean> {
-  const result = await db
-    .prepare(
-      `INSERT INTO doc_intel_jobs (job_id, provider, user_id, credential_source, created_at, expires_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-       ON CONFLICT(provider, job_id) DO UPDATE SET
-         user_id = excluded.user_id,
-         credential_source = excluded.credential_source,
-         created_at = excluded.created_at,
-         expires_at = excluded.expires_at
-       WHERE doc_intel_jobs.expires_at <= excluded.created_at
-          OR doc_intel_jobs.user_id = excluded.user_id`,
-    )
-    .bind(
-      params.jobId,
-      params.provider,
-      params.userId,
-      params.credentialSource,
-      params.nowMs,
-      params.nowMs + DOC_INTEL_JOB_TTL_MS,
-    )
-    .run();
-  return (result.meta.changes ?? 0) === 1;
-}
-
-async function readUserPreferredDocProvider(
-  db: D1Database,
-  userId: string,
-): Promise<DocIntelProviderId> {
-  const row = await db
-    .prepare(`SELECT doc_intel_provider FROM user_preferences WHERE user_id = ?1`)
-    .bind(userId)
-    .first<{ doc_intel_provider: string }>();
-  return row?.doc_intel_provider === "azure" ? "azure" : "sarvam";
-}
-
-function parseProviderParam(
-  raw: string | undefined,
-  fallback: DocIntelProviderId,
-): DocIntelProviderId | null {
-  if (raw === undefined || raw.length === 0) return fallback;
-  if (raw === "azure") return "azure";
-  if (raw === "sarvam") return "sarvam";
-  return null;
-}
-
-function recordDocIntelUpstreamDebug(
-  c: AppContext,
-  stage: "doc_intel_submit" | "doc_intel_poll",
-  provider: DocIntelProviderId,
-  err: unknown,
-): void {
-  const errName = err instanceof Error ? err.name : "UnknownError";
-  const statusMatch = err instanceof Error ? /\bstatus\s+(\d{3})\b/i.exec(err.message) : null;
-  setDebugInfo(c, {
-    stage,
-    provider,
-    errorName: errName,
-    ...(statusMatch?.[1] !== undefined ? { upstreamStatus: Number(statusMatch[1]) } : {}),
-  });
-}
-
-function readAzureSessionHeaders(c: AppContext):
-  | { readonly ok: true; readonly endpoint: string; readonly apiKey: string }
-  | { readonly ok: false; readonly response: Response } {
-  const requestId = c.get("requestId");
-  const endpoint = (c.req.header("X-Azure-Doc-Endpoint") ?? "").trim();
-  const apiKey = (c.req.header("X-Azure-Doc-Key") ?? "").trim();
-  if (endpoint.length === 0 || apiKey.length < 8) {
-    return {
-      ok: false,
-      response: jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 400,
-          responseCode: "AZURE_CONFIG_REQUIRED",
-          message: "Configure your session Azure Document Intelligence endpoint and API key in Settings.",
-          retryable: false,
-        }),
-      ),
-    };
-  }
-  try {
-    assertSafeHttpsUrl(endpoint);
-  } catch {
-    return {
-      ok: false,
-      response: jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 400,
-          responseCode: "UNSAFE_ENDPOINT_URL",
-          message: "Azure Document Intelligence endpoint must be a valid HTTPS URL on port 443.",
-          retryable: false,
-        }),
-      ),
-    };
-  }
-  return { ok: true, endpoint, apiKey };
-}
 
 /**
  * Registers authenticated Document Intelligence upload/poll routes:
@@ -171,31 +76,11 @@ export function registerWorkspaceDocIntelRoutes(
       return csrfErr;
     }
 
-    const boundedBody = await readBoundedBytes(c, DOC_INTEL_LIMITS.maxMultipartPayloadBytes);
-    if (!boundedBody.ok) {
-      return boundedBody.response;
+    const boundedForm = await readBoundedFormData(c, DOC_INTEL_LIMITS.maxMultipartPayloadBytes);
+    if (!boundedForm.ok) {
+      return boundedForm.response;
     }
-
-    const contentType = c.req.header("Content-Type") ?? "";
-    let formData: FormData;
-    try {
-      const boundedResponse =
-        contentType.length > 0
-          ? new Response(boundedBody.bytes, { headers: { "Content-Type": contentType } })
-          : new Response(boundedBody.bytes);
-      formData = await boundedResponse.formData();
-    } catch {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 400,
-          responseCode: "INVALID_MULTIPART",
-          message: "Expected a valid multipart/form-data upload.",
-          retryable: false,
-        }),
-      );
-    }
+    const { formData } = boundedForm;
 
     const files = formData.getAll("file").filter((entry): entry is File => entry instanceof File);
     if (files.length !== DOC_INTEL_LIMITS.maxFilesPerRequest) {
@@ -225,7 +110,6 @@ export function registerWorkspaceDocIntelRoutes(
       );
     }
 
-    const preferredProvider = await readUserPreferredDocProvider(auth.db, auth.session.userId);
     const rawProvider = formData.get("provider");
     if (rawProvider !== null && typeof rawProvider !== "string") {
       return jsonResponse<null>(
@@ -239,11 +123,10 @@ export function registerWorkspaceDocIntelRoutes(
         }),
       );
     }
-    const provider = parseProviderParam(
-      typeof rawProvider === "string" ? rawProvider.trim().toLowerCase() : undefined,
-      preferredProvider,
+    const parsedProvider = parseExplicitProviderParam(
+      typeof rawProvider === "string" ? rawProvider : undefined,
     );
-    if (provider === null) {
+    if (!parsedProvider.ok) {
       return jsonResponse<null>(
         requestId,
         errorEnvelope({
@@ -272,6 +155,54 @@ export function registerWorkspaceDocIntelRoutes(
           retryable: false,
         }),
       );
+    }
+
+    const now = Date.now();
+    const rawSessionKey = c.req.header("X-Sarvam-Key") ?? null;
+    const normalizedSessionKey = normalizeSessionApiKey(rawSessionKey);
+    let provider: DocIntelProviderId;
+    let preFetchedByok: SavedByokRow | null = null;
+    let preFetchedPolicy: CreditPolicy | null = null;
+    let hasPreFetchedAuth = false;
+
+    if (parsedProvider.provider !== null) {
+      provider = parsedProvider.provider;
+    } else {
+      const hasSessionKey = normalizedSessionKey !== null;
+      const hasEncryptionKey =
+        c.env.CREDENTIAL_ENCRYPTION_KEY !== undefined &&
+        c.env.CREDENTIAL_ENCRYPTION_KEY.length > 0;
+      const hasHostedKey = c.env.SARVAM_API_KEY !== undefined && c.env.SARVAM_API_KEY.length > 0;
+
+      const batchStmts: D1PreparedStatement[] = [
+        buildUserPreferredDocProviderStatement(auth.db, auth.session.userId),
+      ];
+      let byokBatchIndex = -1;
+      let policyBatchIndex = -1;
+
+      if (!hasSessionKey) {
+        if (hasEncryptionKey) {
+          byokBatchIndex = batchStmts.length;
+          batchStmts.push(buildSavedByokStatement(auth.db, auth.session.userId, now));
+        }
+        if (hasHostedKey) {
+          policyBatchIndex = batchStmts.length;
+          batchStmts.push(buildCreditPolicyStatement(auth.db));
+        }
+      }
+
+      const batchResults = await auth.db.batch(batchStmts);
+      const prefRow = readBatchRows(batchResults[0], parseUserPreferredDocProviderRow)[0];
+      provider = resolvePreferredDocProvider(prefRow);
+      preFetchedByok =
+        byokBatchIndex >= 0
+          ? (readBatchRows(batchResults[byokBatchIndex], parseSavedByokRow)[0] ?? null)
+          : null;
+      if (policyBatchIndex >= 0) {
+        const policyRows = readBatchRows(batchResults[policyBatchIndex], parseAppSettingRow);
+        preFetchedPolicy = parseCreditPolicyRows(policyRows, now);
+      }
+      hasPreFetchedAuth = true;
     }
 
     const headerBuffer = await file.slice(0, 8).arrayBuffer();
@@ -345,26 +276,51 @@ export function registerWorkspaceDocIntelRoutes(
         );
       }
 
-      const now = Date.now();
-      const sessionKey = c.req.header("X-Sarvam-Key") ?? null;
-      const creds = await resolveAiCredentials(
-        auth.db,
-        c.env,
-        auth.session.userId,
-        sessionKey,
-        now,
-      );
-      if (creds === null) {
-        return jsonResponse<null>(
-          requestId,
-          errorEnvelope({
-            requestId,
-            statusCode: 503,
-            responseCode: "AI_PROVIDER_UNCONFIGURED",
-            message: "No hosted or BYOK Sarvam API key is configured for Document AI.",
-            retryable: false,
-          }),
+      let creds: ResolvedAiCreds;
+      let policy: CreditPolicy | null = null;
+      if (hasPreFetchedAuth) {
+        const resolved = await resolveAiCredentialsFromSavedRow(
+          c.env,
+          auth.session.userId,
+          normalizedSessionKey,
+          preFetchedByok,
         );
+        if (resolved === null) {
+          return jsonResponse<null>(
+            requestId,
+            errorEnvelope({
+              requestId,
+              statusCode: 503,
+              responseCode: "AI_PROVIDER_UNCONFIGURED",
+              message: "No hosted or BYOK Sarvam API key is configured for Document AI.",
+              retryable: false,
+            }),
+          );
+        }
+        creds = resolved;
+        if (creds.source === "hosted") {
+          const evaluated = evaluateHostedCreditPolicy(
+            preFetchedPolicy ?? parseCreditPolicyRows([], now),
+            requestId,
+          );
+          if (!evaluated.ok) {
+            return evaluated.response;
+          }
+          policy = evaluated.policy;
+        }
+      } else {
+        const preflight = await runHostedPreflight(auth.db, c.env, {
+          requestId,
+          userId: auth.session.userId,
+          sessionApiKey: rawSessionKey,
+          nowMs: now,
+          unconfiguredMessage: "No hosted or BYOK Sarvam API key is configured for Document AI.",
+        });
+        if (!preflight.ok) {
+          return preflight.response;
+        }
+        creds = preflight.creds;
+        policy = preflight.policy;
       }
 
       if (creds.source === "hosted") {
@@ -374,6 +330,7 @@ export function registerWorkspaceDocIntelRoutes(
           userId: auth.session.userId,
           estimatedInr,
           nowMs: now,
+          ...(policy !== null ? { policy } : {}),
         });
         if (!reserveRes.ok) {
           return reserveRes.response;
@@ -417,7 +374,17 @@ export function registerWorkspaceDocIntelRoutes(
       }
 
       if (reservation !== null) {
-        await settleHostedCreditReservation(auth.db, reservation, reservation.estimatedInr, Date.now());
+        try {
+          await settleHostedCreditReservation(
+            auth.db,
+            reservation,
+            reservation.estimatedInr,
+            Date.now(),
+          );
+        } catch (settleErr: unknown) {
+          // Job ownership is already recorded; do not refund or fail the 202 response.
+          recordDocIntelUpstreamDebug(c, "doc_intel_credit_settle", provider, settleErr);
+        }
       }
 
       return jsonResponse(
@@ -458,168 +425,5 @@ export function registerWorkspaceDocIntelRoutes(
     }
   });
 
-  app.get("/api/doc-intel/jobs/:jobId", async (c: AppContext) => {
-    const requestId = c.get("requestId");
-    const auth = await requireSession(c);
-    if (!auth.ok) {
-      return auth.response;
-    }
-
-    const jobId = c.req.param("jobId") ?? "";
-    if (!SAFE_JOB_ID_RE.test(jobId)) {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 400,
-          responseCode: "INVALID_JOB_ID",
-          message: "Invalid document job identifier.",
-          retryable: false,
-        }),
-      );
-    }
-
-    const preferredProvider = await readUserPreferredDocProvider(auth.db, auth.session.userId);
-    const provider = parseProviderParam(
-      c.req.query("provider")?.trim().toLowerCase(),
-      preferredProvider,
-    );
-    if (provider === null) {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 400,
-          responseCode: "INVALID_PROVIDER",
-          message: "Document extraction provider must be 'sarvam' or 'azure'.",
-          retryable: false,
-        }),
-      );
-    }
-
-    const now = Date.now();
-    const ownedJob = await auth.db
-      .prepare(
-        `SELECT credential_source
-         FROM doc_intel_jobs
-         WHERE provider = ?1 AND job_id = ?2 AND user_id = ?3 AND expires_at > ?4`,
-      )
-      .bind(provider, jobId, auth.session.userId, now)
-      .first<{ credential_source: string }>();
-
-    if (ownedJob === null) {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 404,
-          responseCode: "JOB_NOT_FOUND",
-          message: "Document extraction job was not found or has expired.",
-          retryable: false,
-        }),
-      );
-    }
-
-    try {
-      if (provider === "azure") {
-        if (ownedJob.credential_source !== AZURE_CREDENTIAL_SOURCE) {
-          return jsonResponse<null>(
-            requestId,
-            errorEnvelope({
-              requestId,
-              statusCode: 404,
-              responseCode: "JOB_NOT_FOUND",
-              message: "Document extraction job was not found or has expired.",
-              retryable: false,
-            }),
-          );
-        }
-        const azureHeaders = readAzureSessionHeaders(c);
-        if (!azureHeaders.ok) {
-          return azureHeaders.response;
-        }
-        const poll = await pollAzureDocJob(
-          { endpoint: azureHeaders.endpoint, apiKey: azureHeaders.apiKey },
-          jobId,
-        );
-        return jsonResponse(
-          requestId,
-          okEnvelope({
-            requestId,
-            data: poll,
-            message: `Document job status: ${poll.status}.`,
-          }),
-        );
-      }
-
-      const sessionKey = c.req.header("X-Sarvam-Key") ?? null;
-      const creds = await resolveAiCredentials(
-        auth.db,
-        c.env,
-        auth.session.userId,
-        sessionKey,
-        now,
-      );
-      if (creds === null) {
-        return jsonResponse<null>(
-          requestId,
-          errorEnvelope({
-            requestId,
-            statusCode: 503,
-            responseCode: "AI_PROVIDER_UNCONFIGURED",
-            message: "No hosted or BYOK Sarvam API key is configured for Document AI.",
-            retryable: false,
-          }),
-        );
-      }
-
-      if (creds.source !== ownedJob.credential_source) {
-        return jsonResponse<null>(
-          requestId,
-          errorEnvelope({
-            requestId,
-            statusCode: 404,
-            responseCode: "JOB_NOT_FOUND",
-            message: "Document extraction job was not found or has expired.",
-            retryable: false,
-          }),
-        );
-      }
-
-      if (creds.source === "hosted") {
-        const policyRes = await checkHostedCreditPolicy(auth.db, requestId, now);
-        if (!policyRes.ok) {
-          return policyRes.response;
-        }
-      }
-
-      const poll = await pollSarvamDocJob(
-        {
-          baseUrl: c.env.DOC_AI_BASE_URL ?? DEFAULT_SARVAM_DOC_AI_BASE_URL,
-          apiKey: creds.apiKey,
-        },
-        jobId,
-      );
-      return jsonResponse(
-        requestId,
-        okEnvelope({
-          requestId,
-          data: poll,
-          message: `Document job status: ${poll.status}.`,
-        }),
-      );
-    } catch (err: unknown) {
-      recordDocIntelUpstreamDebug(c, "doc_intel_poll", provider, err);
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 502,
-          responseCode: "DOC_INTEL_UPSTREAM_FAILED",
-          message: "Could not check document extraction status.",
-          retryable: true,
-        }),
-      );
-    }
-  });
+  app.get("/api/doc-intel/jobs/:jobId", handlePollDocIntelJob);
 }

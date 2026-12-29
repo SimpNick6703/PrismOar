@@ -1,12 +1,14 @@
-import { Hono } from "hono";
+import { Hono } from "hono/tiny";
 import {
   errorEnvelope,
   okEnvelope,
   resolveRequestId,
 } from "../shared/api-envelope.js";
+import { parseRecord, parseString } from "../shared/runtime-guards.js";
 import { DisabledArchiveSink, PostgresHttpSink } from "./archive/archive-sink.js";
 import { applyCorsHeaders, handleCorsPreflight } from "./cors.js";
 import { decryptWithAad } from "./crypto.js";
+import { readBatchRows } from "./d1-rows.js";
 import type { AppEnv } from "./env.js";
 import {
   applySecurityHeaders,
@@ -26,9 +28,60 @@ import {
 import { registerAdminRoutes } from "./routes/admin.js";
 import { registerAuthRoutes } from "./routes/auth-routes.js";
 import { registerWorkspaceRoutes } from "./routes/workspace.js";
-import { getAppSetting } from "./settings-store.js";
+import {
+  buildGetAppSettingsStatement,
+  getAppSettings,
+  parseAppSettingRow,
+  parseAppSettingsRows,
+} from "./settings-store.js";
 
 export { buildCspHeader };
+
+export const VALID_SPA_ROUTES: ReadonlySet<string> = new Set([
+  "/",
+  "/workspace",
+  "/diff",
+  "/settings",
+  "/admin",
+  "/privacy",
+  "/terms",
+]);
+
+const NOT_FOUND_HTML = [
+  "<!doctype html>",
+  '<html lang="en">',
+  "<head>",
+  '<meta charset="UTF-8" />',
+  '<meta name="viewport" content="width=device-width, initial-scale=1.0" />',
+  '<meta name="robots" content="noindex, nofollow" />',
+  "<title>Page Not Found - PrismOar</title>",
+  "</head>",
+  "<body>",
+  "<main>",
+  "<h1>404 - Page Not Found</h1>",
+  '<p>The requested page does not exist. Return to <a href="/">PrismOar</a>.</p>',
+  "</main>",
+  "</body>",
+  "</html>",
+].join("");
+
+/**
+ * Returns the canonical non-trailing-slash path for non-root, non-API/auth
+ * trailing-slash requests, or null when no redirect should occur.
+ * Leading duplicate slashes are collapsed to prevent protocol-relative redirects.
+ */
+export function normalizeTrailingSlashPath(pathname: string): string | null {
+  if (
+    pathname.length <= 1 ||
+    !pathname.endsWith("/") ||
+    pathname.startsWith("/api/") ||
+    pathname.startsWith("/auth/")
+  ) {
+    return null;
+  }
+  const trimmed = pathname.replace(/^\/+/, "").replace(/\/+$/, "");
+  return trimmed.length === 0 ? "/" : `/${trimmed}`;
+}
 
 interface HealthPayload {
   readonly status: "ok";
@@ -109,6 +162,22 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
 
     if (c.req.method.toUpperCase() === "OPTIONS") {
       return handleCorsPreflight(requestId, origin, c.env);
+    }
+
+    const reqMethod = c.req.method.toUpperCase();
+    if (reqMethod === "GET" || reqMethod === "HEAD") {
+      const normalizedPath = normalizeTrailingSlashPath(c.req.path);
+      if (normalizedPath !== null) {
+        const parsedUrl = new URL(c.req.url);
+        const location = `${normalizedPath}${parsedUrl.search}`;
+        const redirectRes = new Response(null, {
+          status: 301,
+          headers: { Location: location },
+        });
+        applySecurityHeaders(redirectRes.headers, requestId);
+        applyCorsHeaders(redirectRes.headers, origin, c.env);
+        return redirectRes;
+      }
     }
 
     await next();
@@ -210,18 +279,50 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
   registerWorkspaceRoutes(app);
   registerAdminRoutes(app);
 
-  app.notFound((c: AppContext) => {
+  app.notFound(async (c: AppContext) => {
     const requestId = c.get("requestId") ?? resolveRequestId(null);
-    return jsonResponse<null>(
-      requestId,
-      errorEnvelope({
+    const path = c.req.path;
+
+    if (path.startsWith("/api/") || path.startsWith("/auth/")) {
+      return jsonResponse<null>(
         requestId,
-        statusCode: 404,
-        responseCode: "NOT_FOUND",
-        message: "Route not found.",
-        retryable: false,
-      }),
-    );
+        errorEnvelope({
+          requestId,
+          statusCode: 404,
+          responseCode: "NOT_FOUND",
+          message: "Route not found.",
+          retryable: false,
+        }),
+      );
+    }
+
+    const method = c.req.method.toUpperCase();
+    if (
+      (method === "GET" || method === "HEAD") &&
+      VALID_SPA_ROUTES.has(path) &&
+      c.env.ASSETS !== undefined
+    ) {
+      const indexUrl = new URL("/", c.req.url);
+      const assetResponse = await c.env.ASSETS.fetch(
+        new Request(indexUrl, {
+          method,
+          headers: c.req.raw.headers,
+        }),
+      );
+      return new Response(method === "HEAD" ? null : assetResponse.body, {
+        status: assetResponse.status,
+        statusText: assetResponse.statusText,
+        headers: new Headers(assetResponse.headers),
+      });
+    }
+
+    return new Response(method === "HEAD" ? null : NOT_FOUND_HTML, {
+      status: 404,
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "X-Robots-Tag": "noindex",
+      },
+    });
   });
 
   app.onError((_err: Error, c: AppContext) => {
@@ -245,23 +346,39 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
 
 const app = createApp();
 
+interface EncryptedSecretRow {
+  readonly ciphertext: string;
+  readonly iv: string;
+}
+
+function parseEncryptedSecretRow(value: unknown): EncryptedSecretRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) {
+    return null;
+  }
+  const ciphertext = parseString(rec["ciphertext"]);
+  const iv = parseString(rec["iv"]);
+  if (ciphertext === null || iv === null) {
+    return null;
+  }
+  return { ciphertext, iv };
+}
+
 async function resolvePostgresSyncAuthToken(
-  db: D1Database,
+  secretRow: EncryptedSecretRow | null,
   env: AppEnv,
 ): Promise<string | undefined> {
-  if (env.CREDENTIAL_ENCRYPTION_KEY !== undefined && env.CREDENTIAL_ENCRYPTION_KEY.length > 0) {
+  if (
+    secretRow !== null &&
+    env.CREDENTIAL_ENCRYPTION_KEY !== undefined &&
+    env.CREDENTIAL_ENCRYPTION_KEY.length > 0
+  ) {
     try {
-      const row = await db
-        .prepare(`SELECT ciphertext, iv FROM encrypted_secrets WHERE key = ?1`)
-        .bind("postgres_sync.auth_token")
-        .first<{ ciphertext: string; iv: string }>();
-      if (row !== null) {
-        const decrypted = (
-          await decryptWithAad(row, env.CREDENTIAL_ENCRYPTION_KEY, "postgres_sync.auth_token")
-        ).trim();
-        if (decrypted.length > 0) {
-          return decrypted;
-        }
+      const decrypted = (
+        await decryptWithAad(secretRow, env.CREDENTIAL_ENCRYPTION_KEY, "postgres_sync.auth_token")
+      ).trim();
+      if (decrypted.length > 0) {
+        return decrypted;
       }
     } catch {
       // Fall back cleanly to environment binding without exposing secret details.
@@ -314,19 +431,48 @@ const worker = {
     const nowMs = Date.now();
     const runTask = async (): Promise<void> => {
       if (controller.cron === "0 * * * *") {
-        const mode = await getAppSetting(db, "postgres_sync.mode");
-        const flushDaysRaw = await getAppSetting(db, "postgres_sync.flush_after_days");
+        const settings = await getAppSettings(db, [
+          "postgres_sync.mode",
+          "postgres_sync.flush_after_days",
+        ]);
+        const mode = settings.get("postgres_sync.mode");
+        const flushDaysRaw = settings.get("postgres_sync.flush_after_days");
         const flushDays = typeof flushDaysRaw === "number" ? flushDaysRaw : 30;
         const resolvedSyncMode = typeof mode === "string" ? mode : "disabled";
-        await flushAgedSyncedRows(db, flushDays, nowMs, resolvedSyncMode);
-        await expireExportedRepos(db, 20, nowMs);
+        await Promise.all([
+          flushAgedSyncedRows(db, flushDays, nowMs, resolvedSyncMode),
+          expireExportedRepos(db, 20, nowMs),
+        ]);
         return;
       }
 
-      const mode = await getAppSetting(db, "postgres_sync.mode");
-      const endpointRaw = await getAppSetting(db, "postgres_sync.http_endpoint");
+      const hasEncryptionKey =
+        env.CREDENTIAL_ENCRYPTION_KEY !== undefined && env.CREDENTIAL_ENCRYPTION_KEY.length > 0;
+      let settings: ReadonlyMap<string, unknown>;
+      let secretRow: EncryptedSecretRow | null = null;
+      if (hasEncryptionKey) {
+        const [settingsRes, secretRes] = await db.batch([
+          buildGetAppSettingsStatement(db, [
+            "postgres_sync.mode",
+            "postgres_sync.http_endpoint",
+          ]),
+          db
+            .prepare(`SELECT ciphertext, iv FROM encrypted_secrets WHERE key = ?1 LIMIT 1`)
+            .bind("postgres_sync.auth_token"),
+        ]);
+        settings = parseAppSettingsRows(readBatchRows(settingsRes, parseAppSettingRow));
+        secretRow = readBatchRows(secretRes, parseEncryptedSecretRow)[0] ?? null;
+      } else {
+        settings = await getAppSettings(db, [
+          "postgres_sync.mode",
+          "postgres_sync.http_endpoint",
+        ]);
+      }
+
+      const mode = settings.get("postgres_sync.mode");
+      const endpointRaw = settings.get("postgres_sync.http_endpoint");
       const authToken =
-        mode === "http" ? await resolvePostgresSyncAuthToken(db, env) : undefined;
+        mode === "http" ? await resolvePostgresSyncAuthToken(secretRow, env) : undefined;
       const sink =
         mode === "http"
           ? new PostgresHttpSink({

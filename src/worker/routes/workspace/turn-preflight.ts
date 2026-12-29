@@ -7,12 +7,18 @@ import {
   parseString,
 } from "../../../shared/runtime-guards.js";
 import { MAX_CONTEXT_LENGTH, MIN_CONTEXT_LENGTH } from "../../compaction.js";
-import { decryptWithAad } from "../../crypto.js";
 import { readBatchRows } from "../../d1-rows.js";
 import type { AppContext } from "../../http-utils.js";
 import { moderateInput } from "../../providers/moderation/openai-moderation.js";
 import type { AppSettingRow } from "../../settings-store.js";
-import type { ResolvedAiCreds } from "./ai-credentials.js";
+import {
+  buildSavedByokStatement,
+  normalizeSessionApiKey,
+  parseAppSettingRow,
+  parseSavedByokRow,
+  resolveAiCredentialsFromSavedRow,
+  type ResolvedAiCreds,
+} from "./ai-credentials.js";
 import { checkHostedModelAllowed } from "./turn-credits.js";
 
 const MAX_ACTIVE_NODE_CONTEXT_CHARS = 500;
@@ -81,27 +87,6 @@ function parseModerationPrefRow(value: unknown): { readonly moderation_opt_out: 
   return { moderation_opt_out: moderationOptOut };
 }
 
-function parseSavedByokRow(
-  value: unknown,
-): { readonly ciphertext: string; readonly iv: string; readonly preferred_model: string | null } | null {
-  const rec = parseRecord(value);
-  if (rec === null) return null;
-  const ciphertext = parseString(rec["ciphertext"]);
-  const iv = parseString(rec["iv"]);
-  const preferredModel = rec["preferred_model"];
-  if (ciphertext === null || iv === null || !isNullableString(preferredModel)) return null;
-  return { ciphertext, iv, preferred_model: preferredModel };
-}
-
-function parseAppSettingRow(value: unknown): AppSettingRow | null {
-  const rec = parseRecord(value);
-  if (rec === null) return null;
-  const key = parseString(rec["key"]);
-  const valueJson = parseString(rec["value_json"]);
-  if (key === null || valueJson === null) return null;
-  return { key, value_json: valueJson };
-}
-
 /**
  * Executes Wave 1 of POST /api/threads/:id/turn:
  * - Single batched D1 read for thread, moderation preference, saved BYOK, and credit policies
@@ -118,8 +103,8 @@ export async function runTurnPreflight(params: {
   readonly now: number;
 }): Promise<TurnPreflightResult> {
   const { c, db, requestId, userId, threadId, body, now } = params;
-  const sessionKey = c.req.header("X-Sarvam-Key") ?? null;
-  const hasSessionKey = sessionKey !== null && sessionKey.length > 0;
+  const sessionKey = normalizeSessionApiKey(c.req.header("X-Sarvam-Key"));
+  const hasSessionKey = sessionKey !== null;
   const hasEncryptionKey =
     c.env.CREDENTIAL_ENCRYPTION_KEY !== undefined && c.env.CREDENTIAL_ENCRYPTION_KEY.length > 0;
 
@@ -146,16 +131,7 @@ export async function runTurnPreflight(params: {
   if (!hasSessionKey) {
     if (hasEncryptionKey) {
       byokBatchIndex = preReadStmts.length;
-      preReadStmts.push(
-        db
-          .prepare(
-            `SELECT ciphertext, iv, preferred_model
-             FROM byok_credentials
-             WHERE user_id = ?1 AND expires_at > ?2
-             LIMIT 1`,
-          )
-          .bind(userId, now),
-      );
+      preReadStmts.push(buildSavedByokStatement(db, userId, now));
     }
     policyBatchIndex = preReadStmts.length;
     preReadStmts.push(
@@ -253,46 +229,11 @@ export async function runTurnPreflight(params: {
     }
   }
 
-  const hostedBase = (c.env.HOSTED_AI_BASE_URL ?? "https://api.sarvam.ai/v2").trim();
-  let creds: ResolvedAiCreds | null = null;
-  if (hasSessionKey) {
-    creds = {
-      baseUrl: hostedBase,
-      apiKey: sessionKey,
-      source: "byok_session",
-      preferredModel: "sarvam-105b",
-    };
-  } else {
-    if (byokBatchIndex >= 0 && hasEncryptionKey && c.env.CREDENTIAL_ENCRYPTION_KEY !== undefined) {
-      const savedRows = readBatchRows(preResults[byokBatchIndex], parseSavedByokRow);
-      const saved = savedRows[0] ?? null;
-      if (saved !== null) {
-        try {
-          const apiKey = await decryptWithAad(
-            { ciphertext: saved.ciphertext, iv: saved.iv },
-            c.env.CREDENTIAL_ENCRYPTION_KEY,
-            userId,
-          );
-          creds = {
-            baseUrl: hostedBase,
-            apiKey,
-            source: "byok_saved",
-            preferredModel: saved.preferred_model ?? "sarvam-105b",
-          };
-        } catch {
-          // Fall through to hosted key if decryption key rotated.
-        }
-      }
-    }
-    if (creds === null && c.env.SARVAM_API_KEY !== undefined && c.env.SARVAM_API_KEY.length > 0) {
-      creds = {
-        baseUrl: hostedBase,
-        apiKey: c.env.SARVAM_API_KEY,
-        source: "hosted",
-        preferredModel: "sarvam-105b",
-      };
-    }
-  }
+  const saved =
+    byokBatchIndex >= 0
+      ? (readBatchRows(preResults[byokBatchIndex], parseSavedByokRow)[0] ?? null)
+      : null;
+  const creds = await resolveAiCredentialsFromSavedRow(c.env, userId, sessionKey, saved);
 
   if (creds === null) {
     return {

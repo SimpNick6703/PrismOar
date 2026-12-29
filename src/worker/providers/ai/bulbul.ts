@@ -23,16 +23,8 @@ const ALLOWED_AUDIO_CONTENT_TYPES = new Set<string>([
   "audio/webm",
 ]);
 
-const BASE64_DECODE_TABLE = new Int8Array(128).fill(-1);
-{
-  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  for (let i = 0; i < alphabet.length; i += 1) {
-    BASE64_DECODE_TABLE[alphabet.charCodeAt(i)] = i;
-  }
-}
-
 interface Uint8ArrayWithFromBase64 {
-  fromBase64?: (input: string) => Uint8Array<ArrayBuffer>;
+  fromBase64(input: string): Uint8Array<ArrayBuffer>;
 }
 
 export interface BulbulConfig {
@@ -53,82 +45,6 @@ export interface SpeechResponse {
   readonly bytes: ArrayBuffer;
   readonly contentType: string;
   readonly headers: Readonly<Record<string, string>>;
-}
-
-/**
- * Decodes RFC 4648 base64 into a Uint8Array using a static lookup table without
- * creating intermediate binary strings via atob.
- */
-export function decodeBase64WithLookupTable(raw: string): Uint8Array<ArrayBuffer> {
-  const cleaned = /\s/.test(raw) ? raw.replace(/\s+/g, "") : raw;
-  const len = cleaned.length;
-  if (len === 0) {
-    return new Uint8Array(0);
-  }
-  if (len % 4 === 1) {
-    throw new Error("TTS response contained invalid base64 audio data.");
-  }
-  let padding = 0;
-  if (cleaned.endsWith("==")) {
-    padding = 2;
-  } else if (cleaned.endsWith("=")) {
-    padding = 1;
-  }
-  const effectiveLen = len - padding;
-  const outLen = Math.floor((effectiveLen * 3) / 4);
-  if (outLen > MAX_TTS_AUDIO_BYTES) {
-    throw new Error(`TTS decoded audio exceeds the ${MAX_TTS_AUDIO_BYTES}-byte limit.`);
-  }
-
-  const out = new Uint8Array(outLen);
-  let outPos = 0;
-  let i = 0;
-  const fullQuadsEnd = effectiveLen - (effectiveLen % 4);
-  while (i < fullQuadsEnd) {
-    const c0 = cleaned.charCodeAt(i);
-    const c1 = cleaned.charCodeAt(i + 1);
-    const c2 = cleaned.charCodeAt(i + 2);
-    const c3 = cleaned.charCodeAt(i + 3);
-    const v0 = c0 < 128 ? (BASE64_DECODE_TABLE[c0] ?? -1) : -1;
-    const v1 = c1 < 128 ? (BASE64_DECODE_TABLE[c1] ?? -1) : -1;
-    const v2 = c2 < 128 ? (BASE64_DECODE_TABLE[c2] ?? -1) : -1;
-    const v3 = c3 < 128 ? (BASE64_DECODE_TABLE[c3] ?? -1) : -1;
-    if ((v0 | v1 | v2 | v3) < 0) {
-      throw new Error("TTS response contained invalid base64 audio data.");
-    }
-    const triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
-    out[outPos] = (triple >>> 16) & 0xff;
-    out[outPos + 1] = (triple >>> 8) & 0xff;
-    out[outPos + 2] = triple & 0xff;
-    outPos += 3;
-    i += 4;
-  }
-
-  const rem = effectiveLen - i;
-  if (rem === 2) {
-    const c0 = cleaned.charCodeAt(i);
-    const c1 = cleaned.charCodeAt(i + 1);
-    const v0 = c0 < 128 ? (BASE64_DECODE_TABLE[c0] ?? -1) : -1;
-    const v1 = c1 < 128 ? (BASE64_DECODE_TABLE[c1] ?? -1) : -1;
-    if ((v0 | v1) < 0) {
-      throw new Error("TTS response contained invalid base64 audio data.");
-    }
-    out[outPos] = ((v0 << 2) | (v1 >>> 4)) & 0xff;
-  } else if (rem === 3) {
-    const c0 = cleaned.charCodeAt(i);
-    const c1 = cleaned.charCodeAt(i + 1);
-    const c2 = cleaned.charCodeAt(i + 2);
-    const v0 = c0 < 128 ? (BASE64_DECODE_TABLE[c0] ?? -1) : -1;
-    const v1 = c1 < 128 ? (BASE64_DECODE_TABLE[c1] ?? -1) : -1;
-    const v2 = c2 < 128 ? (BASE64_DECODE_TABLE[c2] ?? -1) : -1;
-    if ((v0 | v1 | v2) < 0) {
-      throw new Error("TTS response contained invalid base64 audio data.");
-    }
-    const pair = (v0 << 12) | (v1 << 6) | v2;
-    out[outPos] = (pair >>> 10) & 0xff;
-    out[outPos + 1] = (pair >>> 2) & 0xff;
-  }
-  return out;
 }
 
 function detectAudioMagicContentType(out: Uint8Array): string | null {
@@ -173,8 +89,8 @@ function detectAudioMagicContentType(out: Uint8Array): string | null {
 }
 
 /**
- * Decodes base64-encoded TTS audio using native Uint8Array.fromBase64 when available
- * (falling back to a lookup-table decoder) and validates MP3, OGG, or 12-byte RIFF....WAVE magic bytes.
+ * Decodes base64-encoded TTS audio using native Uint8Array.fromBase64
+ * and validates MP3, OGG, or 12-byte RIFF....WAVE magic bytes.
  */
 export function decodeBase64Audio(
   raw: string,
@@ -188,11 +104,12 @@ export function decodeBase64Audio(
     throw new Error(`TTS decoded audio exceeds the ${MAX_TTS_AUDIO_BYTES}-byte limit.`);
   }
 
-  const nativeFromBase64 = (Uint8Array as unknown as Uint8ArrayWithFromBase64).fromBase64;
-  const out =
-    typeof nativeFromBase64 === "function"
-      ? nativeFromBase64.call(Uint8Array, cleaned)
-      : decodeBase64WithLookupTable(cleaned);
+  let out: Uint8Array<ArrayBuffer>;
+  try {
+    out = (Uint8Array as unknown as Uint8ArrayWithFromBase64).fromBase64(cleaned);
+  } catch {
+    throw new Error("TTS response contained invalid base64 audio data.");
+  }
 
   if (out.byteLength > MAX_TTS_AUDIO_BYTES) {
     throw new Error(`TTS decoded audio exceeds the ${MAX_TTS_AUDIO_BYTES}-byte limit.`);

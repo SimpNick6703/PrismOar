@@ -8,12 +8,8 @@ import {
   type AppVariables,
 } from "../../http-utils.js";
 import { filterChatModels } from "../../providers/ai/openai-compat.js";
-import {
-  fetchModelsCached,
-  getHostedAllowedModels,
-  resolveAiCredentials,
-  setCachedHostedModelIds,
-} from "./ai-credentials.js";
+import { resolveAiCredentialsWithAllowlist } from "./ai-credentials.js";
+import { fetchModelsCached, setCachedHostedModelIds } from "./models-cache.js";
 
 /**
  * Registers the workspace /api/models discovery route.
@@ -29,7 +25,13 @@ export function registerWorkspaceModelRoutes(
     }
     const sessionKey = c.req.header("X-Sarvam-Key") ?? null;
     const now = Date.now();
-    const creds = await resolveAiCredentials(auth.db, c.env, auth.session.userId, sessionKey, now);
+    const { creds, hostedAllowedModels } = await resolveAiCredentialsWithAllowlist(
+      auth.db,
+      c.env,
+      auth.session.userId,
+      sessionKey,
+      now,
+    );
     if (creds === null) {
       return jsonResponse<null>(
         requestId,
@@ -53,9 +55,8 @@ export function registerWorkspaceModelRoutes(
           models.map((model) => model.id),
           now,
         );
-        const hostedAllowed = await getHostedAllowedModels(auth.db);
-        if (hostedAllowed !== null) {
-          const allowSet = new Set<string>(hostedAllowed);
+        if (hostedAllowedModels !== null) {
+          const allowSet = new Set<string>(hostedAllowedModels);
           models = models.filter((model) => allowSet.has(model.id));
         }
       }

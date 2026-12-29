@@ -1,6 +1,6 @@
 import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope, type ApiEnvelope } from "../../../shared/api-envelope.js";
-import { normalizeLearningMode } from "../../../shared/modes/registry.js";
+import { normalizeLearningMode } from "../../../shared/modes/mode-ids.js";
 import { asTrimmedString, parseRecord } from "../../../shared/runtime-guards.js";
 import { estimateTokens } from "../../compaction.js";
 import { sha256Hex } from "../../crypto.js";
@@ -17,7 +17,7 @@ import {
   THIRTY_DAYS_MS,
   parseJsonRecord,
   runWithOptionalIdempotency,
-} from "./ai-credentials.js";
+} from "./workspace-helpers.js";
 
 const IMPORT_INSERT_CHUNK_SIZE = 16;
 

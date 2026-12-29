@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
@@ -192,7 +194,8 @@ describe("header, footer, settings, overview, and toolbar polish", () => {
     expect(footerHtml).toContain(">Terms<");
     expect(footerHtml).toContain("health-pill");
     expect(footerHtml).not.toContain(">Board Duel<");
-    expect(appHtml).toContain('class="overview-duel-rail"');
+    expect(appHtml).toContain('<section class="overview-duel-rail" aria-label="Optional mini-game">');
+    expect(appHtml).not.toContain("<aside");
     expect(appHtml).toContain(">Board Duel<");
     expect(appHtml).not.toContain("minigame-dock");
     expect(appHtml).not.toContain("style=");
@@ -301,6 +304,7 @@ describe("header, footer, settings, overview, and toolbar polish", () => {
     expect(signedInWorkspace).not.toContain("Starter Notes &amp; Files");
     expect(signedInWorkspace).not.toContain("Hide Threads");
     expect(signedInWorkspace).not.toContain("Hide Chat");
+    expect(signedInWorkspace).not.toContain("<aside");
     expect(signedInWorkspace).not.toContain("style=");
   });
 
@@ -356,5 +360,109 @@ describe("header, footer, settings, overview, and toolbar polish", () => {
     );
     expect(landingHtml).toContain('placeholder="What do you want to learn?"');
     expect(landingHtml).not.toContain("style=");
+  });
+});
+
+function extractCssRuleBody(css: string, selector: string): string {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = css.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`));
+  if (match === null || match[1] === undefined) {
+    throw new Error(`Missing CSS rule for selector: ${selector}`);
+  }
+  return match[1];
+}
+
+function parseZIndex(ruleBody: string): number {
+  const match = ruleBody.match(/z-index\s*:\s*(\d+)/);
+  if (match === null || match[1] === undefined) {
+    throw new Error(`Missing z-index declaration in rule: ${ruleBody}`);
+  }
+  return Number(match[1]);
+}
+
+describe("mobile CSS stacking order, Export menu anchoring, and 24px target floors", () => {
+  const stylesCss = readFileSync(resolve(process.cwd(), "src/client/styles.css"), "utf8");
+  const mobileBlockStart = stylesCss.indexOf("@media (max-width: 640px)");
+  const mobileBlock = mobileBlockStart >= 0 ? stylesCss.slice(mobileBlockStart) : "";
+
+  it("keeps mobile .health-error-banner in normal flow while layering .view-as-ribbon > .topbar > lower overlays and preserving scroll-padding-top", () => {
+    expect(mobileBlockStart).toBeGreaterThan(-1);
+
+    const htmlRule = extractCssRuleBody(stylesCss, "html");
+    expect(htmlRule).toMatch(/scroll-padding-top\s*:\s*120px/);
+
+    const viewAsRule = extractCssRuleBody(mobileBlock, ".view-as-ribbon");
+    const topbarRule = extractCssRuleBody(mobileBlock, ".topbar");
+    const healthBannerRule = extractCssRuleBody(mobileBlock, ".health-error-banner");
+
+    expect(viewAsRule).toMatch(/position\s*:\s*sticky/);
+    expect(viewAsRule).toMatch(/top\s*:\s*0/);
+    expect(healthBannerRule).toMatch(/position\s*:\s*static/);
+    expect(healthBannerRule).toMatch(/top\s*:\s*auto/);
+    expect(healthBannerRule).toMatch(/z-index\s*:\s*auto/);
+    expect(healthBannerRule).not.toMatch(/position\s*:\s*sticky/);
+    expect(healthBannerRule).not.toMatch(/top\s*:\s*0/);
+    expect(topbarRule).toMatch(/position\s*:\s*relative/);
+
+    const viewAsZ = parseZIndex(viewAsRule);
+    const topbarZ = parseZIndex(topbarRule);
+    const exportMenuZ = parseZIndex(extractCssRuleBody(stylesCss, ".ws-export-menu-panel"));
+    const duelRailZ = parseZIndex(extractCssRuleBody(stylesCss, ".overview-duel-rail"));
+    const footerZ = parseZIndex(extractCssRuleBody(stylesCss, ".footer"));
+
+    expect(topbarZ).toBe(40);
+    expect(viewAsZ).toBeGreaterThan(topbarZ);
+    expect(topbarZ).toBeGreaterThan(exportMenuZ);
+    expect(exportMenuZ).toBeGreaterThan(duelRailZ);
+    expect(duelRailZ).toBeGreaterThan(footerZ);
+  });
+
+  it("anchors mobile .ws-export-menu-panel full-width to .ws-toolbar without left-edge clipping", () => {
+    const toolbarRule = extractCssRuleBody(mobileBlock, ".ws-toolbar");
+    const exportMenuRule = extractCssRuleBody(mobileBlock, ".ws-export-menu");
+    const exportPanelRule = extractCssRuleBody(mobileBlock, ".ws-export-menu-panel");
+
+    expect(toolbarRule).toMatch(/position\s*:\s*relative/);
+    expect(exportMenuRule).toMatch(/position\s*:\s*static/);
+    expect(exportPanelRule).toMatch(/left\s*:\s*0/);
+    expect(exportPanelRule).toMatch(/right\s*:\s*0/);
+    expect(exportPanelRule).toMatch(/min-width\s*:\s*0/);
+    expect(exportPanelRule).toMatch(/max-width\s*:\s*none/);
+  });
+
+  it("enforces --target-min (24px desktop, 28px mobile) across footer links, workspace header controls, and settings inputs", () => {
+    const rootRule = extractCssRuleBody(stylesCss, ":root");
+    expect(rootRule).toMatch(/--target-min\s*:\s*24px/);
+
+    const mobileRootRule = extractCssRuleBody(mobileBlock, ":root");
+    expect(mobileRootRule).toMatch(/--target-min\s*:\s*28px/);
+
+    const footerLinkRule = extractCssRuleBody(stylesCss, ".footer-links a");
+    expect(footerLinkRule).toMatch(/display\s*:\s*inline-flex/);
+    expect(footerLinkRule).toMatch(/align-items\s*:\s*center/);
+    expect(footerLinkRule).toMatch(/min-height\s*:\s*var\(--target-min\)/);
+    expect(footerLinkRule).toMatch(/min-width\s*:\s*var\(--target-min\)/);
+
+    for (const selector of [".ws-pane-toggle-btn", ".ws-listen-btn", ".ws-tts-lang-select"]) {
+      const rule = extractCssRuleBody(stylesCss, selector);
+      expect(rule, `${selector} min-height`).toMatch(/min-height\s*:\s*var\(--target-min\)/);
+      expect(rule, `${selector} min-width`).toMatch(/min-width\s*:\s*var\(--target-min\)/);
+    }
+
+    const checkRowRule = extractCssRuleBody(stylesCss, ".check-row");
+    expect(checkRowRule, ".check-row min-height").toMatch(/min-height\s*:\s*var\(--target-min\)/);
+
+    const checkRowCheckboxRule = extractCssRuleBody(stylesCss, '.check-row input[type="checkbox"]');
+    expect(checkRowCheckboxRule, '.check-row input[type="checkbox"] min-height').toMatch(
+      /min-height\s*:\s*var\(--target-min\)/,
+    );
+    expect(checkRowCheckboxRule, '.check-row input[type="checkbox"] min-width').toMatch(
+      /min-width\s*:\s*var\(--target-min\)/,
+    );
+
+    const rangeRule = extractCssRuleBody(stylesCss, 'input[type="range"]');
+    expect(rangeRule, 'input[type="range"] min-height').toMatch(
+      /min-height\s*:\s*var\(--target-min\)/,
+    );
   });
 });

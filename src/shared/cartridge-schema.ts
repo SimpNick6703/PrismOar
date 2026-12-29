@@ -148,6 +148,48 @@ export function validateSafeDocPath(filePath: string): ValidationResult {
   return ok();
 }
 
+type FileEntryValidationOutcome =
+  | {
+      readonly valid: true;
+      readonly byteLength: number;
+      readonly lineCount?: number;
+    }
+  | {
+      readonly valid: false;
+      readonly result: ValidationResult;
+    };
+
+function validateFileEntryWithMetrics(entry: BundleFile): FileEntryValidationOutcome {
+  const pathResult = validateSafeDocPath(entry.path);
+  if (!pathResult.valid) {
+    return { valid: false, result: pathResult };
+  }
+  if (entry.content.includes("\0")) {
+    return {
+      valid: false,
+      result: fail("BINARY_CONTENT", "Binary null bytes are not allowed in text files."),
+    };
+  }
+  const byteLength = UTF8_ENCODER.encode(entry.content).byteLength;
+  if (byteLength > LIMITS.maxFileBytes) {
+    return {
+      valid: false,
+      result: fail("FILE_TOO_LARGE", `File exceeds ${LIMITS.maxFileBytes} bytes.`),
+    };
+  }
+  if (getExtension(entry.path) === ".diff") {
+    const lineCount = countLines(entry.content);
+    if (lineCount > LIMITS.maxDiffLines) {
+      return {
+        valid: false,
+        result: fail("DIFF_TOO_LONG", `Diff exceeds ${LIMITS.maxDiffLines} lines.`),
+      };
+    }
+    return { valid: true, byteLength, lineCount };
+  }
+  return { valid: true, byteLength };
+}
+
 /**
  * Validates a single text/document entry for path safety, binary null bytes,
  * byte size limits, and diff line caps.
@@ -158,19 +200,9 @@ export function validateSafeDocPath(filePath: string): ValidationResult {
  * ```
  */
 export function validateFileEntry(entry: BundleFile): ValidationResult {
-  const pathResult = validateSafeDocPath(entry.path);
-  if (!pathResult.valid) {
-    return pathResult;
-  }
-  if (entry.content.includes("\0")) {
-    return fail("BINARY_CONTENT", "Binary null bytes are not allowed in text files.");
-  }
-  const byteLength = UTF8_ENCODER.encode(entry.content).byteLength;
-  if (byteLength > LIMITS.maxFileBytes) {
-    return fail("FILE_TOO_LARGE", `File exceeds ${LIMITS.maxFileBytes} bytes.`);
-  }
-  if (getExtension(entry.path) === ".diff" && countLines(entry.content) > LIMITS.maxDiffLines) {
-    return fail("DIFF_TOO_LONG", `Diff exceeds ${LIMITS.maxDiffLines} lines.`);
+  const outcome = validateFileEntryWithMetrics(entry);
+  if (!outcome.valid) {
+    return outcome.result;
   }
   return ok();
 }
@@ -292,15 +324,15 @@ export function validateBundle(bundle: CartridgeBundle): ValidationResult {
     }
     seenPaths.add(file.path);
 
-    const fileResult = validateFileEntry(file);
-    if (!fileResult.valid) {
-      return fileResult;
+    const fileOutcome = validateFileEntryWithMetrics(file);
+    if (!fileOutcome.valid) {
+      return fileOutcome.result;
     }
-    totalBytes += UTF8_ENCODER.encode(file.content).byteLength;
+    totalBytes += fileOutcome.byteLength;
     if (totalBytes > LIMITS.maxBundleBytes) {
       return fail("BUNDLE_TOO_LARGE", `Bundle exceeds ${LIMITS.maxBundleBytes} bytes.`);
     }
-    totalLines += countLines(file.content);
+    totalLines += fileOutcome.lineCount ?? countLines(file.content);
     if (totalLines > LIMITS.maxExportLines) {
       return fail("EXPORT_TOO_MANY_LINES", `Export exceeds ${LIMITS.maxExportLines} total lines.`);
     }

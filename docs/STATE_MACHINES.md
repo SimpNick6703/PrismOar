@@ -53,7 +53,7 @@ sequenceDiagram
 | **Git Export Head Commit** (`PATCH /api/threads/:id/export-git/head`) | `(repo_name, branch, head_sha)` + `expected_prev_sha` | Exact match -> `200 OK` (`noOp: true`, no duplicate `wal_outbox` entry) | Mismatched `expected_prev_sha` -> `409 HEAD_CONFLICT`; repo already `expired`/`deleted` -> `409 EXPORT_EXPIRED` |
 | **Conversation Turn** (`POST /api/threads/:id/turn`) | `Idempotency-Key` + `request_hash` | Replay stored `ApiEnvelope` (no re-moderation, no duplicate message, no double credit charge) | Different payload -> `422`; in-flight -> `409` |
 | **Create Thread + One-Time Title** (`POST /api/threads`) | `Idempotency-Key` + SQL guard `WHERE title_source = 'pending'` | Returns existing thread (`replayed: true`); title **cannot** overwrite `auto`, `fallback`, or `manual` | Title call failure transitions `'pending' -> 'fallback'` cleanly |
-| **Bulbul TTS** (`POST /api/threads/:id/tts`) | `Idempotency-Key` + `sha256(thread_id, text, voice, lang)` | Replay cached metadata / block double-click while in flight (`409`) | Upstream failure releases INR reservation |
+| **Bulbul TTS** (`POST /api/tts`) | `Idempotency-Key` + `sha256(thread_id, text, voice, lang)` | Replay cached metadata / block double-click while in flight (`409`) | Upstream failure releases INR reservation |
 | **Conversation Compaction** | Atomic `threads.compaction_lock_until` lease + unique `(thread_id, covered_up_to_msg_id)` | Concurrent tab sees active lease -> skip cleanly; already-compacted range -> no-op; never runs on model switch alone — runs synchronously only on next user prompt send, using the active model, then continues responding | Compaction failure clears lease, keeps all originals, falls back to tail window |
 | **Daily INR Credit Ledger** | `reservation_id` PK + SQL `WHERE status = 'reserved'` | Double `settle()` or double `release()` affects `0` rows -> **safe no-op** (never double-charges or double-refunds) | Expired `reserved` lease reclaimed by Cron (`status = 'released'`) |
 | **JSON Import** (`POST /api/threads/import-json`) | `import_hash` (canonical bundle SHA-256) + optional `Idempotency-Key` + `allowDuplicate` flag | Same active thread matching `import_hash` (when `!allowDuplicate`) -> returns existing thread (`replayed: true`) | Schema/extension/line/byte error fails atomically (zero partial rows) |
@@ -79,11 +79,10 @@ stateDiagram-v2
     pending_push --> active: "head patched with pushed SHA"
     pending_push --> expired: "push abandoned > 15m"
     active --> active: "prepare with matching hash (NO_CHANGES_TO_EXPORT)"
-    active --> expired: "now >= created_at + 24h (Cron)"
-    expired --> deleted: "Artifacts.delete() or NOT_FOUND"
-    deleted --> [*]
+    active --> expired: "now >= created_at + 24h (Cron marks D1 status = 'expired')"
+    expired --> [*]
 ```
-* **Guard:** Calling **Export to Git** when `status === 'active'`, `now < expires_at`, and `content_sha256 === threads.last_export_hash` returns `200 NO_CHANGES_TO_EXPORT` without touching Artifacts or quota.
+* **Guard:** Calling **Export to Git** when `status === 'active'`, `now < expires_at`, and `content_sha256 === threads.last_export_hash` returns `200 NO_CHANGES_TO_EXPORT` without touching Artifacts or quota. Hourly maintenance (`expireExportedRepos` in `src/worker/maintenance.ts`) marks up to `20` expired `exported_repos` rows as `status = 'expired'` in D1 per run without deleting Cloudflare Artifacts repositories.
 
 ### 3.2 Thread Title (`threads.title_source`)
 ```mermaid

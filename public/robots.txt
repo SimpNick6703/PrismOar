@@ -2,5 +2,9 @@ User-agent: *
 Allow: /
 Disallow: /api/
 Disallow: /auth/
-Disallow: /settings
 Disallow: /admin
+Disallow: /settings
+Disallow: /workspace
+Disallow: /diff
+
+Sitemap: https://prismoar.simpnick6703.dpdns.org/sitemap.xml

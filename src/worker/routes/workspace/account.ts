@@ -2,12 +2,16 @@ import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope } from "../../../shared/api-envelope.js";
 import { utcDateKey } from "../../../shared/format-time.js";
 import {
-  asTrimmedString,
   parseFiniteNumber,
   parseRecord,
   parseString,
 } from "../../../shared/runtime-guards.js";
-import { queryAuditLogs, writeAuditLog } from "../../audit.js";
+import {
+  buildAuditLogQueryStatement,
+  buildAuditLogStatement,
+  buildConditionalAuditLogStatement,
+  parseAuditLogRow,
+} from "../../audit.js";
 import { readBatchRows } from "../../d1-rows.js";
 import type { AppEnv } from "../../env.js";
 import {
@@ -19,7 +23,6 @@ import {
   type AppVariables,
 } from "../../http-utils.js";
 import {
-  getAppSetting,
   parseCreditPolicyRows,
   type AppSettingRow,
 } from "../../settings-store.js";
@@ -50,6 +53,28 @@ function parseByokExpiryRow(value: unknown): { readonly expires_at: number } | n
   const expiresAt = parseFiniteNumber(rec["expires_at"]);
   if (expiresAt === null) return null;
   return { expires_at: expiresAt };
+}
+
+function parsePreferencesRow(
+  value: unknown,
+): { readonly moderation_opt_out: number; readonly doc_intel_provider: string } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const moderationOptOut = parseFiniteNumber(rec["moderation_opt_out"]);
+  const docIntelProvider = parseString(rec["doc_intel_provider"]);
+  if (moderationOptOut === null || docIntelProvider === null) return null;
+  return {
+    moderation_opt_out: moderationOptOut,
+    doc_intel_provider: docIntelProvider,
+  };
+}
+
+function parseSettingValueRow(value: unknown): { readonly value_json: string } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const valueJson = parseString(rec["value_json"]);
+  if (valueJson === null) return null;
+  return { value_json: valueJson };
 }
 
 /**
@@ -154,41 +179,139 @@ export function registerWorkspaceAccountRoutes(
       return parsed.response;
     }
     const body = parsed.data;
-    const modOptOut = body?.["moderationOptOut"] === true ? 1 : 0;
-    const providerRaw = asTrimmedString(body?.["docIntelProvider"]);
-    const docIntelProvider = providerRaw === "azure" ? "azure" : "sarvam";
+    if (body === null) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 400,
+          responseCode: "INVALID_PREFERENCES",
+          message: "Request body must be a JSON object with at least one preference field.",
+          retryable: false,
+        }),
+      );
+    }
+    const hasModerationOptOut = Object.prototype.hasOwnProperty.call(body, "moderationOptOut");
+    const hasDocIntelProvider = Object.prototype.hasOwnProperty.call(body, "docIntelProvider");
+    if (!hasModerationOptOut && !hasDocIntelProvider) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 400,
+          responseCode: "INVALID_PREFERENCES",
+          message: "At least one of moderationOptOut or docIntelProvider must be provided.",
+          retryable: false,
+        }),
+      );
+    }
+    let modOptOutParam: number | null = null;
+    if (hasModerationOptOut) {
+      if (typeof body["moderationOptOut"] !== "boolean") {
+        return jsonResponse<null>(
+          requestId,
+          errorEnvelope({
+            requestId,
+            statusCode: 400,
+            responseCode: "INVALID_PREFERENCES",
+            message: "moderationOptOut must be a boolean.",
+            retryable: false,
+          }),
+        );
+      }
+      modOptOutParam = body["moderationOptOut"] ? 1 : 0;
+    }
+    let docIntelProviderParam: "sarvam" | "azure" | null = null;
+    if (hasDocIntelProvider) {
+      const rawProvider = body["docIntelProvider"];
+      if (rawProvider !== "sarvam" && rawProvider !== "azure") {
+        return jsonResponse<null>(
+          requestId,
+          errorEnvelope({
+            requestId,
+            statusCode: 400,
+            responseCode: "INVALID_PREFERENCES",
+            message: "docIntelProvider must be 'sarvam' or 'azure'.",
+            retryable: false,
+          }),
+        );
+      }
+      docIntelProviderParam = rawProvider;
+    }
     const now = Date.now();
-    await auth.db
+    const upsertStmt = auth.db
       .prepare(
         `INSERT INTO user_preferences (user_id, moderation_opt_out, doc_intel_provider, updated_at)
-         VALUES (?1, ?2, ?3, ?4)
+         VALUES (?1, COALESCE(?2, 0), COALESCE(?3, 'sarvam'), ?4)
          ON CONFLICT(user_id) DO UPDATE SET
-           moderation_opt_out = excluded.moderation_opt_out,
-           doc_intel_provider = excluded.doc_intel_provider,
-           updated_at = excluded.updated_at`,
+           moderation_opt_out = COALESCE(?2, user_preferences.moderation_opt_out),
+           doc_intel_provider = COALESCE(?3, user_preferences.doc_intel_provider),
+           updated_at = excluded.updated_at
+         RETURNING moderation_opt_out, doc_intel_provider`,
       )
-      .bind(auth.session.userId, modOptOut, docIntelProvider, now)
-      .run();
+      .bind(auth.session.userId, modOptOutParam, docIntelProviderParam, now);
 
-    await writeAuditLog(auth.db, {
-      scope: "user",
-      actorUserId: auth.session.userId,
-      actorRole: auth.session.effectiveRole,
-      actorDisplay: auth.session.displayName,
-      action: "preferences.update",
-      resourceType: "user_preferences",
-      resourceId: auth.session.userId,
-      summary: "Updated personal workspace preferences.",
-      diff: { moderationOptOut: modOptOut === 1, docIntelProvider },
-      requestId,
-      nowMs: now,
-    });
+    const auditStmt =
+      modOptOutParam !== null && docIntelProviderParam !== null
+        ? buildAuditLogStatement(auth.db, {
+            scope: "user",
+            actorUserId: auth.session.userId,
+            actorRole: auth.session.effectiveRole,
+            actorDisplay: auth.session.displayName,
+            action: "preferences.update",
+            resourceType: "user_preferences",
+            resourceId: auth.session.userId,
+            summary: "Updated personal workspace preferences.",
+            diff: {
+              moderationOptOut: modOptOutParam === 1,
+              docIntelProvider: docIntelProviderParam,
+            },
+            requestId,
+            nowMs: now,
+          })
+        : auth.db
+            .prepare(
+              `INSERT INTO audit_logs (
+                id, scope, actor_user_id, actor_role, actor_display,
+                action, resource_type, resource_id, summary, diff_json, request_id, created_at
+              )
+              SELECT
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9,
+                json_object(
+                  'moderationOptOut', CASE WHEN moderation_opt_out = 1 THEN json('true') ELSE json('false') END,
+                  'docIntelProvider', doc_intel_provider
+                ),
+                ?10, ?11
+              FROM user_preferences
+              WHERE user_id = ?8
+              LIMIT 1`,
+            )
+            .bind(
+              `aud_${crypto.randomUUID()}`,
+              "user",
+              auth.session.userId,
+              auth.session.effectiveRole,
+              auth.session.displayName,
+              "preferences.update",
+              "user_preferences",
+              auth.session.userId,
+              "Updated personal workspace preferences.",
+              requestId,
+              now,
+            );
+
+    const [upsertResult] = await auth.db.batch([upsertStmt, auditStmt]);
+    const persisted = readBatchRows(upsertResult, parsePreferencesRow)[0] ?? null;
+
+    const moderationOptOut = (persisted?.moderation_opt_out ?? (modOptOutParam ?? 0)) === 1;
+    const docIntelProvider = persisted?.doc_intel_provider ?? (docIntelProviderParam ?? "sarvam");
 
     return jsonResponse(
       requestId,
       okEnvelope({
         requestId,
-        data: { moderationOptOut: modOptOut === 1, docIntelProvider },
+        data: { moderationOptOut, docIntelProvider },
         message: "Preferences saved.",
       }),
     );
@@ -230,15 +353,27 @@ export function registerWorkspaceAccountRoutes(
       return csrfErr;
     }
     const provider = c.req.param("provider") ?? "";
-    const deleteResult = await auth.db
-      .prepare(
-        `DELETE FROM user_identities
-         WHERE user_id = ?1 AND provider = ?2
-           AND (SELECT COUNT(*) FROM user_identities WHERE user_id = ?1) > 1`,
-      )
-      .bind(auth.session.userId, provider)
-      .run();
-    if ((deleteResult.meta?.changes ?? 0) === 0) {
+    const [deleteResult] = await auth.db.batch([
+      auth.db
+        .prepare(
+          `DELETE FROM user_identities
+           WHERE user_id = ?1 AND provider = ?2
+             AND (SELECT COUNT(*) FROM user_identities WHERE user_id = ?1) > 1`,
+        )
+        .bind(auth.session.userId, provider),
+      buildConditionalAuditLogStatement(auth.db, {
+        scope: "user",
+        actorUserId: auth.session.userId,
+        actorRole: auth.session.effectiveRole,
+        actorDisplay: auth.session.displayName,
+        action: "identity.unlink",
+        resourceType: "user_identity",
+        resourceId: provider,
+        summary: `Unlinked ${provider} identity.`,
+        requestId,
+      }),
+    ]);
+    if ((deleteResult?.meta?.changes ?? 0) === 0) {
       const targetRow = await auth.db
         .prepare(
           `SELECT 1 AS found FROM user_identities WHERE user_id = ?1 AND provider = ?2 LIMIT 1`,
@@ -269,17 +404,6 @@ export function registerWorkspaceAccountRoutes(
       );
     }
 
-    await writeAuditLog(auth.db, {
-      scope: "user",
-      actorUserId: auth.session.userId,
-      actorRole: auth.session.effectiveRole,
-      actorDisplay: auth.session.displayName,
-      action: "identity.unlink",
-      resourceType: "user_identity",
-      resourceId: provider,
-      summary: `Unlinked ${provider} identity.`,
-      requestId,
-    });
     return jsonResponse(
       requestId,
       okEnvelope({
@@ -296,7 +420,25 @@ export function registerWorkspaceAccountRoutes(
     if (!auth.ok) {
       return auth.response;
     }
-    const enabled = await getAppSetting(auth.db, "audit.user_log_enabled");
+    const [settingBatch, logsBatch] = await auth.db.batch([
+      auth.db.prepare(
+        `SELECT value_json FROM app_settings WHERE key = 'audit.user_log_enabled' LIMIT 1`,
+      ),
+      buildAuditLogQueryStatement(auth.db, {
+        scope: "user",
+        actorUserId: auth.session.userId,
+        limit: 50,
+      }),
+    ]);
+    const settingRow = readBatchRows(settingBatch, parseSettingValueRow)[0] ?? null;
+    let enabled: unknown;
+    if (settingRow !== null) {
+      try {
+        enabled = JSON.parse(settingRow.value_json) as unknown;
+      } catch {
+        enabled = undefined;
+      }
+    }
     if (enabled === false) {
       return jsonResponse<null>(
         requestId,
@@ -309,11 +451,7 @@ export function registerWorkspaceAccountRoutes(
         }),
       );
     }
-    const entries = await queryAuditLogs(auth.db, {
-      scope: "user",
-      actorUserId: auth.session.userId,
-      limit: 50,
-    });
+    const entries = readBatchRows(logsBatch, parseAuditLogRow);
     return jsonResponse(
       requestId,
       okEnvelope({

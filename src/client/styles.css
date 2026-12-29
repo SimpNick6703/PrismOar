@@ -13,6 +13,7 @@
   --text: #fafafa;
   --text-muted: #aaaaaa;
   --text-dim: #888888;
+  --text-placeholder: #9898a0;
   --text-accent: #6ea3ff;
   --text-add: #5cc452;
   --text-danger: #ff7b75;
@@ -33,6 +34,7 @@
   --shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
   --radius: 20px;
   --radius-sm: 6px;
+  --target-min: 24px;
   --font-sans: "Roboto", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --font-display: "Roboto", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --font-mono: "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -53,6 +55,7 @@
   --text: #161619;
   --text-muted: #55555c;
   --text-dim: #61616a;
+  --text-placeholder: #5c5c66;
   --text-accent: #1d4ed8;
   --text-add: #22661b;
   --text-danger: #a62621;
@@ -107,8 +110,14 @@ textarea {
   color: inherit;
 }
 
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-placeholder);
+  opacity: 1;
+}
+
 a {
-  color: var(--accent);
+  color: var(--text-accent);
 }
 
 :is(
@@ -1131,8 +1140,29 @@ a {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-height: var(--target-min);
   font-size: 0.86rem;
   color: var(--text-muted);
+  cursor: pointer;
+}
+
+.check-row input[type="checkbox"] {
+  width: var(--target-min);
+  height: var(--target-min);
+  min-width: var(--target-min);
+  min-height: var(--target-min);
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+input[type="range"] {
+  width: 100%;
+  min-height: var(--target-min);
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 
 .list-row {
@@ -1355,12 +1385,12 @@ a {
   display: inline-flex;
   padding: 3px;
   border-radius: 999px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   background: var(--bg-elev);
 }
 
 .ws-seg-btn {
-  border: 0;
+  border: 1px solid transparent;
   background: transparent;
   color: var(--text-muted);
   padding: 5px 12px;
@@ -1370,8 +1400,10 @@ a {
 }
 
 .ws-seg-btn.active {
+  border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--text);
+  font-weight: 600;
 }
 
 .ws-model-select {
@@ -1564,6 +1596,8 @@ a {
 }
 
 .ws-pane-toggle-btn {
+  min-height: var(--target-min);
+  min-width: var(--target-min);
   padding: 2px 8px;
   font-size: 0.72rem;
 }
@@ -1901,6 +1935,16 @@ a {
   font-size: 0.88rem;
 }
 
+.panel-head.ws-git-panel-head {
+  background: transparent;
+  padding: 0;
+  border-bottom: 0;
+}
+
+.panel-head.ws-git-panel-head h2 {
+  white-space: normal;
+}
+
 .ws-git-panel-body {
   display: flex;
   flex-direction: column;
@@ -1948,6 +1992,8 @@ a {
 }
 
 .ws-listen-btn {
+  min-height: var(--target-min);
+  min-width: var(--target-min);
   padding: 2px 8px;
   font-size: 0.72rem;
 }
@@ -1965,8 +2011,11 @@ a {
 .ws-tts-lang-select {
   width: auto;
   max-width: 170px;
+  min-height: var(--target-min);
+  min-width: var(--target-min);
   padding: 2px 6px;
   font-size: 0.72rem;
+  line-height: 1.2;
 }
 
 .ws-doc-controls {
@@ -2155,6 +2204,10 @@ a {
 }
 
 .footer-links a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--target-min);
+  min-width: var(--target-min);
   color: var(--text-muted);
   text-decoration: none;
   transition: color 120ms ease;
@@ -2162,7 +2215,7 @@ a {
 
 .footer-links a:hover,
 .footer-links a:focus-visible {
-  color: var(--accent);
+  color: var(--text-accent);
   text-decoration: underline;
   text-underline-offset: 2px;
 }
@@ -2190,19 +2243,29 @@ a {
 }
 
 @media (max-width: 640px) {
+  :root {
+    --target-min: 28px;
+  }
+
   .app-header-stack {
     display: contents;
   }
 
-  .view-as-ribbon,
-  .health-error-banner {
+  .view-as-ribbon {
     position: sticky;
     top: 0;
-    z-index: 40;
+    z-index: 41;
+  }
+
+  .health-error-banner {
+    position: static;
+    top: auto;
+    z-index: auto;
   }
 
   .topbar {
     position: relative;
+    z-index: 40;
     padding: 8px 12px;
     gap: 8px;
     align-items: center;
@@ -2320,9 +2383,19 @@ a {
     height: 380px;
   }
 
+  .ws-toolbar {
+    position: relative;
+  }
+
+  .ws-export-menu {
+    position: static;
+  }
+
   .ws-export-menu-panel {
+    left: 0;
     right: 0;
-    left: auto;
+    min-width: 0;
+    max-width: none;
   }
 
   .footer {

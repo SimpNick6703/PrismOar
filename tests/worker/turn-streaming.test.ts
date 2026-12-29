@@ -282,6 +282,76 @@ describe("streamChatCompletion", () => {
       ),
     ).rejects.toThrow("status 503");
   });
+
+  it("coalesces multiple deltas per reader.read() chunk, flushes before mid-chunk [DONE], and flushes trailing tail lines", async () => {
+    const encoder = new TextEncoder();
+
+    // Case 1: Multiple delta frames in one chunk coalesce into one onDelta call,
+    // and mid-chunk [DONE] flushes pending deltas before returning.
+    const coalescedChunks = [
+      encoder.encode(
+        [
+          'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"Alpha "}}]}',
+          'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"Beta "}}]}',
+          'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"Gamma"}}]}',
+          "",
+        ].join("\n\n"),
+      ),
+      encoder.encode(
+        [
+          'data: {"model":"sarvam-105b","choices":[{"delta":{"content":" Delta"}}]}',
+          'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"!"},"finish_reason":"stop"}]}',
+          "data: [DONE]",
+          'data: {"model":"sarvam-105b","choices":[{"delta":{"content":" IGNORED"}}]}',
+          "",
+        ].join("\n\n"),
+      ),
+    ];
+    const coalescedFetch = vi.fn<typeof fetch>(
+      async () =>
+        new Response(createByteStream(coalescedChunks), {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+    );
+
+    const coalescedDeltas: string[] = [];
+    const coalescedRes = await streamChatCompletion(
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "sk-test" },
+      { model: "sarvam-105b", messages: [{ role: "user", content: "Hi" }] },
+      (delta) => {
+        coalescedDeltas.push(delta);
+      },
+      coalescedFetch,
+    );
+    expect(coalescedDeltas).toEqual(["Alpha Beta Gamma", " Delta!"]);
+    expect(coalescedRes.content).toBe("Alpha Beta Gamma Delta!");
+
+    // Case 2: Trailing tail line without a trailing blank line is flushed on EOF.
+    const tailFetch = vi.fn<typeof fetch>(
+      async () =>
+        new Response(
+          createByteStream([
+            encoder.encode(
+              'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"Tail ok"},"finish_reason":"stop"}]}',
+            ),
+          ]),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        ),
+    );
+    const tailDeltas: string[] = [];
+    const tailRes = await streamChatCompletion(
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "sk-test" },
+      { model: "sarvam-105b", messages: [{ role: "user", content: "Hi" }] },
+      async (delta) => {
+        await Promise.resolve();
+        tailDeltas.push(delta);
+      },
+      tailFetch,
+    );
+    expect(tailDeltas).toEqual(["Tail ok"]);
+    expect(tailRes.content).toBe("Tail ok");
+  });
 });
 
 describe("POST /api/threads/:id/turn SSE streaming", () => {
@@ -323,17 +393,21 @@ describe("POST /api/threads/:id/turn SSE streaming", () => {
 
       const reqBody = JSON.parse(String(init?.body ?? "{}")) as { stream?: boolean };
       expect(reqBody.stream).toBe(true);
-      const sse = [
-        'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"First "}}]}',
+      const encoder = new TextEncoder();
+      const firstChunk = 'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"First "}}]}\n\n';
+      const secondChunk = [
         'data: {"model":"sarvam-105b","choices":[{"delta":{"content":"chunk"},"finish_reason":"stop"}]}',
         'data: {"model":"sarvam-105b","choices":[],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}}',
         "data: [DONE]",
         "",
       ].join("\n\n");
-      return new Response(createByteStream([new TextEncoder().encode(sse)]), {
-        status: 200,
-        headers: { "Content-Type": "text/event-stream" },
-      });
+      return new Response(
+        createByteStream([encoder.encode(firstChunk), encoder.encode(secondChunk)]),
+        {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        },
+      );
     });
 
     const { ctx, flush } = makeWaitUntilCtx();
@@ -479,6 +553,23 @@ describe("POST /api/threads/:id/turn SSE streaming", () => {
       .prepare(`SELECT response_code FROM request_logs WHERE request_id = ?`)
       .get(exhaustedRes.headers.get("X-Request-Id") ?? "") as { response_code: string } | undefined;
     expect(logRow?.response_code).toBe("DAILY_CREDIT_LIMIT_REACHED");
+
+    const reservationCount = harness.sqlite
+      .prepare(`SELECT COUNT(*) AS cnt FROM credit_reservations WHERE user_id = ?`)
+      .get(harness.userId) as { cnt: number };
+    const messageCount = harness.sqlite
+      .prepare(`SELECT COUNT(*) AS cnt FROM messages WHERE thread_id = ?`)
+      .get(harness.threadId) as { cnt: number };
+    const ftsCount = harness.sqlite
+      .prepare(`SELECT COUNT(*) AS cnt FROM messages_fts WHERE thread_id = ?`)
+      .get(harness.threadId) as { cnt: number };
+    const balance = harness.sqlite
+      .prepare(`SELECT reserved_inr FROM credit_balances WHERE user_id = ? LIMIT 1`)
+      .get(harness.userId) as { reserved_inr: number } | undefined;
+    expect(reservationCount.cnt).toBe(0);
+    expect(messageCount.cnt).toBe(0);
+    expect(ftsCount.cnt).toBe(0);
+    expect(balance?.reserved_inr ?? 0).toBe(0);
   });
 
   it("keeps standard JSON ApiEnvelope when caller omits stream/Accept or supplies Idempotency-Key", async () => {
@@ -525,5 +616,677 @@ describe("POST /api/threads/:id/turn SSE streaming", () => {
     };
     expect(body.success).toBe(true);
     expect(body.data.assistantMessage.contentText).toBe("Non-stream reply");
+  });
+});
+
+describe("streamChatCompletion SSE hardening and cancellation", () => {
+  it("cancels upstream reader immediately on [DONE] without pulling trailing chunks", async () => {
+    let pulls = 0;
+    let canceled = false;
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pulls += 1;
+          if (pulls === 1) {
+            controller.enqueue(
+              encoder.encode(
+                'data: {"choices":[{"delta":{"content":"Done fast"}}]}\n\ndata: [DONE]\n\n',
+              ),
+            );
+            return;
+          }
+          controller.enqueue(encoder.encode(": trailing keepalive\n\n"));
+        },
+        cancel() {
+          canceled = true;
+        },
+      },
+      new CountQueuingStrategy({ highWaterMark: 0 }),
+    );
+
+    const fetchMock = vi.fn<typeof fetch>(
+      async () =>
+        new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+    );
+
+    const deltas: string[] = [];
+    const result = await streamChatCompletion(
+      { baseUrl: "https://api.sarvam.ai/v2", apiKey: "sk-test" },
+      { model: "sarvam-105b", messages: [{ role: "user", content: "Hi" }] },
+      (delta) => {
+        deltas.push(delta);
+      },
+      fetchMock,
+    );
+
+    expect(result.content).toBe("Done fast");
+    expect(deltas).toEqual(["Done fast"]);
+    expect(canceled).toBe(true);
+    expect(pulls).toBe(1);
+  });
+
+  it("enforces the 2 MiB total SSE byte cap and cancels the upstream reader", async () => {
+    let canceled = false;
+    let pulls = 0;
+    const chunk = new TextEncoder().encode(`: ${"k".repeat(32 * 1024 - 4)}\n\n`);
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        if (pulls > 100) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+
+    const fetchMock = vi.fn<typeof fetch>(
+      async () =>
+        new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+    );
+
+    await expect(
+      streamChatCompletion(
+        { baseUrl: "https://api.sarvam.ai/v2", apiKey: "sk-test" },
+        { model: "sarvam-105b", messages: [{ role: "user", content: "Hi" }] },
+        () => {},
+        fetchMock,
+      ),
+    ).rejects.toThrow(/exceeds/i);
+    expect(canceled).toBe(true);
+    expect(pulls).toBeLessThan(100);
+  });
+
+  it("enforces the 64 KiB single SSE line cap and cancels the upstream reader", async () => {
+    let canceled = false;
+    const hugeLine = `data: {"choices":[{"delta":{"content":"${"a".repeat(65 * 1024)}"}}]}\n\n`;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(hugeLine));
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+
+    const fetchMock = vi.fn<typeof fetch>(
+      async () =>
+        new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+    );
+
+    await expect(
+      streamChatCompletion(
+        { baseUrl: "https://api.sarvam.ai/v2", apiKey: "sk-test" },
+        { model: "sarvam-105b", messages: [{ role: "user", content: "Hi" }] },
+        () => {},
+        fetchMock,
+      ),
+    ).rejects.toThrow(/exceeds/i);
+    expect(canceled).toBe(true);
+  });
+
+  it("enforces the 512 KiB accumulated SSE content cap and cancels the upstream reader", async () => {
+    let canceled = false;
+    let pulls = 0;
+    const piece = "x".repeat(16 * 1024);
+    const frame = new TextEncoder().encode(
+      `data: {"choices":[{"delta":{"content":"${piece}"}}]}\n\n`,
+    );
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        if (pulls > 64) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(frame);
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+
+    const fetchMock = vi.fn<typeof fetch>(
+      async () =>
+        new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+    );
+
+    await expect(
+      streamChatCompletion(
+        { baseUrl: "https://api.sarvam.ai/v2", apiKey: "sk-test" },
+        { model: "sarvam-105b", messages: [{ role: "user", content: "Hi" }] },
+        () => {},
+        fetchMock,
+      ),
+    ).rejects.toThrow(/exceeds/i);
+    expect(canceled).toBe(true);
+    expect(pulls).toBeLessThan(64);
+  });
+});
+
+describe("POST /api/threads/:id/turn disconnect aborts and shared pipeline parity", () => {
+  it("aborts in-flight streamChatCompletion and generateThreadTitle on request signal abort and releases credits", async () => {
+    const harness = await createStreamHarness();
+    harness.sqlite
+      .prepare(`UPDATE threads SET title_source = 'pending' WHERE id = ?`)
+      .run(harness.threadId);
+
+    const observedSignals: AbortSignal[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+      const sig = init?.signal;
+      if (sig instanceof AbortSignal) {
+        observedSignals.push(sig);
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        if (sig?.aborted) {
+          reject(new DOMException("Aborted", "AbortError"));
+          return;
+        }
+        sig?.addEventListener(
+          "abort",
+          () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          },
+          { once: true },
+        );
+      });
+    });
+
+    const reqAbort = new AbortController();
+    const { ctx, flush } = makeWaitUntilCtx();
+    const res = await worker.fetch(
+      new Request(`${BASE_URL}/api/threads/${harness.threadId}/turn`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          Origin: BASE_URL,
+          Cookie: harness.cookieHeader,
+          "X-CSRF-Token": harness.csrfToken,
+        },
+        body: JSON.stringify({
+          message: "Explain abort propagation",
+          model: "sarvam-105b",
+          stream: true,
+        }),
+        signal: reqAbort.signal,
+      }),
+      harness.env,
+      ctx,
+    );
+
+    expect(res.status).toBe(200);
+    // Read the initial start event so runStream proceeds to outbound fetches (completion + title).
+    const reader = res.body?.getReader();
+    expect(reader).toBeDefined();
+    await reader?.read();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(observedSignals.length).toBe(2);
+
+    reqAbort.abort();
+    await flush();
+
+    expect(observedSignals.every((s) => s.aborted)).toBe(true);
+    await reader?.cancel();
+    const reservation = harness.sqlite
+      .prepare(`SELECT status FROM credit_reservations WHERE user_id = ? LIMIT 1`)
+      .get(harness.userId) as { status: string } | undefined;
+    expect(reservation?.status).toBe("released");
+  });
+
+  it("aborts in-flight streamChatCompletion and classifyTurnWithPrism on response stream cancel and runs failure settlement", async () => {
+    const harness = await createStreamHarness({
+      PRISM_BASE_URL: "https://prism.sarvam.ai",
+    });
+    const now = Date.now();
+    harness.sqlite
+      .prepare(
+        `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
+         VALUES ('msg_p1', ?, 'user', 'Prior question', 4, ?),
+                ('msg_p2', ?, 'assistant', 'Prior reply', 4, ?)`,
+      )
+      .run(harness.threadId, now - 2000, harness.threadId, now - 1000);
+
+    const observedSignals: AbortSignal[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+      const sig = init?.signal;
+      if (sig instanceof AbortSignal) {
+        observedSignals.push(sig);
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        if (sig?.aborted) {
+          reject(new DOMException("Aborted", "AbortError"));
+          return;
+        }
+        sig?.addEventListener(
+          "abort",
+          () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          },
+          { once: true },
+        );
+      });
+    });
+
+    const { ctx, flush } = makeWaitUntilCtx();
+    const res = await worker.fetch(
+      new Request(`${BASE_URL}/api/threads/${harness.threadId}/turn`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          Origin: BASE_URL,
+          Cookie: harness.cookieHeader,
+          "X-CSRF-Token": harness.csrfToken,
+        },
+        body: JSON.stringify({
+          message: "Cancel my stream mid-flight",
+          model: "sarvam-105b",
+          stream: true,
+        }),
+      }),
+      harness.env,
+      ctx,
+    );
+
+    expect(res.status).toBe(200);
+    const reader = res.body?.getReader();
+    expect(reader).toBeDefined();
+    await reader?.read();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(observedSignals.length).toBe(2);
+
+    await reader?.cancel();
+    await flush();
+
+    expect(observedSignals.every((s) => s.aborted)).toBe(true);
+    const reservation = harness.sqlite
+      .prepare(`SELECT status FROM credit_reservations WHERE user_id = ? LIMIT 1`)
+      .get(harness.userId) as { status: string } | undefined;
+    expect(reservation?.status).toBe("released");
+  });
+
+  it("rolls back Wave 2 atomically on D1 failure without manual compensating UPDATE on both SSE and JSON paths", async () => {
+    for (const wantsStream of [true, false]) {
+      const harness = await createStreamHarness();
+      const baseDb = harness.env.DB;
+      if (baseDb === undefined) {
+        throw new Error("Expected DB in stream harness");
+      }
+      const origBatch = baseDb.batch.bind(baseDb);
+      const origPrepare = baseDb.prepare.bind(baseDb);
+      let batchCalls = 0;
+      let manualCompensationUpdates = 0;
+      const wrappedDb = {
+        prepare(sql: string) {
+          if (
+            sql.includes("UPDATE credit_balances") &&
+            sql.includes("MAX(0, reserved_inr - ?1)")
+          ) {
+            manualCompensationUpdates += 1;
+          }
+          return origPrepare(sql);
+        },
+        async batch(stmts: D1PreparedStatement[]) {
+          batchCalls += 1;
+          // Batch 1 = preflight, Batch 2 = Wave 2 (credit reservation + user message + prompts + precheck + recent)
+          if (batchCalls === 2) {
+            throw new Error("Simulated Wave 2 D1 failure");
+          }
+          return origBatch(stmts);
+        },
+      } as unknown as D1Database;
+
+      const { ctx, flush } = makeWaitUntilCtx();
+      const res = await worker.fetch(
+        new Request(`${BASE_URL}/api/threads/${harness.threadId}/turn`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(wantsStream ? { Accept: "text/event-stream" } : {}),
+            Origin: BASE_URL,
+            Cookie: harness.cookieHeader,
+            "X-CSRF-Token": harness.csrfToken,
+          },
+          body: JSON.stringify({
+            message: "Trigger wave 2 rollback",
+            model: "sarvam-105b",
+            ...(wantsStream ? { stream: true } : {}),
+          }),
+        }),
+        { ...harness.env, DB: wrappedDb },
+        ctx,
+      );
+      await flush();
+
+      expect(res.status).toBe(500);
+      const body = (await res.json()) as { responseCode: string };
+      expect(body.responseCode).toBe("CREDIT_RESERVATION_FAILED");
+      expect(manualCompensationUpdates).toBe(0);
+
+      const balance = harness.sqlite
+        .prepare(`SELECT reserved_inr FROM credit_balances WHERE user_id = ? LIMIT 1`)
+        .get(harness.userId) as { reserved_inr: number } | undefined;
+      expect(balance?.reserved_inr ?? 0).toBe(0);
+      const reservationCount = harness.sqlite
+        .prepare(`SELECT COUNT(*) AS cnt FROM credit_reservations WHERE user_id = ?`)
+        .get(harness.userId) as { cnt: number };
+      const messageCount = harness.sqlite
+        .prepare(`SELECT COUNT(*) AS cnt FROM messages WHERE thread_id = ?`)
+        .get(harness.threadId) as { cnt: number };
+      expect(reservationCount.cnt).toBe(0);
+      expect(messageCount.cnt).toBe(0);
+    }
+  });
+
+  it("bills identical zero-usage fallback actual_inr across SSE and JSON turns", async () => {
+    const settledAmounts: number[] = [];
+
+    for (const wantsStream of [true, false]) {
+      const harness = await createStreamHarness();
+      const replyText = "Zero usage fallback parity test reply ".repeat(40);
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        if (wantsStream) {
+          const sse = [
+            `data: ${JSON.stringify({
+              model: "sarvam-105b",
+              choices: [{ delta: { content: replyText }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+            })}`,
+            "data: [DONE]",
+            "",
+          ].join("\n\n");
+          return new Response(createByteStream([new TextEncoder().encode(sse)]), {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            model: "sarvam-105b",
+            choices: [{ message: { content: replyText }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      });
+
+      const { ctx, flush } = makeWaitUntilCtx();
+      const res = await worker.fetch(
+        new Request(`${BASE_URL}/api/threads/${harness.threadId}/turn`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(wantsStream ? { Accept: "text/event-stream" } : {}),
+            Origin: BASE_URL,
+            Cookie: harness.cookieHeader,
+            "X-CSRF-Token": harness.csrfToken,
+          },
+          body: JSON.stringify({
+            message: "Explain zero usage fallback billing parity in detail.",
+            model: "sarvam-105b",
+            ...(wantsStream ? { stream: true } : {}),
+          }),
+        }),
+        harness.env,
+        ctx,
+      );
+
+      expect(res.status).toBe(200);
+      await res.text();
+      await flush();
+
+      const reservation = harness.sqlite
+        .prepare(`SELECT status, actual_inr FROM credit_reservations WHERE user_id = ? LIMIT 1`)
+        .get(harness.userId) as { status: string; actual_inr: number } | undefined;
+      expect(reservation?.status).toBe("settled");
+      expect(reservation?.actual_inr).toBeGreaterThan(0.01);
+      settledAmounts.push(reservation?.actual_inr ?? 0);
+      vi.restoreAllMocks();
+    }
+
+    expect(settledAmounts[0]).toBe(settledAmounts[1]);
+  });
+
+  it("still emits SSE error event when credit release throws a D1 error", async () => {
+    const harness = await createStreamHarness();
+    const baseDb = harness.env.DB;
+    if (baseDb === undefined) {
+      throw new Error("Expected DB in stream harness");
+    }
+    const origBatch = baseDb.batch.bind(baseDb);
+    let batchCalls = 0;
+    const wrappedDb = {
+      prepare: baseDb.prepare.bind(baseDb),
+      async batch(stmts: D1PreparedStatement[]) {
+        batchCalls += 1;
+        // Batch 1 = preflight, Batch 2 = Wave 2, Batch 3 = settleOrReleaseOnTurnFailure
+        if (batchCalls === 3) {
+          throw new Error("Simulated D1 failure during credit release");
+        }
+        return origBatch(stmts);
+      },
+    } as unknown as D1Database;
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("upstream down", { status: 502 }));
+
+    const { ctx, flush } = makeWaitUntilCtx();
+    const res = await worker.fetch(
+      new Request(`${BASE_URL}/api/threads/${harness.threadId}/turn`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          Origin: BASE_URL,
+          Cookie: harness.cookieHeader,
+          "X-CSRF-Token": harness.csrfToken,
+        },
+        body: JSON.stringify({
+          message: "Trigger credit release failure",
+          model: "sarvam-105b",
+          stream: true,
+        }),
+      }),
+      { ...harness.env, DB: wrappedDb },
+      ctx,
+    );
+
+    expect(res.status).toBe(200);
+    const events = parseSseBody(await res.text());
+    await flush();
+
+    expect(events[0]?.event).toBe("start");
+    expect(events[events.length - 1]?.event).toBe("error");
+    expect(events[events.length - 1]?.data["responseCode"]).toBe("TURN_UPSTREAM_FAILED");
+  });
+
+  it("persists structured failure diagnostics to request_logs when async runStream fails after 200 SSE headers", async () => {
+    const harness = await createStreamHarness();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("upstream failure", { status: 503 }));
+
+    const { ctx, flush } = makeWaitUntilCtx();
+    const res = await worker.fetch(
+      new Request(`${BASE_URL}/api/threads/${harness.threadId}/turn`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          Origin: BASE_URL,
+          Cookie: harness.cookieHeader,
+          "X-CSRF-Token": harness.csrfToken,
+        },
+        body: JSON.stringify({
+          message: "Trigger async SSE failure log",
+          model: "sarvam-105b",
+          stream: true,
+        }),
+      }),
+      harness.env,
+      ctx,
+    );
+
+    expect(res.status).toBe(200);
+    const requestId = res.headers.get("X-Request-Id") ?? "";
+    expect(requestId.length).toBeGreaterThan(0);
+
+    const events = parseSseBody(await res.text());
+    await flush();
+
+    expect(events[events.length - 1]?.event).toBe("error");
+
+    const logRow = harness.sqlite
+      .prepare(`SELECT status_code, response_code, debug_json FROM request_logs WHERE request_id = ?`)
+      .get(requestId) as
+      | { status_code: number; response_code: string; debug_json: string | null }
+      | undefined;
+    expect(logRow?.status_code).toBe(502);
+    expect(logRow?.response_code).toBe("TURN_UPSTREAM_FAILED");
+    expect(logRow?.debug_json).toBeTruthy();
+    const debugParsed = JSON.parse(logRow?.debug_json ?? "{}") as Record<string, unknown>;
+    expect(debugParsed["stage"]).toBe("turn_upstream");
+    expect(debugParsed["upstreamStatus"]).toBe(503);
+  });
+
+  it("sends messages 6 through 45 in ascending chronological order when a thread has 45 uncompacted messages", async () => {
+    const harness = await createStreamHarness();
+    const baseTime = Date.now() - 100_000;
+    const insertMsg = harness.sqlite.prepare(
+      `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    for (let i = 1; i <= 44; i += 1) {
+      const padded = String(i).padStart(3, "0");
+      insertMsg.run(
+        `msg_hist_${padded}`,
+        harness.threadId,
+        i % 2 === 1 ? "user" : "assistant",
+        `Message ${i}`,
+        10,
+        baseTime + i * 1_000,
+      );
+    }
+
+    let capturedMessages: Array<{ role: string; content: string }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      const rawBody = typeof init?.body === "string" ? init.body : "{}";
+      const parsed = JSON.parse(rawBody) as { messages?: Array<{ role: string; content: string }> };
+      capturedMessages = parsed.messages ?? [];
+      return new Response(
+        JSON.stringify({
+          model: "sarvam-105b",
+          choices: [{ message: { content: "Acknowledged message 45" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 120, completion_tokens: 12, total_tokens: 132 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const { ctx, flush } = makeWaitUntilCtx();
+    const res = await worker.fetch(
+      new Request(`${BASE_URL}/api/threads/${harness.threadId}/turn`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: BASE_URL,
+          Cookie: harness.cookieHeader,
+          "X-CSRF-Token": harness.csrfToken,
+        },
+        body: JSON.stringify({
+          message: "Message 45",
+          model: "sarvam-105b",
+        }),
+      }),
+      harness.env,
+      ctx,
+    );
+    await flush();
+
+    expect(res.status).toBe(200);
+    expect(capturedMessages[0]?.role).toBe("system");
+    const nonSystem = capturedMessages.slice(1);
+    expect(nonSystem).toHaveLength(40);
+    expect(nonSystem.map((m) => m.content)).toEqual(
+      Array.from({ length: 40 }, (_, idx) => `Message ${6 + idx}`),
+    );
+  });
+
+  it("returns retryable HTTP 500 TURN_PREPARATION_FAILED on BYOK Wave 2 batch failure across SSE and JSON paths", async () => {
+    for (const wantsStream of [true, false]) {
+      const harness = await createStreamHarness();
+      const baseDb = harness.env.DB;
+      if (baseDb === undefined) {
+        throw new Error("Expected DB in stream harness");
+      }
+      const origBatch = baseDb.batch.bind(baseDb);
+      const origPrepare = baseDb.prepare.bind(baseDb);
+      let batchCalls = 0;
+      const wrappedDb = {
+        prepare(sql: string) {
+          return origPrepare(sql);
+        },
+        async batch(stmts: D1PreparedStatement[]) {
+          batchCalls += 1;
+          // Batch 1 = preflight, Batch 2 = Wave 2 (user message + prompts + precheck + recent)
+          if (batchCalls === 2) {
+            throw new Error("Simulated BYOK Wave 2 D1 failure");
+          }
+          return origBatch(stmts);
+        },
+      } as unknown as D1Database;
+
+      const { ctx, flush } = makeWaitUntilCtx();
+      const res = await worker.fetch(
+        new Request(`${BASE_URL}/api/threads/${harness.threadId}/turn`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(wantsStream ? { Accept: "text/event-stream" } : {}),
+            Origin: BASE_URL,
+            Cookie: harness.cookieHeader,
+            "X-CSRF-Token": harness.csrfToken,
+            "X-Sarvam-Key": "byok_test_key_1234",
+          },
+          body: JSON.stringify({
+            message: "Trigger BYOK wave 2 failure",
+            model: "sarvam-105b",
+            ...(wantsStream ? { stream: true } : {}),
+          }),
+        }),
+        { ...harness.env, DB: wrappedDb },
+        ctx,
+      );
+      await flush();
+
+      expect(res.status).toBe(500);
+      const body = (await res.json()) as {
+        responseCode: string;
+        error: { code: string; retryable: boolean } | null;
+      };
+      expect(body.responseCode).toBe("TURN_PREPARATION_FAILED");
+      expect(body.error?.code).toBe("TURN_PREPARATION_FAILED");
+      expect(body.error?.retryable).toBe(true);
+
+      const messageCount = harness.sqlite
+        .prepare(`SELECT COUNT(*) AS cnt FROM messages WHERE thread_id = ?`)
+        .get(harness.threadId) as { cnt: number };
+      expect(messageCount.cnt).toBe(0);
+    }
   });
 });

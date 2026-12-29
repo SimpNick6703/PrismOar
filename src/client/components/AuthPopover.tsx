@@ -1,4 +1,5 @@
-import { useEffect, useRef, type ReactElement } from "react";
+import { useEffect, useRef, type ReactElement, type RefObject } from "react";
+import { usePopoverFocus } from "../focus-management.js";
 
 export interface AuthProviderInfo {
   readonly id: string;
@@ -24,6 +25,7 @@ export interface AuthPopoverProps {
   readonly providers: readonly AuthProviderInfo[];
   readonly onToggleViewAs: (nextAction: "enter" | "exit") => void;
   readonly onLogout: () => void;
+  readonly returnFocusRef?: RefObject<HTMLElement | null> | undefined;
 }
 
 export const AUTH_POPOVER_PANEL_ID = "auth-popover-panel";
@@ -65,19 +67,33 @@ export function AuthPopover({
   providers,
   onToggleViewAs,
   onLogout,
+  returnFocusRef,
 }: AuthPopoverProps): ReactElement {
   const controlRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+
+  const isSignedOut = me === null;
+  const { restoreFocus } = usePopoverFocus({
+    open,
+    panelRef,
+    triggerRef,
+    returnFocusRef,
+    contentKey: isSignedOut ? providers.length : me.effectiveRole,
+  });
 
   useEffect(() => {
     if (!open) {
       return;
     }
     const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+      }
       handleAuthPopoverKeyDown(
         event.key,
         () => onOpenChange(false),
-        () => triggerRef.current?.focus(),
+        restoreFocus,
       );
     };
     const onPointerDown = (event: PointerEvent): void => {
@@ -96,9 +112,7 @@ export function AuthPopover({
       document.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("pointerdown", onPointerDown);
     };
-  }, [open, onOpenChange]);
-
-  const isSignedOut = me === null;
+  }, [open, onOpenChange, restoreFocus]);
 
   return (
     <div className="auth-control" ref={controlRef}>
@@ -114,8 +128,10 @@ export function AuthPopover({
       </button>
       {open && (
         <div
+          ref={panelRef}
           id={AUTH_POPOVER_PANEL_ID}
           className="auth-popover"
+          tabIndex={-1}
           role="region"
           aria-label={isSignedOut ? "Sign in options" : "Account actions"}
         >
@@ -141,6 +157,7 @@ export function AuthPopover({
                   className="btn btn-sm"
                   onClick={() => {
                     onOpenChange(false);
+                    restoreFocus();
                     onToggleViewAs("enter");
                   }}
                 >
@@ -150,7 +167,11 @@ export function AuthPopover({
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() => onLogout()}
+                onClick={() => {
+                  onOpenChange(false);
+                  restoreFocus();
+                  onLogout();
+                }}
               >
                 Sign out
               </button>

@@ -250,9 +250,11 @@ export async function finalizeGitExportHead(
     readonly headSha: string;
     readonly contentSha256: string;
   },
+  signal?: AbortSignal,
 ): Promise<ApiResult<GitExportHeadData>> {
   return apiFetch(`/api/threads/${encodeURIComponent(threadId)}/export-git/head`, parseGitExportHeadResult, {
     method: "PATCH",
     body: JSON.stringify(payload),
+    ...(signal !== undefined ? { signal } : {}),
   });
 }

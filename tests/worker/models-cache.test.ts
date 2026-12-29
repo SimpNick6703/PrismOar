@@ -2,11 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ApiEnvelope } from "../../src/shared/api-envelope.js";
 import worker from "../../src/worker/index.js";
 import { clearModelsCatalogCache } from "../../src/worker/routes/workspace.js";
+import { resolveAiCredentialsWithAllowlist } from "../../src/worker/routes/workspace/ai-credentials.js";
+import { fetchModelsCached } from "../../src/worker/routes/workspace/models-cache.js";
 
 function createModelsMockDb() {
   return {
     prepare(sql: string) {
       const stmt = {
+        __sql: sql,
         bind() {
           return stmt;
         },
@@ -27,6 +30,9 @@ function createModelsMockDb() {
         },
       };
       return stmt;
+    },
+    async batch(stmts: ReadonlyArray<{ readonly __sql: string }>) {
+      return stmts.map(() => ({ results: [], success: true }));
     },
   } as unknown as D1Database;
 }
@@ -269,5 +275,107 @@ describe("GET /api/models isolate TTL cache and no-store HTTP headers", () => {
     );
     expect(unconfiguredRes.status).toBe(503);
     expect(unconfiguredRes.headers.get("Cache-Control")).toBe("no-store");
+  });
+
+  it("trims whitespace-padded X-Sarvam-Key and hits the same modelsCatalogCache entry as the clean key", async () => {
+    const db = createModelsMockDb();
+    const env = {
+      APP_ORIGIN: "https://prismoar.example.com",
+      ENVIRONMENT: "production",
+      SARVAM_API_KEY: "hosted-key-padded",
+      DB: db,
+    };
+
+    const capturedAuthHeaders: Array<string | null> = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      const headers = new Headers(init?.headers);
+      capturedAuthHeaders.push(headers.get("Authorization"));
+      return new Response(JSON.stringify(SAMPLE_UPSTREAM_MODELS), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    const now = Date.now();
+    const padded = await resolveAiCredentialsWithAllowlist(
+      db,
+      env,
+      "usr_models_1",
+      "  byok-session-key  ",
+      now,
+    );
+    expect(padded.creds?.source).toBe("byok_session");
+    expect(padded.creds?.apiKey).toBe("byok-session-key");
+
+    const clean = await resolveAiCredentialsWithAllowlist(
+      db,
+      env,
+      "usr_models_1",
+      "byok-session-key",
+      now,
+    );
+    expect(clean.creds?.source).toBe("byok_session");
+    expect(clean.creds?.apiKey).toBe("byok-session-key");
+
+    expect(padded.creds).not.toBeNull();
+    expect(clean.creds).not.toBeNull();
+    if (padded.creds !== null && clean.creds !== null) {
+      await fetchModelsCached(padded.creds, now);
+      await fetchModelsCached(clean.creds, now);
+    }
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(capturedAuthHeaders).toEqual(["Bearer byok-session-key"]);
+
+    // Subsequent HTTP request with padded header reuses the same cached catalog entry.
+    const res = await worker.fetch(
+      new Request("https://prismoar.example.com/api/models", {
+        headers: {
+          Cookie: "__Host-session=session_token_models_0123456789abcdef",
+          "X-Sarvam-Key": "  byok-session-key  ",
+        },
+      }),
+      env,
+    );
+    expect(res.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("shares the hosted modelsCatalogCache entry when X-Sarvam-Key is whitespace-only", async () => {
+    const db = createModelsMockDb();
+    const env = {
+      APP_ORIGIN: "https://prismoar.example.com",
+      ENVIRONMENT: "production",
+      SARVAM_API_KEY: "hosted-key-blank-header",
+      DB: db,
+    };
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(JSON.stringify(SAMPLE_UPSTREAM_MODELS), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    const resHosted = await worker.fetch(
+      new Request("https://prismoar.example.com/api/models", {
+        headers: { Cookie: "__Host-session=session_token_models_0123456789abcdef" },
+      }),
+      env,
+    );
+    expect(resHosted.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    const resolvedBlank = await resolveAiCredentialsWithAllowlist(
+      db,
+      env,
+      "usr_models_1",
+      "   ",
+      Date.now(),
+    );
+    expect(resolvedBlank.creds?.source).toBe("hosted");
+    if (resolvedBlank.creds !== null) {
+      await fetchModelsCached(resolvedBlank.creds, Date.now());
+    }
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 });

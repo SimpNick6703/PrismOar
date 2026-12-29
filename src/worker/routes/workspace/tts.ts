@@ -13,11 +13,11 @@ import {
   type AppVariables,
 } from "../../http-utils.js";
 import { DEFAULT_TTS_BASE_URL, synthesizeSpeech } from "../../providers/ai/bulbul.js";
-import { resolveAiCredentials } from "./ai-credentials.js";
 import {
   acquireHostedCreditReservation,
   estimateTtsInr,
   releaseHostedCreditReservation,
+  runHostedPreflight,
   settleHostedCreditReservation,
   type HostedCreditReservation,
 } from "./hosted-credits.js";
@@ -144,26 +144,17 @@ export function registerWorkspaceTtsRoute(
     }
 
     const now = Date.now();
-    const sessionKey = c.req.header("X-Sarvam-Key") ?? null;
-    const creds = await resolveAiCredentials(
-      auth.db,
-      c.env,
-      auth.session.userId,
-      sessionKey,
-      now,
-    );
-    if (creds === null) {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 503,
-          responseCode: "AI_PROVIDER_UNCONFIGURED",
-          message: "No hosted or BYOK API key is configured for speech synthesis.",
-          retryable: false,
-        }),
-      );
+    const preflight = await runHostedPreflight(auth.db, c.env, {
+      requestId,
+      userId: auth.session.userId,
+      sessionApiKey: c.req.header("X-Sarvam-Key") ?? null,
+      nowMs: now,
+      unconfiguredMessage: "No hosted or BYOK API key is configured for speech synthesis.",
+    });
+    if (!preflight.ok) {
+      return preflight.response;
     }
+    const { creds, policy } = preflight;
 
     let reservation: HostedCreditReservation | null = null;
     if (creds.source === "hosted") {
@@ -173,6 +164,7 @@ export function registerWorkspaceTtsRoute(
         userId: auth.session.userId,
         estimatedInr,
         nowMs: now,
+        ...(policy !== null ? { policy } : {}),
       });
       if (!reserveRes.ok) {
         return reserveRes.response;
@@ -180,23 +172,13 @@ export function registerWorkspaceTtsRoute(
       reservation = reserveRes.reservation;
     }
 
+    let speech: Awaited<ReturnType<typeof synthesizeSpeech>>;
     try {
       const ttsBaseUrl = (c.env.TTS_BASE_URL ?? DEFAULT_TTS_BASE_URL).trim() || DEFAULT_TTS_BASE_URL;
-      const speech = await synthesizeSpeech(
+      speech = await synthesizeSpeech(
         { baseUrl: ttsBaseUrl, apiKey: creds.apiKey },
         { text, voice, language, model, pace },
       );
-      if (reservation !== null) {
-        await settleHostedCreditReservation(auth.db, reservation, reservation.estimatedInr, Date.now());
-      }
-      return new Response(speech.bytes, {
-        status: 200,
-        headers: {
-          "Content-Type": speech.contentType,
-          "X-Content-Type-Options": "nosniff",
-          "Cache-Control": "no-store",
-        },
-      });
     } catch (err: unknown) {
       if (reservation !== null) {
         try {
@@ -224,5 +206,32 @@ export function registerWorkspaceTtsRoute(
         }),
       );
     }
+
+    if (reservation !== null) {
+      try {
+        await settleHostedCreditReservation(
+          auth.db,
+          reservation,
+          reservation.estimatedInr,
+          Date.now(),
+        );
+      } catch (settleErr: unknown) {
+        // Speech is already synthesized; do not refund or fail the 200 audio response.
+        const errName = settleErr instanceof Error ? settleErr.name : "UnknownError";
+        setDebugInfo(c, {
+          stage: "tts_credit_settle",
+          errorName: errName,
+        });
+      }
+    }
+
+    return new Response(speech.bytes, {
+      status: 200,
+      headers: {
+        "Content-Type": speech.contentType,
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+      },
+    });
   });
 }

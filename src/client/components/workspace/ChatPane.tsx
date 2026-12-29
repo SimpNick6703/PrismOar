@@ -1,238 +1,35 @@
 import {
   memo,
+  useCallback,
   useEffect,
+  useRef,
   useState,
-  type FormEvent,
+  useSyncExternalStore,
   type ReactElement,
   type RefObject,
 } from "react";
-import { TTS_LANGUAGES } from "../../../shared/doc-intel.js";
 import { formatLocalDateTime } from "../../../shared/format-time.js";
+import { TTS_LANGUAGES } from "../../doc-intel-languages.js";
 import type { WorkspaceMessage } from "../../workspace-state.js";
 import { getTtsPreferences } from "../../tts-prefs.js";
-import { FormField } from "../FormField.js";
+import { LiveAnnouncer } from "../LiveAnnouncer.js";
 import { PanelHeader } from "../PanelHeader.js";
-import { SafeMarkdown } from "../SafeMarkdown.js";
 import { ScrollableRegion } from "../ScrollableRegion.js";
+import { StreamingMarkdown } from "../StreamingMarkdown.js";
+import { ChatComposer } from "./ChatComposer.js";
+import {
+  computeVisibleMessageWindow,
+  countPrependedMessages,
+  DEFAULT_VISIBLE_MESSAGES,
+  MessageList,
+  type MessageWindow,
+} from "./MessageList.js";
 import type { PrefillRequest, ThreadCompactionSummary } from "./parsers.js";
-import { useTtsPlayer, type TtsStatus } from "./useTtsPlayer.js";
+import type { StreamingReplyStore } from "./streaming-reply-store.js";
+import { useTtsPlayer } from "./useTtsPlayer.js";
+import type { StreamingReply } from "./useTurnSubmission.js";
 
-export const DEFAULT_VISIBLE_MESSAGES = 30;
-
-export interface MessageWindow {
-  readonly startIndex: number;
-  readonly hiddenCount: number;
-  readonly nextVisibleCount: number;
-}
-
-/**
- * Computes the client-side render window for long loaded transcripts (>30 messages).
- */
-export function computeVisibleMessageWindow(
-  totalCount: number,
-  visibleCount: number,
-  chunkSize = DEFAULT_VISIBLE_MESSAGES,
-): MessageWindow {
-  const safeChunk = Math.max(1, Math.floor(chunkSize));
-  const safeVisible = Math.max(safeChunk, Math.floor(visibleCount));
-  if (totalCount <= safeVisible) {
-    return { startIndex: 0, hiddenCount: 0, nextVisibleCount: safeVisible };
-  }
-  const startIndex = totalCount - safeVisible;
-  return {
-    startIndex,
-    hiddenCount: startIndex,
-    nextVisibleCount: Math.min(totalCount, safeVisible + safeChunk),
-  };
-}
-
-interface ChatComposerProps {
-  readonly sending: boolean;
-  readonly prefillRequest: PrefillRequest | null;
-  readonly onSubmitMessage: (trimmedText: string) => Promise<boolean>;
-}
-
-const ChatComposer = memo(function ChatComposer({
-  sending,
-  prefillRequest,
-  onSubmitMessage,
-}: ChatComposerProps): ReactElement {
-  const [input, setInput] = useState("");
-
-  useEffect(() => {
-    if (prefillRequest !== null) {
-      setInput(prefillRequest.text);
-    }
-  }, [prefillRequest]);
-
-  async function handleFormSubmit(e: FormEvent): Promise<void> {
-    e.preventDefault();
-    const trimmed = input.trim();
-    if (trimmed.length === 0 || sending) {
-      return;
-    }
-    const shouldClear = await onSubmitMessage(trimmed);
-    if (shouldClear) {
-      setInput("");
-    }
-  }
-
-  return (
-    <form className="compose-row" onSubmit={(e) => void handleFormSubmit(e)}>
-      <FormField label="Conversation message" visuallyHidden>
-        {({ id }) => (
-          <input
-            id={id}
-            type="text"
-            className="text-input"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder="Ask a question or explore a checkpoint..."
-          />
-        )}
-      </FormField>
-      <button
-        type="submit"
-        className="btn btn-primary"
-        disabled={sending}
-        aria-label={sending ? "Sending message" : undefined}
-      >
-        {sending ? "..." : "Send"}
-      </button>
-    </form>
-  );
-});
-
-interface MessageListProps {
-  readonly messages: readonly WorkspaceMessage[];
-  readonly signedIn: boolean;
-  readonly activeTtsMessageId: string | null;
-  readonly ttsStatus: TtsStatus;
-  readonly ttsErrorMessage: string | null;
-  readonly onToggleSpeak: (messageId: string, text: string) => Promise<void>;
-  readonly compaction?: ThreadCompactionSummary | null;
-  readonly hasMoreMessages?: boolean;
-  readonly loadingEarlier?: boolean;
-  readonly onLoadEarlier?: (() => Promise<void>) | undefined;
-  readonly visibleCount: number;
-  readonly onRevealEarlierLocal: () => void;
-}
-
-const MessageList = memo(function MessageList({
-  messages,
-  signedIn,
-  activeTtsMessageId,
-  ttsStatus,
-  ttsErrorMessage,
-  onToggleSpeak,
-  compaction = null,
-  hasMoreMessages = false,
-  loadingEarlier = false,
-  onLoadEarlier,
-  visibleCount,
-  onRevealEarlierLocal,
-}: MessageListProps): ReactElement {
-  const windowInfo = computeVisibleMessageWindow(messages.length, visibleCount);
-  const visibleMessages =
-    windowInfo.startIndex > 0 ? messages.slice(windowInfo.startIndex) : messages;
-
-  return (
-    <ScrollableRegion
-      className="msg-list ws-msg-scroll"
-      role="log"
-      ariaLive="polite"
-      label="Conversation history"
-    >
-      {compaction !== null && (
-        <div className="msg-item system" role="note" aria-label="Earlier conversation summary">
-          <div className="msg-meta">
-            <span>compaction summary</span>
-            <span>{compaction.coveredMessageCount} earlier message(s)</span>
-          </div>
-          <SafeMarkdown text={compaction.summaryMarkdown} />
-        </div>
-      )}
-      {hasMoreMessages && onLoadEarlier !== undefined && (
-        <div className="ws-msg-actions">
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={loadingEarlier}
-            onClick={() => void onLoadEarlier()}
-          >
-            {loadingEarlier ? "Loading earlier messages..." : "Load earlier messages"}
-          </button>
-        </div>
-      )}
-      {windowInfo.hiddenCount > 0 && (
-        <div className="ws-msg-actions">
-          <button type="button" className="btn btn-sm" onClick={onRevealEarlierLocal}>
-            Show earlier loaded messages ({windowInfo.hiddenCount} hidden)
-          </button>
-        </div>
-      )}
-      {visibleMessages.map((msg) => {
-        const isActive = activeTtsMessageId === msg.id;
-        const isLoading = isActive && ttsStatus === "loading";
-        const isPlaying = isActive && ttsStatus === "playing";
-        const showError = isActive && ttsStatus === "error" && ttsErrorMessage !== null;
-        return (
-          <div key={msg.id} className={`msg-item ${msg.role}`}>
-            <div className="msg-meta">
-              <span>
-                {msg.role === "user" ? "you" : "prismoar"}
-                {msg.role === "assistant" && msg.prismDecision !== undefined && (
-                  <span
-                    className={`ws-prism-badge${msg.prismDecision.route === "detour" ? " is-detour" : ""}`}
-                    title={`Sarvam Prism (${msg.prismDecision.model}) · off-topic ${Math.round(msg.prismDecision.offTopicProb * 100)}%`}
-                  >
-                    Prism: {msg.prismDecision.route} {Math.round(msg.prismDecision.confidence * 100)}%
-                  </span>
-                )}
-              </span>
-              <span className="ws-msg-actions">
-                {signedIn && msg.role === "assistant" && msg.text.trim().length > 0 && (
-                  <button
-                    type="button"
-                    className="btn btn-sm ws-listen-btn"
-                    aria-pressed={isPlaying}
-                    aria-label={
-                      isPlaying
-                        ? "Stop audio playback"
-                        : isLoading
-                          ? "Loading audio playback"
-                          : "Listen to assistant reply"
-                    }
-                    onClick={() => void onToggleSpeak(msg.id, msg.text)}
-                  >
-                    {isLoading ? "Loading..." : isPlaying ? "Stop" : "Listen"}
-                  </button>
-                )}
-                <span>{formatLocalDateTime(msg.createdAtMs)}</span>
-              </span>
-            </div>
-            {msg.role === "assistant" ? (
-              msg.text.length === 0 ? (
-                <div className="starter-meta" role="status">
-                  Streaming response...
-                </div>
-              ) : (
-                <SafeMarkdown text={msg.text} />
-              )
-            ) : (
-              <div>{msg.text}</div>
-            )}
-            {showError && (
-              <div className="ws-tts-error" role="alert">
-                {ttsErrorMessage}
-              </div>
-            )}
-          </div>
-        );
-      })}
-    </ScrollableRegion>
-  );
-});
+export { computeVisibleMessageWindow, DEFAULT_VISIBLE_MESSAGES, type MessageWindow };
 
 export type ChatHeightPreset = "sm" | "md" | "lg";
 
@@ -259,6 +56,42 @@ function readInitialChatHeight(): ChatHeightPreset {
   return "md";
 }
 
+export const StreamingReplyBubble = memo(function StreamingReplyBubble({
+  reply,
+}: {
+  readonly reply: StreamingReply;
+}): ReactElement {
+  return (
+    <div className="msg-item assistant">
+      <div className="msg-meta">
+        <span>prismoar</span>
+        <span className="ws-msg-actions">
+          <span>{formatLocalDateTime(reply.createdAtMs)}</span>
+        </span>
+      </div>
+      {reply.text.length === 0 ? (
+        <div className="starter-meta" aria-hidden="true">
+          Streaming response...
+        </div>
+      ) : (
+        <StreamingMarkdown replyId={reply.id} text={reply.text} />
+      )}
+    </div>
+  );
+});
+
+export const StreamingReplySubscriber = memo(function StreamingReplySubscriber({
+  store,
+}: {
+  readonly store: StreamingReplyStore;
+}): ReactElement | null {
+  const reply = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  if (reply === null) {
+    return null;
+  }
+  return <StreamingReplyBubble reply={reply} />;
+});
+
 export interface ChatPaneProps {
   readonly lastRequestId: string | null;
   readonly activeTopicTitle: string;
@@ -267,6 +100,10 @@ export interface ChatPaneProps {
   readonly onSignInClick?: (() => void) | undefined;
   readonly messages: readonly WorkspaceMessage[];
   readonly sending: boolean;
+  readonly streamingReplyStore?: StreamingReplyStore | null | undefined;
+  readonly streamingReply?: StreamingReply | null | undefined;
+  readonly streamingMessageId?: string | null;
+  readonly streamStatusMessage?: string | null;
   readonly prefillRequest: PrefillRequest | null;
   readonly onSubmitMessage: (trimmedText: string) => Promise<boolean>;
   readonly onCollapse?: () => void;
@@ -285,6 +122,10 @@ export function ChatPane({
   onSignInClick,
   messages,
   sending,
+  streamingReplyStore = null,
+  streamingReply = null,
+  streamingMessageId = null,
+  streamStatusMessage = null,
   prefillRequest,
   onSubmitMessage,
   onCollapse,
@@ -301,14 +142,69 @@ export function ChatPane({
   const [chatHeight, setChatHeight] = useState<ChatHeightPreset>(readInitialChatHeight);
   const [visibleCount, setVisibleCount] = useState<number>(DEFAULT_VISIBLE_MESSAGES);
 
+  const speechLanguageRef = useRef<string>(speechLanguage);
+  speechLanguageRef.current = speechLanguage;
+  const messageCountRef = useRef<number>(messages.length);
+  messageCountRef.current = messages.length;
+  const prevMessagesMetaRef = useRef<{
+    readonly threadId: string | null;
+    readonly signedIn: boolean;
+    readonly firstId: string | null;
+  }>({
+    threadId: activeThreadId,
+    signedIn,
+    firstId: messages[0]?.id ?? null,
+  });
+
   useEffect(() => {
     stop();
     setVisibleCount(DEFAULT_VISIBLE_MESSAGES);
+    prevMessagesMetaRef.current = {
+      threadId: activeThreadId,
+      signedIn,
+      firstId: messages[0]?.id ?? null,
+    };
   }, [activeThreadId, signedIn, stop]);
+
+  useEffect(() => {
+    const prev = prevMessagesMetaRef.current;
+    const nextFirstId = messages[0]?.id ?? null;
+    if (prev.threadId !== activeThreadId || prev.signedIn !== signedIn) {
+      prevMessagesMetaRef.current = {
+        threadId: activeThreadId,
+        signedIn,
+        firstId: nextFirstId,
+      };
+      return;
+    }
+    const prependedCount = countPrependedMessages(prev.firstId, messages);
+    prevMessagesMetaRef.current = {
+      threadId: activeThreadId,
+      signedIn,
+      firstId: nextFirstId,
+    };
+    if (prependedCount > 0) {
+      setVisibleCount((prevCount) => Math.max(prevCount + prependedCount, messages.length));
+    }
+  }, [activeThreadId, signedIn, messages]);
+
+  const handleToggleSpeak = useCallback(
+    (messageId: string, text: string): Promise<void> =>
+      toggleSpeak(messageId, text, speechLanguageRef.current),
+    [toggleSpeak],
+  );
+
+  const handleRevealEarlierLocal = useCallback((): void => {
+    setVisibleCount((prev) =>
+      computeVisibleMessageWindow(messageCountRef.current, prev).nextVisibleCount,
+    );
+  }, []);
 
   function cycleChatHeight(): void {
     setChatHeight((prev) => {
-      const next = CHAT_HEIGHT_ORDER[(CHAT_HEIGHT_ORDER.indexOf(prev) + 1) % CHAT_HEIGHT_ORDER.length] ?? "md";
+      const next =
+        CHAT_HEIGHT_ORDER[(CHAT_HEIGHT_ORDER.indexOf(prev) + 1) % CHAT_HEIGHT_ORDER.length] ??
+        "md";
       try {
         window.localStorage.setItem(CHAT_HEIGHT_STORAGE_KEY, next);
       } catch {
@@ -379,26 +275,38 @@ export function ChatPane({
             )}
           </div>
         )}
-        <MessageList
-          messages={messages}
-          signedIn={signedIn}
-          activeTtsMessageId={activeMessageId}
-          ttsStatus={status}
-          ttsErrorMessage={errorMessage}
-          onToggleSpeak={(messageId, text) =>
-            toggleSpeak(messageId, text, speechLanguage || undefined)
-          }
-          compaction={compaction}
-          hasMoreMessages={hasMoreMessages}
-          loadingEarlier={loadingEarlier}
-          onLoadEarlier={onLoadEarlier}
-          visibleCount={visibleCount}
-          onRevealEarlierLocal={() =>
-            setVisibleCount((prev) =>
-              computeVisibleMessageWindow(messages.length, prev).nextVisibleCount,
-            )
-          }
+        <LiveAnnouncer
+          message={streamStatusMessage ?? (sending ? "Streaming response..." : null)}
+          tone="polite"
+          visuallyHidden
         />
+        <ScrollableRegion
+          className="msg-list ws-msg-scroll"
+          role="log"
+          ariaLive="polite"
+          ariaBusy={streamingReply !== null || streamingMessageId !== null || sending}
+          label="Conversation history"
+        >
+          <MessageList
+            messages={messages}
+            signedIn={signedIn}
+            activeTtsMessageId={activeMessageId}
+            ttsStatus={status}
+            ttsErrorMessage={errorMessage}
+            onToggleSpeak={handleToggleSpeak}
+            compaction={compaction}
+            hasMoreMessages={hasMoreMessages}
+            loadingEarlier={loadingEarlier}
+            onLoadEarlier={onLoadEarlier}
+            visibleCount={visibleCount}
+            onRevealEarlierLocal={handleRevealEarlierLocal}
+          />
+          {streamingReplyStore !== null ? (
+            <StreamingReplySubscriber store={streamingReplyStore} />
+          ) : (
+            streamingReply !== null && <StreamingReplyBubble reply={streamingReply} />
+          )}
+        </ScrollableRegion>
         <ChatComposer
           sending={sending}
           prefillRequest={prefillRequest}
