@@ -374,6 +374,54 @@ describe("shared accessibility primitives", () => {
     );
     expect(preHtml).toContain('<pre class="scrollable-region file-preview" tabindex="0" role="region" aria-label="Request debug JSON output">{}</pre>');
   });
+
+  it("forwards optional lang on ScrollableRegion div and pre and omits blank values", () => {
+    const divLangHtml = renderToStaticMarkup(
+      createElement(
+        ScrollableRegion,
+        { className: "ws-doc-preview", label: "Extracted document preview", lang: "hi-IN" },
+        createElement("p", null, "नमस्ते"),
+      ),
+    );
+    expect(divLangHtml).toContain(
+      '<div class="scrollable-region ws-doc-preview" tabindex="0" role="region" aria-label="Extracted document preview" lang="hi-IN">',
+    );
+
+    const preLangHtml = renderToStaticMarkup(
+      createElement(
+        ScrollableRegion,
+        { as: "pre", className: "file-preview", label: "Extracted raw text", lang: " bn-IN " },
+        "নমস্কার",
+      ),
+    );
+    expect(preLangHtml).toContain(
+      '<pre class="scrollable-region file-preview" tabindex="0" role="region" aria-label="Extracted raw text" lang="bn-IN">নমস্কার</pre>',
+    );
+
+    const blankDivHtml = renderToStaticMarkup(
+      createElement(
+        ScrollableRegion,
+        { className: "ws-doc-preview", label: "Extracted document preview", lang: "   " },
+        createElement("p", null, "Fallback"),
+      ),
+    );
+    expect(blankDivHtml).toContain(
+      '<div class="scrollable-region ws-doc-preview" tabindex="0" role="region" aria-label="Extracted document preview">',
+    );
+    expect(blankDivHtml).not.toContain("lang=");
+
+    const blankPreHtml = renderToStaticMarkup(
+      createElement(
+        ScrollableRegion,
+        { as: "pre", className: "file-preview", label: "Extracted raw text", lang: "" },
+        "plain",
+      ),
+    );
+    expect(blankPreHtml).toContain(
+      '<pre class="scrollable-region file-preview" tabindex="0" role="region" aria-label="Extracted raw text">plain</pre>',
+    );
+    expect(blankPreHtml).not.toContain("lang=");
+  });
 });
 
 describe("useAccessibleTabs and StarterNotesPanel", () => {

@@ -85,7 +85,7 @@ describe("Document AI client parsers and panel", () => {
     expect(html).toContain('<div class="ws-doc-result">');
     expect(html).not.toContain('<div class="ws-doc-result" role="status"');
     expect(html).toContain(
-      '<div class="scrollable-region ws-doc-preview" tabindex="0" role="region" aria-label="Extracted document preview">',
+      '<div class="scrollable-region ws-doc-preview" tabindex="0" role="region" aria-label="Extracted document preview" lang="hi-IN">',
     );
     expect(html).toContain(
       'role="status" aria-live="polite" aria-atomic="true">Extracted 1 page(s)',
@@ -118,5 +118,76 @@ describe("Document AI client parsers and panel", () => {
     expect(azureHtml).toContain("10 MB");
     expect(azureHtml).toContain("28 MB base64 RAM guard");
     expect(azureHtml).not.toContain("style=");
+  });
+
+  it("normalizes od-IN to or-IN and omits lang for empty fallback or invalid language", () => {
+    const odiaHtml = renderToStaticMarkup(
+      createElement(DocIntelPanel, {
+        provider: "sarvam",
+        state: {
+          kind: "completed",
+          provider: "sarvam",
+          jobId: "job_odia_1234",
+          language: "od-IN",
+          markdown: "## ସାରାଂଶ\n\nମୁଖ୍ୟ ବିନ୍ଦୁ",
+          pageCount: 1,
+          truncated: false,
+        },
+        onSubmitFile: async () => {},
+        onInsertIntoChat: () => {},
+        onReset: () => {},
+        onDismiss: () => {},
+      }),
+    );
+    expect(odiaHtml).toContain(
+      '<div class="scrollable-region ws-doc-preview" tabindex="0" role="region" aria-label="Extracted document preview" lang="or-IN">',
+    );
+    expect(odiaHtml).toContain("Ready to insert (1 page(s) · od-IN)");
+
+    const emptyFallbackHtml = renderToStaticMarkup(
+      createElement(DocIntelPanel, {
+        provider: "sarvam",
+        state: {
+          kind: "completed",
+          provider: "sarvam",
+          jobId: "job_empty_1234",
+          language: "ta-IN",
+          markdown: "   \n\t  ",
+          pageCount: 1,
+          truncated: false,
+        },
+        onSubmitFile: async () => {},
+        onInsertIntoChat: () => {},
+        onReset: () => {},
+        onDismiss: () => {},
+      }),
+    );
+    expect(emptyFallbackHtml).toContain(
+      '<div class="scrollable-region ws-doc-preview" tabindex="0" role="region" aria-label="Extracted document preview"><span class="starter-meta">No readable text was detected in this document.</span></div>',
+    );
+    expect(emptyFallbackHtml).not.toContain('lang="ta-IN"');
+
+    const invalidLangHtml = renderToStaticMarkup(
+      createElement(DocIntelPanel, {
+        provider: "sarvam",
+        state: {
+          kind: "completed",
+          provider: "sarvam",
+          jobId: "job_invalid_1234",
+          language: "xx-INVALID",
+          markdown: "Extracted text",
+          pageCount: 1,
+          truncated: false,
+        },
+        onSubmitFile: async () => {},
+        onInsertIntoChat: () => {},
+        onReset: () => {},
+        onDismiss: () => {},
+      }),
+    );
+    expect(invalidLangHtml).toContain(
+      '<div class="scrollable-region ws-doc-preview" tabindex="0" role="region" aria-label="Extracted document preview">',
+    );
+    expect(invalidLangHtml).not.toContain('lang="xx-INVALID"');
   });
 });
