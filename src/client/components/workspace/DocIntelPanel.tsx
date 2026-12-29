@@ -1,6 +1,7 @@
 import { useState, type ReactElement } from "react";
 import {
   DOC_INTEL_LIMITS,
+  isSupportedDocIntelLanguage,
   type DocIntelProviderId,
 } from "../../../shared/doc-intel.js";
 import { DOC_INTEL_LANGUAGES } from "../../doc-intel-languages.js";
@@ -16,6 +17,19 @@ export interface DocIntelPanelProps {
   readonly onInsertIntoChat: (markdown: string, language: string) => void;
   readonly onReset: () => void;
   readonly onDismiss: () => void;
+}
+
+/**
+ * Validates the extracted document language code against the supported allowlist
+ * and normalizes Sarvam's non-standard Odia code (`od-IN`) to canonical BCP-47 (`or-IN`)
+ * for the HTML `lang` attribute (WCAG 2.2 SC 3.1.2, Technique H58).
+ */
+function resolvePreviewLang(language: string): string | undefined {
+  const trimmed = language.trim();
+  if (!isSupportedDocIntelLanguage(trimmed)) {
+    return undefined;
+  }
+  return trimmed === "od-IN" ? "or-IN" : trimmed;
 }
 
 /**
@@ -49,6 +63,10 @@ export function DocIntelPanel({
             ? `Extracted ${state.pageCount} page(s) · ${state.language}${state.truncated ? " · truncated to 64K chars" : ""}`
             : null;
   const statusBannerTone = state.kind === "error" ? "assertive" : "polite";
+  const previewLang =
+    state.kind === "completed" && state.markdown.trim().length > 0
+      ? resolvePreviewLang(state.language)
+      : undefined;
 
   return (
     <section
@@ -143,7 +161,11 @@ export function DocIntelPanel({
               Insert into Chat
             </button>
           </div>
-          <ScrollableRegion className="ws-doc-preview" label="Extracted document preview">
+          <ScrollableRegion
+            className="ws-doc-preview"
+            label="Extracted document preview"
+            lang={previewLang}
+          >
             {state.markdown.trim().length > 0 ? (
               <SafeMarkdown text={state.markdown} />
             ) : (
