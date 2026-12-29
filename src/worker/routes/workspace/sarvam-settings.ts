@@ -13,7 +13,7 @@ import {
   type AppVariables,
 } from "../../http-utils.js";
 import { maskSecretHint } from "../../settings-store.js";
-import { FIFTEEN_DAYS_MS, VALID_PLAN_TIERS } from "./ai-credentials.js";
+import { FIFTEEN_DAYS_MS, VALID_PLAN_TIERS } from "./workspace-helpers.js";
 
 /**
  * Registers workspace BYOK Sarvam credential management routes.

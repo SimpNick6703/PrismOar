@@ -8,11 +8,8 @@ import {
   type AppVariables,
 } from "../../http-utils.js";
 import { filterChatModels } from "../../providers/ai/openai-compat.js";
-import {
-  fetchModelsCached,
-  resolveAiCredentialsWithAllowlist,
-  setCachedHostedModelIds,
-} from "./ai-credentials.js";
+import { resolveAiCredentialsWithAllowlist } from "./ai-credentials.js";
+import { fetchModelsCached, setCachedHostedModelIds } from "./models-cache.js";
 
 /**
  * Registers the workspace /api/models discovery route.

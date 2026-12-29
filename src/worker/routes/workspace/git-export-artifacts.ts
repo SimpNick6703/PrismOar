@@ -1,6 +1,6 @@
 import type { ExportFileEntry } from "../../git-export-guard.js";
 import { pushInitialCommitToArtifacts } from "../../git-pack-push.js";
-import { TWENTY_FOUR_HOURS_MS } from "./ai-credentials.js";
+import { TWENTY_FOUR_HOURS_MS } from "./workspace-helpers.js";
 
 export interface ProvisionedArtifactsRepo {
   readonly remoteUrl: string;
