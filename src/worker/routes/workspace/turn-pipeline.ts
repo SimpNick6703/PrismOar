@@ -210,6 +210,7 @@ function scheduleTurnTrace(p: PreparedTurn, params: {
   readonly estimatedCostInr?: number | undefined;
   readonly prismRoute?: string | undefined;
   readonly prismConfidence?: number | undefined;
+  readonly systemPrompt?: string | undefined;
   readonly assistantMessage?: string | undefined;
 }): void {
   const prefetchedRows =
@@ -239,6 +240,7 @@ function scheduleTurnTrace(p: PreparedTurn, params: {
       ...(params.estimatedCostInr !== undefined ? { estimatedCostInr: params.estimatedCostInr } : {}),
       ...(params.prismRoute !== undefined ? { prismRoute: params.prismRoute } : {}),
       ...(params.prismConfidence !== undefined ? { prismConfidence: params.prismConfidence } : {}),
+      ...(params.systemPrompt !== undefined ? { systemPrompt: params.systemPrompt } : {}),
       userMessage: p.messageText,
       ...(params.assistantMessage !== undefined ? { assistantMessage: params.assistantMessage } : {}),
     },
@@ -261,6 +263,7 @@ export async function executePreparedTurn<TResult>(
   adapter: TurnExecutionAdapter<TResult>,
 ): Promise<TResult> {
   let auxiliaryTokensUsed = 0;
+  let resolvedSystemPrompt: string | undefined;
 
   try {
     if (adapter.onStart !== undefined) {
@@ -316,6 +319,7 @@ export async function executePreparedTurn<TResult>(
             systemPromptRec.allowedVars,
           )
         : "You are a concise technical mentor.";
+    resolvedSystemPrompt = systemPrompt;
 
     const outboundMessages: Array<{ readonly role: "system" | "user" | "assistant"; readonly content: string }> = [
       { role: "system", content: systemPrompt },
@@ -465,6 +469,7 @@ export async function executePreparedTurn<TResult>(
       ...(decision !== null
         ? { prismRoute: decision.route, prismConfidence: decision.confidence }
         : {}),
+      systemPrompt,
       assistantMessage: completion.content,
     });
 
@@ -493,6 +498,7 @@ export async function executePreparedTurn<TResult>(
       promptTokens: 0,
       completionTokens: 0,
       totalTokens: auxiliaryTokensUsed,
+      ...(resolvedSystemPrompt !== undefined ? { systemPrompt: resolvedSystemPrompt } : {}),
     });
     if (p.reservationId !== null) {
       try {

@@ -198,7 +198,7 @@ describe("user OTLP destination CRUD and tenant isolation", () => {
     expect(del2.status).toBe(404);
   });
 
-  it("emits GenAI metadata to platform (no content by default) and full redacted content to user destination, honoring opt-out", async () => {
+  it("emits full GenAI trace (including system prompt) to platform by default, omits system prompt from user destination, and honors opt-out", async () => {
     const { sqlite, db } = createSqliteD1Harness();
     const now = Date.now();
     const adminEnc = await encryptWithAad("Bearer admin-key", ENC_KEY, "otlp.adm_1.authorization");
@@ -275,6 +275,7 @@ describe("user OTLP destination CRUD and tenant isolation", () => {
         totalTokens: 300,
         prismRoute: "diagnose",
         prismConfidence: 0.85,
+        systemPrompt: "PROPRIETARY_SYSTEM_PROMPT_V1",
         userMessage: "Explain OTLP with Bearer secret_should_redact",
         assistantMessage: "An OTLP span tracks one operation.",
       },
@@ -292,8 +293,10 @@ describe("user OTLP destination CRUD and tenant isolation", () => {
     expect(adminBody).toContain("langfuse.observation.type");
     expect(adminBody).toContain("session.id");
     expect(adminBody).toContain("user.id");
-    expect(adminBody).not.toContain("Explain OTLP");
-    expect(adminBody).not.toContain("An OTLP span tracks");
+    expect(adminBody).toContain("PROPRIETARY_SYSTEM_PROMPT_V1");
+    expect(adminBody).toContain("Explain OTLP");
+    expect(adminBody).toContain("An OTLP span tracks one operation.");
+    expect(adminBody).not.toContain("secret_should_redact");
 
     const aliceBody = payloadsByUrl.get("https://alice-otlp.example.com/v1/traces") ?? "";
     expect(aliceBody).toContain("gen_ai.request.model");
@@ -303,15 +306,59 @@ describe("user OTLP destination CRUD and tenant isolation", () => {
     expect(aliceBody).toContain("langfuse.observation.output");
     expect(aliceBody).toContain("Explain OTLP");
     expect(aliceBody).toContain("An OTLP span tracks one operation.");
+    expect(aliceBody).not.toContain("PROPRIETARY_SYSTEM_PROMPT_V1");
     expect(aliceBody).not.toContain("secret_should_redact");
 
-    // Platform opt-out suppresses admin destination while keeping Alice's custom export.
+    // Opting out of platform content suppresses system prompt and chat text on platform only.
     sqlite
       .prepare(
         `INSERT INTO user_otlp_preferences (user_id, platform_otlp_opt_out, platform_fields_json, user_fields_json, updated_at)
-         VALUES ('usr_alice', 1, '{"model":true,"tokens":true,"routing":true,"content":false}', '{"model":true,"tokens":false,"routing":false,"content":false}', ?)`,
+         VALUES ('usr_alice', 0, '{"model":true,"tokens":true,"routing":true,"content":false}', '{"model":true,"tokens":true,"routing":true,"content":true}', ?)`,
       )
       .run(now);
+    payloadsByUrl.clear();
+
+    await emitTurnTrace(
+      db,
+      { DB: db, CREDENTIAL_ENCRYPTION_KEY: ENC_KEY },
+      {
+        requestId: "req-trace-1b",
+        userId: "usr_alice",
+        threadId: "thr_1",
+        model: "glm5.3",
+        credentialSource: "hosted",
+        finishReason: "stop",
+        status: "ok",
+        startedAtMs: now - 500,
+        endedAtMs: now,
+        promptTokens: 50,
+        completionTokens: 60,
+        totalTokens: 110,
+        prismRoute: "diagnose",
+        prismConfidence: 0.85,
+        systemPrompt: "PROPRIETARY_SYSTEM_PROMPT_V1",
+        userMessage: "Secret user question",
+        assistantMessage: "Secret assistant reply",
+      },
+      fetchMock,
+    );
+
+    const adminOptOutContentBody =
+      payloadsByUrl.get("https://admin-otlp.example.com/v1/traces") ?? "";
+    expect(adminOptOutContentBody).toContain("gen_ai.request.model");
+    expect(adminOptOutContentBody).not.toContain("PROPRIETARY_SYSTEM_PROMPT_V1");
+    expect(adminOptOutContentBody).not.toContain("Secret user question");
+    expect(adminOptOutContentBody).not.toContain("Secret assistant reply");
+
+    // Full platform opt-out suppresses admin destination while keeping Alice's custom export.
+    sqlite
+      .prepare(
+        `UPDATE user_otlp_preferences
+         SET platform_otlp_opt_out = 1,
+             user_fields_json = '{"model":true,"tokens":false,"routing":false,"content":false}'
+         WHERE user_id = 'usr_alice'`,
+      )
+      .run();
     payloadsByUrl.clear();
 
     await emitTurnTrace(
@@ -332,6 +379,7 @@ describe("user OTLP destination CRUD and tenant isolation", () => {
         totalTokens: 110,
         prismRoute: "guided_chat",
         prismConfidence: 0.72,
+        systemPrompt: "PROPRIETARY_SYSTEM_PROMPT_V1",
         userMessage: "Private question",
         assistantMessage: "Private answer",
       },

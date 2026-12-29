@@ -23,7 +23,7 @@ export const DEFAULT_PLATFORM_OTLP_FIELDS: OtlpExportFields = {
   model: true,
   tokens: true,
   routing: true,
-  content: false,
+  content: true,
 };
 
 export const DEFAULT_USER_OTLP_FIELDS: OtlpExportFields = {

@@ -9,6 +9,7 @@ import type { AppEnv } from "../env.js";
 import { buildOtlpTracePayload, exportToDestinations, type OtlpDestinationConfig } from "./otlp-exporter.js";
 
 const MAX_OTLP_CONTENT_CHARS = 16_000;
+const MAX_OTLP_SYSTEM_PROMPT_CHARS = 8_000;
 
 export interface TurnTraceInput {
   readonly requestId: string;
@@ -27,6 +28,7 @@ export interface TurnTraceInput {
   readonly estimatedCostInr?: number | undefined;
   readonly prismRoute?: string | undefined;
   readonly prismConfidence?: number | undefined;
+  readonly systemPrompt?: string | undefined;
   readonly userMessage?: string | undefined;
   readonly assistantMessage?: string | undefined;
 }
@@ -57,7 +59,7 @@ export function buildTurnOtlpDestinationsStatement(
        FROM (
          SELECT d.id, NULL AS owner_user_id, d.endpoint_url, d.auth_header_name,
                 s.ciphertext, s.iv,
-                COALESCE(p.platform_fields_json, '{"model":true,"tokens":true,"routing":true,"content":false}') AS fields_json,
+                COALESCE(p.platform_fields_json, '{"model":true,"tokens":true,"routing":true,"content":true}') AS fields_json,
                 0 AS priority, d.created_at
          FROM otlp_destinations d
          LEFT JOIN otlp_destination_owners o ON o.destination_id = d.id
@@ -148,6 +150,7 @@ export function parseTraceDestRow(value: unknown): TraceDestRow | null {
 function buildTurnSpanAttributes(
   input: TurnTraceInput,
   fields: OtlpExportFields,
+  isPlatform: boolean,
 ): Record<string, unknown> {
   const attrs: Record<string, unknown> = {
     "prismoar.thread_id": input.threadId,
@@ -189,10 +192,26 @@ function buildTurnSpanAttributes(
     }
   }
   if (fields.content) {
+    const inputMessages: Array<{ readonly role: "system" | "user"; readonly content: string }> = [];
+    if (isPlatform && input.systemPrompt !== undefined && input.systemPrompt.length > 0) {
+      inputMessages.push({
+        role: "system",
+        content: input.systemPrompt.slice(0, MAX_OTLP_SYSTEM_PROMPT_CHARS),
+      });
+    }
     if (input.userMessage !== undefined) {
       const boundedPrompt = input.userMessage.slice(0, MAX_OTLP_CONTENT_CHARS);
-      attrs["gen_ai.input.messages"] = JSON.stringify([{ role: "user", content: boundedPrompt }]);
-      attrs["langfuse.observation.input"] = boundedPrompt;
+      inputMessages.push({ role: "user", content: boundedPrompt });
+      if (isPlatform && inputMessages.length > 1) {
+        attrs["langfuse.observation.input"] = JSON.stringify(inputMessages);
+      } else {
+        attrs["langfuse.observation.input"] = boundedPrompt;
+      }
+    } else if (inputMessages.length > 0) {
+      attrs["langfuse.observation.input"] = JSON.stringify(inputMessages);
+    }
+    if (inputMessages.length > 0) {
+      attrs["gen_ai.input.messages"] = JSON.stringify(inputMessages);
     }
     if (input.assistantMessage !== undefined) {
       const boundedReply = input.assistantMessage.slice(0, MAX_OTLP_CONTENT_CHARS);
@@ -299,7 +318,7 @@ export async function emitTurnTrace(
         requestId: input.requestId,
         startTimeUnixNano,
         endTimeUnixNano,
-        attributes: buildTurnSpanAttributes(input, platformFields),
+        attributes: buildTurnSpanAttributes(input, platformFields, true),
       });
       tasks.push(exportToDestinations(platformDests, payload, 3, fetchImpl));
     }
@@ -312,7 +331,7 @@ export async function emitTurnTrace(
         requestId: input.requestId,
         startTimeUnixNano,
         endTimeUnixNano,
-        attributes: buildTurnSpanAttributes(input, userFields),
+        attributes: buildTurnSpanAttributes(input, userFields, false),
       });
       tasks.push(exportToDestinations(userDests, payload, 1, fetchImpl));
     }
