@@ -501,6 +501,7 @@ describe("POST /api/tts", () => {
       expect(okRes.status).toBe(200);
       // 1 session + 1 preflight batch (byok_credentials + app_settings) + 1 reservation batch + 1 settle batch
       expect(d1RpcCount).toBe(4);
+      expect(executedSql.some((sql) => /\bchanges\s*\(\s*\)/i.test(sql))).toBe(false);
 
       // Session BYOK via X-Sarvam-Key skips credential and credit policy D1 reads completely.
       d1RpcCount = 0;
@@ -567,6 +568,78 @@ describe("POST /api/tts", () => {
         .get("usr_tts_1") as { spent_inr: number; reserved_inr: number };
       expect(balAfter.reserved_inr).toBe(balBefore.reserved_inr);
       expect(balAfter.spent_inr).toBe(balBefore.spent_inr);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("returns 200 audio without releasing reservation when credit settlement throws after synthesis", async () => {
+    const { harness, env, headers } = await seedAuthedEnv();
+    const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03]);
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      return new Response(
+        JSON.stringify({ audios: [Buffer.from(mp3Bytes).toString("base64")] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    try {
+      harness.sqlite.exec(`
+        CREATE TRIGGER fail_tts_credit_settle
+        BEFORE UPDATE ON credit_reservations
+        WHEN NEW.status = 'settled'
+        BEGIN
+          SELECT RAISE(ABORT, 'forced tts settlement failure');
+        END;
+      `);
+
+      const pendingLogs: Array<Promise<unknown>> = [];
+      const mockCtx = {
+        waitUntil(promise: Promise<unknown>): void {
+          pendingLogs.push(promise);
+        },
+        passThroughOnException(): void {},
+        props: {},
+      } as ExecutionContext;
+
+      const res = await worker.fetch(
+        new Request(`${BASE_URL}/api/tts`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ text: "Speak despite transient D1 settlement error.", language: "en-IN" }),
+        }),
+        env,
+        mockCtx,
+      );
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Content-Type")).toBe("audio/mpeg");
+      expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+      const body = new Uint8Array(await res.arrayBuffer());
+      expect(Array.from(body)).toEqual([0x49, 0x44, 0x33, 0x03]);
+
+      await Promise.all(pendingLogs);
+
+      const resRow = harness.sqlite
+        .prepare(`SELECT status FROM credit_reservations WHERE user_id = ?`)
+        .get("usr_tts_1") as { status: string } | undefined;
+      expect(resRow?.status).toBe("reserved");
+
+      const bal = harness.sqlite
+        .prepare(`SELECT spent_inr, reserved_inr FROM credit_balances WHERE user_id = ?`)
+        .get("usr_tts_1") as { spent_inr: number; reserved_inr: number } | undefined;
+      expect(bal?.reserved_inr).toBeGreaterThan(0);
+      expect(bal?.spent_inr).toBe(0);
+
+      const logRow = harness.sqlite
+        .prepare(`SELECT debug_json FROM request_logs WHERE status_code = 200 ORDER BY created_at DESC LIMIT 1`)
+        .get() as { debug_json: string | null } | undefined;
+      expect(logRow?.debug_json).toBeTruthy();
+      expect(logRow?.debug_json ?? "").not.toContain("hosted-tts-key");
+      expect(logRow?.debug_json ?? "").not.toContain("forced tts settlement failure");
+      const debugObj = JSON.parse(logRow?.debug_json ?? "{}") as Record<string, unknown>;
+      expect(debugObj["stage"]).toBe("tts_credit_settle");
+      expect(typeof debugObj["errorName"]).toBe("string");
     } finally {
       harness.close();
     }

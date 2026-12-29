@@ -13,7 +13,10 @@ import {
   resolveAiCredentialsFromSavedRow,
   type ResolvedAiCreds,
 } from "./ai-credentials.js";
-import { buildSettleReservationStatements } from "./turn-credits.js";
+import {
+  buildReserveHostedCreditsStatements,
+  buildSettleReservationStatements,
+} from "./turn-credits.js";
 
 const DEFAULT_RESERVATION_TTL_MS = 120_000;
 
@@ -240,33 +243,20 @@ export async function acquireHostedCreditReservation(
   const reservationId = `res_${crypto.randomUUID()}`;
   const ttlMs = params.ttlMs ?? DEFAULT_RESERVATION_TTL_MS;
 
-  const reserveBatchResults = await db.batch([
-    db
-      .prepare(
-        `INSERT OR IGNORE INTO credit_balances (user_id, usage_date, spent_inr, reserved_inr, updated_at)
-         VALUES (?1, ?2, 0, 0, ?3)`,
-      )
-      .bind(params.userId, usageDate, now),
-    db
-      .prepare(
-        `UPDATE credit_balances
-         SET reserved_inr = ROUND(reserved_inr + ?1, 4), updated_at = ?2
-         WHERE user_id = ?3
-           AND usage_date = ?4
-           AND ROUND(spent_inr + reserved_inr + ?1, 4) <= ROUND(?5, 4)`,
-      )
-      .bind(estimatedInr, now, params.userId, usageDate, policyRes.policy.dailyLimitInr),
-    db
-      .prepare(
-        `INSERT INTO credit_reservations (id, user_id, usage_date, estimated_inr, status, expires_at, created_at)
-         SELECT ?1, ?2, ?3, ?4, 'reserved', ?5, ?6
-         WHERE changes() = 1`,
-      )
-      .bind(reservationId, params.userId, usageDate, estimatedInr, now + ttlMs, now),
-  ]);
+  const reserveBatchResults = await db.batch(
+    buildReserveHostedCreditsStatements(db, {
+      userId: params.userId,
+      usageDate,
+      reservationId,
+      estimatedInr,
+      dailyLimitInr: policyRes.policy.dailyLimitInr,
+      expiresAtMs: now + ttlMs,
+      nowMs: now,
+    }),
+  );
 
-  const reserveUpdate = reserveBatchResults[1];
-  if ((reserveUpdate?.meta.changes ?? 0) !== 1) {
+  const reserveInsert = reserveBatchResults[1];
+  if ((reserveInsert?.meta.changes ?? 0) !== 1) {
     return {
       ok: false,
       response: jsonResponse<null>(
