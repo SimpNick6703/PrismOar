@@ -67,6 +67,13 @@ describe("Document AI client parsers and panel", () => {
         onDismiss: () => {},
       }),
     );
+    expect(html).toContain(
+      '<div class="panel-head ws-git-panel-head"><h2>Document AI (Sarvam)</h2>',
+    );
+    expect(html).not.toContain("<strong>Document AI");
+    expect(html).toContain(
+      '<div class="ws-doc-result"><div class="ws-git-panel-head"><span class="starter-meta">Ready to insert',
+    );
     expect(html).toContain("hi-IN");
     expect(html).toContain("ta-IN");
     expect(html).toContain("bn-IN");

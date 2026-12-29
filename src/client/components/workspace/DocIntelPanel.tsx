@@ -5,6 +5,7 @@ import {
   type DocIntelProviderId,
 } from "../../../shared/doc-intel.js";
 import { DOC_INTEL_LANGUAGES } from "../../doc-intel-languages.js";
+import { PanelHeader } from "../PanelHeader.js";
 import { SafeMarkdown } from "../SafeMarkdown.js";
 import { ScrollableRegion } from "../ScrollableRegion.js";
 import { StatusBanner } from "../StatusBanner.js";
@@ -73,10 +74,10 @@ export function DocIntelPanel({
       className={`ws-git-panel ws-doc-panel${state.kind === "error" ? " is-error" : ""}`}
       aria-label="Document AI extractor"
     >
-      <div className="ws-git-panel-head">
-        <strong>
-          Document AI ({provider === "azure" ? "Azure Foundry BYOK" : "Sarvam"})
-        </strong>
+      <PanelHeader
+        className="ws-git-panel-head"
+        title={`Document AI (${provider === "azure" ? "Azure Foundry BYOK" : "Sarvam"})`}
+      >
         <button
           type="button"
           className="btn btn-sm"
@@ -85,7 +86,7 @@ export function DocIntelPanel({
         >
           Close
         </button>
-      </div>
+      </PanelHeader>
 
       <div className="ws-doc-controls">
         <div className="ws-doc-lang-field">
