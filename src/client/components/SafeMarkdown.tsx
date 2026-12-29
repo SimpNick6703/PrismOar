@@ -72,7 +72,7 @@ function renderInlineNodes(nodes: readonly InlineNode[], keyPrefix: string): Rea
   });
 }
 
-function renderBlock(block: MarkdownBlock, idx: number): ReactNode {
+export function renderMarkdownBlock(block: MarkdownBlock, idx: number): ReactElement {
   switch (block.kind) {
     case "code":
       return (
@@ -172,6 +172,18 @@ function renderBlock(block: MarkdownBlock, idx: number): ReactNode {
   }
 }
 
+export interface MemoMarkdownBlockProps {
+  readonly block: MarkdownBlock;
+  readonly blockIndex: number;
+}
+
+export const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
+  block,
+  blockIndex,
+}: MemoMarkdownBlockProps): ReactElement {
+  return renderMarkdownBlock(block, blockIndex);
+});
+
 export interface SafeMarkdownProps {
   readonly text: string;
 }
@@ -184,5 +196,7 @@ export interface SafeMarkdownProps {
  */
 export const SafeMarkdown = memo(function SafeMarkdown({ text }: SafeMarkdownProps): ReactElement {
   const { blocks } = parseMarkdown(text);
-  return <div className="md-prose">{blocks.map((block, idx) => renderBlock(block, idx))}</div>;
+  return (
+    <div className="md-prose">{blocks.map((block, idx) => renderMarkdownBlock(block, idx))}</div>
+  );
 });

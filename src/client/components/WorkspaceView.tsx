@@ -410,7 +410,7 @@ export function WorkspaceView({
               onSignInClick={onSignInClick}
               messages={messages}
               sending={actions.sendingThreadIds.has(activeThreadId ?? PENDING_THREAD_LOCK_KEY)}
-              streamingReply={actions.streamingReply}
+              streamingReplyStore={actions.streamingReplyStore}
               streamingMessageId={actions.streamingMessageId}
               streamStatusMessage={actions.streamStatusMessage}
               prefillRequest={prefillRequest}

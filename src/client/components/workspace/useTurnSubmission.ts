@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useEffect,
   useRef,
   useState,
   type Dispatch,
@@ -11,6 +12,10 @@ import type { LearningMap as LearningMapModel } from "../../../shared/learning-m
 import type { WorkspaceMessage, WorkspaceModelItem } from "../../workspace-state.js";
 import type { ThreadSummary } from "./parsers.js";
 import {
+  createStreamingReplyStore,
+  type StreamingReplyStore,
+} from "./streaming-reply-store.js";
+import {
   createTurnSubmissionController,
   PENDING_THREAD_LOCK_KEY,
   type StreamingReply,
@@ -19,9 +24,11 @@ import {
 } from "./turn-submission-controller.js";
 
 export {
+  createStreamingReplyStore,
   createTurnSubmissionController,
   PENDING_THREAD_LOCK_KEY,
   type StreamingReply,
+  type StreamingReplyStore,
   type TurnSubmissionController,
   type TurnSubmissionControllerDeps,
 };
@@ -48,7 +55,7 @@ export interface UseTurnSubmissionParams {
 
 export interface UseTurnSubmissionResult {
   readonly sendingThreadIds: ReadonlySet<string>;
-  readonly streamingReply: StreamingReply | null;
+  readonly streamingReplyStore: StreamingReplyStore;
   readonly streamingMessageId: string | null;
   readonly streamStatusMessage: string | null;
   readonly resetStreamUiState: () => void;
@@ -59,14 +66,19 @@ export interface UseTurnSubmissionResult {
 
 /**
  * React hook wrapper around `createTurnSubmissionController` that exposes
- * per-thread sending state, frame-batched streaming reply state, and stable
- * abort/submit handlers.
+ * per-thread sending state, an external `StreamingReplyStore` for frame-batched
+ * SSE deltas, and stable abort/submit handlers.
  */
 export function useTurnSubmission(params: UseTurnSubmissionParams): UseTurnSubmissionResult {
   const [sendingThreadIds, setSendingThreadIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [streamingReply, setStreamingReply] = useState<StreamingReply | null>(null);
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
   const [streamStatusMessage, setStreamStatusMessage] = useState<string | null>(null);
+
+  const streamingReplyStoreRef = useRef<StreamingReplyStore | null>(null);
+  if (streamingReplyStoreRef.current === null) {
+    streamingReplyStoreRef.current = createStreamingReplyStore();
+  }
+  const streamingReplyStore = streamingReplyStoreRef.current;
 
   const paramsRef = useRef<UseTurnSubmissionParams>(params);
   paramsRef.current = params;
@@ -91,7 +103,7 @@ export function useTurnSubmission(params: UseTurnSubmissionParams): UseTurnSubmi
         setLastRequestId: (next) => paramsRef.current.setLastRequestId(next),
         setExportStatus: (next) => paramsRef.current.setExportStatus(next),
         setWorkspaceError: (next) => paramsRef.current.setWorkspaceError(next),
-        setStreamingReply,
+        setStreamingReply: streamingReplyStore.set,
         setStreamingMessageId,
         setStreamStatusMessage,
         onSendingThreadIdsChange: setSendingThreadIds,
@@ -99,14 +111,20 @@ export function useTurnSubmission(params: UseTurnSubmissionParams): UseTurnSubmi
       });
     }
     return controllerRef.current;
-  }, []);
+  }, [streamingReplyStore]);
+
+  useEffect(() => {
+    return () => {
+      streamingReplyStore.set(null);
+    };
+  }, [streamingReplyStore]);
 
   const resetStreamUiState = useCallback((): void => {
     controllerRef.current?.cancelPendingStreamFlush();
-    setStreamingReply(null);
+    streamingReplyStore.set(null);
     setStreamingMessageId(null);
     setStreamStatusMessage(null);
-  }, []);
+  }, [streamingReplyStore]);
 
   const handleSubmitMessage = useCallback(
     (trimmed: string): Promise<boolean> => getController().submitMessage(trimmed),
@@ -123,7 +141,7 @@ export function useTurnSubmission(params: UseTurnSubmissionParams): UseTurnSubmi
 
   return {
     sendingThreadIds,
-    streamingReply,
+    streamingReplyStore,
     streamingMessageId,
     streamStatusMessage,
     resetStreamUiState,
