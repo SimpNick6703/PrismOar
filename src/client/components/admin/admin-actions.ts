@@ -1,18 +1,12 @@
 import { parseRecord } from "../../../shared/runtime-guards.js";
-import { apiFetch, isAbortError } from "../../api.js";
+import { apiFetch } from "../../api.js";
+import { createAdminTabLoader, type LoadTabOptions } from "./tab-loader.js";
 import {
   parseAddedResult,
-  parseAdminAllowRows,
-  parseAuditRows,
   parseLast4Result,
   parseOtlpRow,
-  parseOtlpRows,
   parseOtlpTestResult,
-  parsePromptDetail,
-  parsePromptRows,
   parseRemovedResult,
-  parseSecretRows,
-  parseSettingRows,
   parseUpdatedResult,
   parseVersionNumberResult,
   type AdminAllowRow,
@@ -25,16 +19,7 @@ import {
   type SettingRow,
 } from "./types.js";
 
-type LoadableAdminTab = Exclude<AdminTab, "debug">;
-
-const TAB_LABELS: Readonly<Record<LoadableAdminTab, string>> = {
-  prompts: "prompts",
-  settings: "settings",
-  secrets: "secrets",
-  otlp: "OTLP destinations",
-  audit: "audit logs",
-  admins: "admins",
-};
+export type { LoadTabOptions } from "./tab-loader.js";
 
 export interface AdminActionsDeps {
   readonly apiFetchImpl?: typeof apiFetch | undefined;
@@ -61,7 +46,7 @@ export interface AdminActionsDeps {
 }
 
 export interface AdminActionsController {
-  readonly loadTab: (next: AdminTab) => Promise<void>;
+  readonly loadTab: (next: AdminTab, options?: LoadTabOptions) => Promise<void>;
   readonly loadPromptDetail: (slug: string) => Promise<void>;
   readonly publishPrompt: (
     slug: string,
@@ -81,25 +66,28 @@ export interface AdminActionsController {
 
 /**
  * Framework-agnostic async action controller for AdminConsole.
- * Encodes all dynamic path segments, guards tab and prompt detail loads with
- * per-target generation tokens and AbortControllers, and isolates network errors.
+ * Encodes all dynamic path segments, delegates cached/guarded tab reads to
+ * tab-loader.ts, marks audit logs dirty after mutations, and isolates errors.
  */
 export function createAdminActions(deps: AdminActionsDeps): AdminActionsController {
   const fetchApi = deps.apiFetchImpl ?? apiFetch;
   let mounted = true;
-  let promptDetailSeq = 0;
-  let promptDetailController: AbortController | null = null;
-  const tabSeqs = new Map<LoadableAdminTab, number>();
-  const tabControllers = new Map<LoadableAdminTab, AbortController>();
 
-  function abortAll(): void {
-    promptDetailController?.abort();
-    promptDetailController = null;
-    for (const controller of tabControllers.values()) {
-      controller.abort();
-    }
-    tabControllers.clear();
-  }
+  const tabLoader = createAdminTabLoader({
+    fetchApi,
+    isMounted: () => mounted,
+    getSelectedSlug: deps.getSelectedSlug,
+    setStatus: deps.setStatus,
+    setPrompts: deps.setPrompts,
+    setSelectedSlug: deps.setSelectedSlug,
+    setVersions: deps.setVersions,
+    setDraftMd: deps.setDraftMd,
+    setSettings: deps.setSettings,
+    setSecrets: deps.setSecrets,
+    setOtlp: deps.setOtlp,
+    setAuditLogs: deps.setAuditLogs,
+    setAdmins: deps.setAdmins,
+  });
 
   function setMounted(next: boolean): void {
     mounted = next;
@@ -107,95 +95,7 @@ export function createAdminActions(deps: AdminActionsDeps): AdminActionsControll
 
   function dispose(): void {
     mounted = false;
-    abortAll();
-  }
-
-  async function loadPromptDetail(slug: string): Promise<void> {
-    if (!mounted) return;
-    promptDetailController?.abort();
-    const controller = new AbortController();
-    promptDetailController = controller;
-    const token = ++promptDetailSeq;
-    deps.setSelectedSlug(slug);
-
-    const isCurrent = (): boolean => mounted && token === promptDetailSeq;
-
-    try {
-      const res = await fetchApi(
-        `/api/admin/prompts/${encodeURIComponent(slug)}`,
-        parsePromptDetail,
-        { signal: controller.signal },
-      );
-      if (!isCurrent()) return;
-      if (res.ok && res.envelope?.data) {
-        deps.setVersions(res.envelope.data.versions);
-        deps.setDraftMd(res.envelope.data.versions[0]?.content_md ?? "");
-      } else {
-        deps.setStatus(res.envelope?.message ?? `Failed to load prompt (${res.status}).`);
-      }
-    } catch (err: unknown) {
-      if (isAbortError(err, controller.signal) || !isCurrent()) return;
-      deps.setStatus("Network error while loading prompt.");
-    } finally {
-      if (promptDetailController === controller) {
-        promptDetailController = null;
-      }
-    }
-  }
-
-  async function loadTab(next: AdminTab): Promise<void> {
-    if (!mounted || next === "debug") return;
-
-    tabControllers.get(next)?.abort();
-    const controller = new AbortController();
-    tabControllers.set(next, controller);
-    const token = (tabSeqs.get(next) ?? 0) + 1;
-    tabSeqs.set(next, token);
-
-    const isCurrent = (): boolean => mounted && tabSeqs.get(next) === token;
-    const label = TAB_LABELS[next];
-    const init: RequestInit = { signal: controller.signal };
-
-    async function fetchAndApply<TData>(
-      path: string,
-      parser: (value: unknown) => TData | null,
-      apply: (data: TData) => void,
-    ): Promise<void> {
-      const res = await fetchApi(path, parser, init);
-      if (!isCurrent()) return;
-      if (res.ok && res.envelope?.data) {
-        apply(res.envelope.data);
-      } else {
-        deps.setStatus(res.envelope?.message ?? `Failed to load ${label} (${res.status}).`);
-      }
-    }
-
-    try {
-      if (next === "prompts") {
-        await fetchAndApply("/api/admin/prompts", parsePromptRows, (rows) => {
-          deps.setPrompts(rows);
-          const firstSlug = deps.getSelectedSlug() || rows[0]?.slug || "";
-          if (firstSlug.length > 0) void loadPromptDetail(firstSlug);
-        });
-      } else if (next === "settings") {
-        await fetchAndApply("/api/admin/settings", parseSettingRows, deps.setSettings);
-      } else if (next === "secrets") {
-        await fetchAndApply("/api/admin/secrets", parseSecretRows, deps.setSecrets);
-      } else if (next === "otlp") {
-        await fetchAndApply("/api/admin/observability/destinations", parseOtlpRows, deps.setOtlp);
-      } else if (next === "audit") {
-        await fetchAndApply("/api/admin/audit-logs", parseAuditRows, deps.setAuditLogs);
-      } else if (next === "admins") {
-        await fetchAndApply("/api/admin/admins", parseAdminAllowRows, deps.setAdmins);
-      }
-    } catch (err: unknown) {
-      if (isAbortError(err, controller.signal) || !isCurrent()) return;
-      deps.setStatus(`Network error while loading ${label}.`);
-    } finally {
-      if (tabControllers.get(next) === controller) {
-        tabControllers.delete(next);
-      }
-    }
+    tabLoader.abortAll();
   }
 
   async function publishPrompt(slug: string, draftMd: string, changeSummary: string): Promise<void> {
@@ -210,7 +110,8 @@ export function createAdminActions(deps: AdminActionsDeps): AdminActionsControll
       if (res.ok && res.envelope?.data) {
         deps.setChangeSummary("");
         deps.setStatus(`Published v${res.envelope.data.versionNumber} of ${slug}.`);
-        void loadPromptDetail(slug);
+        tabLoader.markDirty("audit");
+        void tabLoader.loadPromptDetail(slug);
       } else {
         deps.setStatus(res.envelope?.message ?? "Failed to publish prompt.");
       }
@@ -235,7 +136,10 @@ export function createAdminActions(deps: AdminActionsDeps): AdminActionsControll
       });
       if (!mounted) return;
       deps.setStatus(res.ok ? `Saved setting ${key}.` : (res.envelope?.message ?? "Failed."));
-      if (res.ok) void loadTab("settings");
+      if (res.ok) {
+        tabLoader.markDirty("audit");
+        void tabLoader.loadTab("settings", { force: true });
+      }
     } catch {
       if (mounted) deps.setStatus(`Network error while saving setting ${key}.`);
     }
@@ -257,7 +161,8 @@ export function createAdminActions(deps: AdminActionsDeps): AdminActionsControll
         deps.setSecretKey("");
         deps.setSecretVal("");
         deps.setStatus("Secret saved (write-only).");
-        void loadTab("secrets");
+        tabLoader.markDirty("audit");
+        void tabLoader.loadTab("secrets", { force: true });
       } else {
         deps.setStatus(res.envelope?.message ?? "Failed to save secret.");
       }
@@ -278,7 +183,8 @@ export function createAdminActions(deps: AdminActionsDeps): AdminActionsControll
         deps.setOtlpUrl("");
         deps.setOtlpAuth("");
         deps.setStatus("OTLP destination added.");
-        void loadTab("otlp");
+        tabLoader.markDirty("audit");
+        void tabLoader.loadTab("otlp", { force: true });
       } else {
         deps.setStatus(res.envelope?.message ?? "Failed to add destination.");
       }
@@ -334,8 +240,8 @@ export function createAdminActions(deps: AdminActionsDeps): AdminActionsControll
       if (res.ok) {
         deps.setNewAdminId("");
         deps.setStatus("Admin added.");
-        void loadTab("admins");
-        void loadTab("audit");
+        tabLoader.markDirty("audit");
+        void tabLoader.loadTab("admins", { force: true });
       } else {
         deps.setStatus(res.envelope?.message ?? "Failed to add admin.");
       }
@@ -356,7 +262,8 @@ export function createAdminActions(deps: AdminActionsDeps): AdminActionsControll
       if (!mounted) return;
       if (res.ok && res.envelope?.data?.removed === true) {
         deps.setStatus(`Removed admin ${entryKey}.`);
-        await Promise.all([loadTab("admins"), loadTab("audit")]);
+        tabLoader.markDirty("audit");
+        await tabLoader.loadTab("admins", { force: true });
       } else {
         const code = res.envelope?.responseCode;
         deps.setStatus(
@@ -364,7 +271,7 @@ export function createAdminActions(deps: AdminActionsDeps): AdminActionsControll
             ? "Cannot remove the last remaining admin."
             : (res.envelope?.message ?? `Failed to remove admin (${res.status}).`),
         );
-        if (res.status === 404) void loadTab("admins");
+        if (res.status === 404) void tabLoader.loadTab("admins", { force: true });
       }
     } catch {
       if (mounted) deps.setStatus("Network error while removing admin.");
@@ -374,8 +281,8 @@ export function createAdminActions(deps: AdminActionsDeps): AdminActionsControll
   }
 
   return {
-    loadTab,
-    loadPromptDetail,
+    loadTab: tabLoader.loadTab,
+    loadPromptDetail: tabLoader.loadPromptDetail,
     publishPrompt,
     updateSetting,
     upsertSecret,
