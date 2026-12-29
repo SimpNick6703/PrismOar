@@ -1140,8 +1140,29 @@ a {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-height: var(--target-min);
   font-size: 0.86rem;
   color: var(--text-muted);
+  cursor: pointer;
+}
+
+.check-row input[type="checkbox"] {
+  width: var(--target-min);
+  height: var(--target-min);
+  min-width: var(--target-min);
+  min-height: var(--target-min);
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+input[type="range"] {
+  width: 100%;
+  min-height: var(--target-min);
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 
 .list-row {
