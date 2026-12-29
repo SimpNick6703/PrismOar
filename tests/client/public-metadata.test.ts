@@ -6,9 +6,15 @@ import { describe, expect, it } from "vitest";
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 
 describe("public metadata, crawler rules, and legal disclosures", () => {
-  it("index.html includes description and Open Graph metadata", () => {
+  it("index.html includes description, canonical, Open Graph, Twitter, and CSP-safe JSON-LD metadata", () => {
     const html = readFileSync(resolve(ROOT, "index.html"), "utf8");
+    expect(html).toMatch(/<title>[^<]*PrismOar[^<]*<\/title>/i);
     expect(html).toMatch(/<meta\s+name="description"\s+content="[^"]+"/i);
+    expect(html).toMatch(/<meta\s+name="robots"\s+content="index,\s*follow"/i);
+    expect(html).toMatch(
+      /<link\s+rel="canonical"\s+href="https:\/\/prismoar\.simpnick6703\.dpdns\.org\/"/i,
+    );
+    expect(html).toMatch(/<meta\s+property="og:site_name"\s+content="PrismOar"/i);
     expect(html).toMatch(/<meta\s+property="og:title"\s+content="PrismOar"/i);
     expect(html).toMatch(/<meta\s+property="og:description"\s+content="[^"]+"/i);
     expect(html).toMatch(/<meta\s+property="og:type"\s+content="website"/i);
@@ -37,6 +43,42 @@ describe("public metadata, crawler rules, and legal disclosures", () => {
     expect(html).toMatch(
       /<meta\s+name="twitter:image"\s+content="https:\/\/prismoar\.simpnick6703\.dpdns\.org\/og-preview\.jpg"/i,
     );
+    expect(html).toMatch(/<meta\s+name="twitter:image:alt"\s+content="[^"]+"/i);
+
+    // Strict CSP compliance: every <script> tag must either load an external src or be non-executable JSON-LD.
+    const scriptTags = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+    expect(scriptTags.length).toBeGreaterThanOrEqual(2);
+    const jsonLdBlocks: string[] = [];
+    for (const [, attrs = "", body = ""] of scriptTags) {
+      const hasSrc = /\bsrc\s*=\s*["'][^"']+["']/i.test(attrs);
+      const isJsonLd = /\btype\s*=\s*["']application\/ld\+json["']/i.test(attrs);
+      expect(hasSrc || isJsonLd).toBe(true);
+      if (hasSrc) {
+        expect(body.trim()).toBe("");
+      } else {
+        jsonLdBlocks.push(body.trim());
+      }
+    }
+
+    expect(jsonLdBlocks).toHaveLength(1);
+    const parsedJsonLd = JSON.parse(jsonLdBlocks[0] ?? "") as {
+      readonly "@context"?: string;
+      readonly "@graph"?: ReadonlyArray<{
+        readonly "@type"?: string;
+        readonly name?: string;
+        readonly url?: string;
+      }>;
+    };
+    expect(parsedJsonLd["@context"]).toBe("https://schema.org");
+    const graph = parsedJsonLd["@graph"] ?? [];
+    const website = graph.find((entry) => entry["@type"] === "WebSite");
+    const softwareApp = graph.find((entry) => entry["@type"] === "SoftwareApplication");
+    expect(website).toBeDefined();
+    expect(website?.name).toBe("PrismOar");
+    expect(website?.url).toBe("https://prismoar.simpnick6703.dpdns.org/");
+    expect(softwareApp).toBeDefined();
+    expect(softwareApp?.name).toBe("PrismOar");
+    expect(softwareApp?.url).toBe("https://prismoar.simpnick6703.dpdns.org/");
 
     const posterPath = resolve(ROOT, "public/og-preview.jpg");
     const videoPath = resolve(ROOT, "public/demo/prismoar-demo.mp4");
@@ -44,6 +86,28 @@ describe("public metadata, crawler rules, and legal disclosures", () => {
     expect(existsSync(videoPath)).toBe(true);
     // Cloudflare Workers Static Assets enforces a 25 MiB per-file ceiling.
     expect(statSync(videoPath).size).toBeLessThan(25 * 1024 * 1024);
+  });
+
+  it("public/sitemap.xml lists public indexable routes with clean canonical URLs", () => {
+    const sitemap = readFileSync(resolve(ROOT, "public/sitemap.xml"), "utf8");
+    expect(sitemap).toMatch(/^<\?xml version="1\.0" encoding="UTF-8"\?>/);
+    expect(sitemap).toContain('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">');
+    expect(sitemap).toContain("</urlset>");
+
+    const locs = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map((match) => match[1] ?? "");
+    expect(locs).toEqual([
+      "https://prismoar.simpnick6703.dpdns.org/",
+      "https://prismoar.simpnick6703.dpdns.org/privacy",
+      "https://prismoar.simpnick6703.dpdns.org/terms",
+    ]);
+
+    for (const loc of locs) {
+      const parsed = new URL(loc);
+      expect(parsed.origin).toBe("https://prismoar.simpnick6703.dpdns.org");
+      if (parsed.pathname !== "/") {
+        expect(parsed.pathname.endsWith("/")).toBe(false);
+      }
+    }
   });
 
   it("public/llms.md lists public routes, canonical URLs, and every starter bundle on disk", () => {
@@ -68,13 +132,17 @@ describe("public metadata, crawler rules, and legal disclosures", () => {
     }
   });
 
-  it("public/robots.txt allows / and disallows api, auth, settings, and admin routes", () => {
+  it("public/robots.txt allows /, disallows private/app/API routes, and declares sitemap.xml", () => {
     const robots = readFileSync(resolve(ROOT, "public/robots.txt"), "utf8");
+    expect(robots).toContain("User-agent: *");
     expect(robots).toContain("Allow: /");
     expect(robots).toContain("Disallow: /api/");
     expect(robots).toContain("Disallow: /auth/");
-    expect(robots).toContain("Disallow: /settings");
     expect(robots).toContain("Disallow: /admin");
+    expect(robots).toContain("Disallow: /settings");
+    expect(robots).toContain("Disallow: /workspace");
+    expect(robots).toContain("Disallow: /diff");
+    expect(robots).toContain("Sitemap: https://prismoar.simpnick6703.dpdns.org/sitemap.xml");
   });
 
   it("LegalPages.tsx discloses retention modes, Document AI, Bulbul TTS, Artifacts, and scoped binary rules", () => {
