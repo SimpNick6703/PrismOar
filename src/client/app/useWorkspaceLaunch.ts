@@ -16,9 +16,19 @@ export function loadWorkspaceViewModule(): Promise<
   typeof import("../components/WorkspaceView.js")
 > {
   if (workspaceChunkPromise === null) {
-    workspaceChunkPromise = import("../components/WorkspaceView.js");
+    const pending = import("../components/WorkspaceView.js").catch((err: unknown) => {
+      if (workspaceChunkPromise === pending) {
+        workspaceChunkPromise = null;
+      }
+      throw err;
+    });
+    workspaceChunkPromise = pending;
   }
   return workspaceChunkPromise;
+}
+
+function preloadWorkspaceViewModule(): void {
+  void loadWorkspaceViewModule().catch(() => undefined);
 }
 
 export interface UseWorkspaceLaunchParams {
@@ -127,7 +137,7 @@ export function useWorkspaceLaunch({
 
   const beginWorkspacePrefetch = useCallback(
     (isSignedIn: boolean, threadId: string | null): void => {
-      void loadWorkspaceViewModule();
+      preloadWorkspaceViewModule();
       if (!startersRequestedRef.current) {
         startersRequestedRef.current = true;
         void loadStarters();
@@ -149,7 +159,7 @@ export function useWorkspaceLaunch({
     if (workspacePrefetchRef.current !== null) {
       return;
     }
-    void loadWorkspaceViewModule();
+    preloadWorkspaceViewModule();
     if (!startersRequestedRef.current) {
       startersRequestedRef.current = true;
       void loadStarters();
@@ -167,12 +177,20 @@ export function useWorkspaceLaunch({
       cancelWorkspacePrefetch();
       return;
     }
-    void loadWorkspaceViewModule();
+    preloadWorkspaceViewModule();
     if (!startersRequestedRef.current) {
       startersRequestedRef.current = true;
       void loadStarters();
     }
   }, [route, loadStarters, cancelWorkspacePrefetch]);
+
+  useEffect(() => {
+    return () => {
+      starterLoadSeqRef.current += 1;
+      workspacePrefetchRef.current?.cancel();
+      workspacePrefetchRef.current = null;
+    };
+  }, []);
 
   const handleStartCustomPath = useCallback(
     (topic: string, mode: CartridgeBundle["mode"]): void => {

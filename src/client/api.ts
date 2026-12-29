@@ -7,6 +7,9 @@ const SESSION_BYOK_STORAGE_KEY = "prismoar.sessionByokKey";
  * Reads a non-HttpOnly cookie value (such as __Host-csrf) by name.
  */
 export function readCookie(name: string): string {
+  if (typeof document === "undefined") {
+    return "";
+  }
   const prefix = `${name}=`;
   for (const part of document.cookie.split(";")) {
     const trimmed = part.trim();
@@ -15,6 +18,22 @@ export function readCookie(name: string): string {
     }
   }
   return "";
+}
+
+/**
+ * Returns true when an error or AbortSignal represents an intentional fetch abort.
+ */
+export function isAbortError(err: unknown, signal?: AbortSignal | null): boolean {
+  if (signal?.aborted === true) {
+    return true;
+  }
+  if (err instanceof DOMException && err.name === "AbortError") {
+    return true;
+  }
+  if (err instanceof Error && err.name === "AbortError") {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -79,7 +98,10 @@ export async function apiFetch<TData>(
   try {
     const raw: unknown = await response.json();
     envelope = parseApiEnvelope(raw, parseData);
-  } catch {
+  } catch (err: unknown) {
+    if (isAbortError(err, init.signal)) {
+      throw err;
+    }
     envelope = null;
   }
   return {
