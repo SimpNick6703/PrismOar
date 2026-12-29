@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { preloadSafeMath, SafeMarkdown } from "../../src/client/components/SafeMarkdown.js";
-import { parseMarkdown } from "../../src/client/components/markdown-parser.js";
+import { parseMarkdown, splitTableCells } from "../../src/client/components/markdown-parser.js";
 
 function renderMd(text: string): string {
   return renderToStaticMarkup(createElement(SafeMarkdown, { text }));
@@ -228,5 +228,48 @@ describe("SafeMarkdown stateful parser", () => {
 
     const intraword = renderMd("Compute 2*3 + 4*5 and *hello 2*3 world*.");
     expect(intraword).toContain("Compute 2*3 + 4*5 and <em>hello 2*3 world</em>.");
+  });
+
+  it("skips paired inline code spans when scanning bold, italic, and bold-italic delimiters", () => {
+    const boldWithCode = renderMd("**prefix `**` suffix**");
+    expect(boldWithCode).toContain(
+      '<strong>prefix <code class="md-code">**</code> suffix</strong>',
+    );
+
+    const italicWithCode = renderMd("*see `x*` here*");
+    expect(italicWithCode).toContain(
+      '<em>see <code class="md-code">x*</code> here</em>',
+    );
+
+    const italicLeadingCode = renderMd("*`x*` here*");
+    expect(italicLeadingCode).toContain(
+      '<em><code class="md-code">x*</code> here</em>',
+    );
+
+    const boldItalicWithCode = renderMd("***wrap `***` end***");
+    expect(boldItalicWithCode).toContain(
+      '<strong><em>wrap <code class="md-code">***</code> end</em></strong>',
+    );
+  });
+
+  it("does not leak a literal asterisk into strong when triple asterisks are unmatched", () => {
+    const html = renderMd("***bold** text");
+    expect(html).toContain("<p class=\"md-para\">*<strong>bold</strong> text</p>");
+    expect(html).not.toContain("<strong>*bold</strong>");
+  });
+
+  it("keeps lone backticks and empty backtick pairs literal when splitting table cells", () => {
+    expect(splitTableCells("| ` | next | col3 |")).toEqual(["`", "next", "col3"]);
+    expect(splitTableCells("| `` | next | col3 |")).toEqual(["``", "next", "col3"]);
+
+    const loneBacktickTable = renderMd(
+      "| A | B | C |\n|---|---|---|\n| ` | next | col3 |",
+    );
+    expect(loneBacktickTable).toContain("<td>`</td><td>next</td><td>col3</td>");
+
+    const emptyPairTable = renderMd(
+      "| A | B | C |\n|---|---|---|\n| `` | next | col3 |",
+    );
+    expect(emptyPairTable).toContain("<td>``</td><td>next</td><td>col3</td>");
   });
 });
