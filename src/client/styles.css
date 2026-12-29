@@ -1707,7 +1707,7 @@ input[type="range"] {
 }
 
 .ws-layout-lr .ws-chat-height-md {
-  height: clamp(320px, calc(100vh - 520px), 420px);
+  height: clamp(220px, calc(100vh - 640px), 320px);
 }
 
 .ws-layout-lr .ws-chat-height-lg {
@@ -1719,8 +1719,8 @@ input[type="range"] {
 }
 
 .ws-layout-td .ws-chat-height-md {
-  height: calc(100vh - 210px);
-  min-height: 460px;
+  height: clamp(440px, calc(100vh - 230px), 670px);
+  min-height: 440px;
 }
 
 .ws-layout-td .ws-chat-height-lg {
@@ -1728,21 +1728,28 @@ input[type="range"] {
 }
 
 .ws-layout-td .ws-pan-viewport {
-  height: calc(100vh - 210px);
-  min-height: 460px;
+  height: clamp(300px, calc(100vh - 370px), 530px);
+  min-height: 300px;
 }
 
 .ws-main-split.chat-hidden .ws-pan-viewport {
-  height: calc(100vh - 210px);
-  min-height: 500px;
+  height: clamp(360px, calc(100vh - 300px), 640px);
+  min-height: 360px;
 }
 
 .ws-map-panel .panel-head {
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.ws-map-panel .panel-head .ws-toolbar-right {
+  flex-wrap: wrap;
+  gap: 4px;
 }
 
 .ws-map-panel .panel-head strong,
 .ws-map-panel .panel-head h2 {
+  flex: 1 1 220px;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;

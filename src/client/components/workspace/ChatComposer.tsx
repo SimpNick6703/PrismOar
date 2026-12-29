@@ -54,7 +54,7 @@ export const ChatComposer = memo(function ChatComposer({
             className="text-input"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="Ask a question or explore a checkpoint..."
+            placeholder="Ask a question..."
           />
         )}
       </FormField>
