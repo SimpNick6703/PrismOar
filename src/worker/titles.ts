@@ -9,7 +9,7 @@ const MAX_TITLE_WORDS = 5;
 const DEFAULT_MANUAL_TITLE_MAX_LENGTH = 80;
 const EMOJI_RE =
   /[#*0-9]\u{FE0F}?\u{20E3}|[\p{Extended_Pictographic}\p{Emoji_Modifier}\u{1F1E6}-\u{1F1FF}\u{FE0E}\u{FE0F}\u{200D}\u{20E3}\u{E0020}-\u{E007F}]/gu;
-const EDGE_PUNCT_RE = /^["'`\s]+|["'`.,!?;:\s]+$/g;
+const EDGE_PUNCT_RE = /^["'`\s\-–—]+|["'`.,!?;:\s\-–—]+$/g;
 
 export const DEFAULT_TITLE_PROMPT_MD =
   "<role>\nReturn a short plain-text thread title of at most 5 words with no emojis, quotes, or trailing period.\n</role>\n<context>\n{{first_message}}\n</context>";

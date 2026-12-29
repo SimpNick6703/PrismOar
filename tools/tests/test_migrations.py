@@ -339,6 +339,7 @@ def test_all_migrations_discovered_and_idempotent() -> None:
     assert "0005_messages_uncompacted_partial_index.sql" in names
     assert "0006_audit_and_synced_flush_indexes.sql" in names
     assert "0007_user_otlp_destinations.sql" in names
+    assert "0008_user_otlp_preferences.sql" in names
 
     conn = open_sqlite(":memory:")
     _apply_all_migrations(conn)
@@ -351,6 +352,7 @@ def test_all_migrations_discovered_and_idempotent() -> None:
     }
     assert "doc_intel_jobs" in tables
     assert "otlp_destination_owners" in tables
+    assert "user_otlp_preferences" in tables
 
     indexes = {
         str(row[0])

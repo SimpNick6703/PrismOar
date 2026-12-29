@@ -93,7 +93,7 @@ describe("workspace UX upgrades", () => {
     expect(toolbarHtml).not.toContain("style=");
   });
 
-  it("renders OtlpDestinationCard with 1-destination limit and zero inline styles", () => {
+  it("renders OtlpDestinationCard with 1-destination limit, Basic guidance, opt-out controls, and zero inline styles", () => {
     const html = renderToStaticMarkup(
       createElement(OtlpDestinationCard, {
         onStatus: () => {},
@@ -102,6 +102,9 @@ describe("workspace UX upgrades", () => {
     expect(html).toContain("Custom OTLP Observability");
     expect(html).toContain("0 / 1 saved");
     expect(html).toContain("Limit: 1 destination per account.");
+    expect(html).toContain("Basic &lt;base64-key&gt;");
+    expect(html).toContain("Opt out of platform (system) OTLP tracing");
+    expect(html).toContain("Prompt &amp; reply content");
     expect(html).not.toContain("style=");
   });
 });
