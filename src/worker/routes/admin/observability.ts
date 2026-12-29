@@ -77,8 +77,9 @@ export function registerAdminObservabilityRoutes(
                 CASE WHEN s.key IS NOT NULL THEN 1 ELSE 0 END AS has_auth,
                 d.updated_at, d.created_at
          FROM otlp_destinations d
+         LEFT JOIN otlp_destination_owners o ON o.destination_id = d.id
          LEFT JOIN encrypted_secrets s ON s.key = ('otlp.' || d.id || '.authorization')
-         WHERE d.owner_user_id IS NULL
+         WHERE o.owner_user_id IS NULL
          ORDER BY d.created_at ASC
          LIMIT 100`,
       )
@@ -187,8 +188,8 @@ export function registerAdminObservabilityRoutes(
     const now = Date.now();
     const insertDestinationStmt = auth.db
       .prepare(
-        `INSERT INTO otlp_destinations (id, name, enabled, endpoint_url, auth_header_name, headers_json, resource_attrs_json, owner_user_id, updated_by, updated_at, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, '{}', '{}', NULL, ?6, ?7, ?8)`,
+        `INSERT INTO otlp_destinations (id, name, enabled, endpoint_url, auth_header_name, headers_json, resource_attrs_json, updated_by, updated_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, '{}', '{}', ?6, ?7, ?8)`,
       )
       .bind(id, name, enabled, endpointUrl, authHeaderName, auth.session.userId, now, now);
 
@@ -254,8 +255,10 @@ export function registerAdminObservabilityRoutes(
     const [destRes, secretRes] = await auth.db.batch([
       auth.db
         .prepare(
-          `SELECT id, endpoint_url, auth_header_name FROM otlp_destinations
-           WHERE id = ?1 AND owner_user_id IS NULL LIMIT 1`,
+          `SELECT d.id, d.endpoint_url, d.auth_header_name
+           FROM otlp_destinations d
+           LEFT JOIN otlp_destination_owners o ON o.destination_id = d.id
+           WHERE d.id = ?1 AND o.owner_user_id IS NULL LIMIT 1`,
         )
         .bind(id),
       auth.db
@@ -348,7 +351,12 @@ export function registerAdminObservabilityRoutes(
     const id = c.req.param("id") ?? "";
     const [deleteDestRes] = await auth.db.batch([
       auth.db
-        .prepare(`DELETE FROM otlp_destinations WHERE id = ?1 AND owner_user_id IS NULL`)
+        .prepare(
+          `DELETE FROM otlp_destinations
+           WHERE id = ?1 AND NOT EXISTS (
+             SELECT 1 FROM otlp_destination_owners o WHERE o.destination_id = otlp_destinations.id
+           )`,
+        )
         .bind(id),
       buildConditionalAuditLogStatement(auth.db, {
         scope: "admin",

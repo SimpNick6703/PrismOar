@@ -338,6 +338,7 @@ def test_all_migrations_discovered_and_idempotent() -> None:
     assert "0004_doc_intel_jobs.sql" in names
     assert "0005_messages_uncompacted_partial_index.sql" in names
     assert "0006_audit_and_synced_flush_indexes.sql" in names
+    assert "0007_user_otlp_destinations.sql" in names
 
     conn = open_sqlite(":memory:")
     _apply_all_migrations(conn)
@@ -349,12 +350,14 @@ def test_all_migrations_discovered_and_idempotent() -> None:
         for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
     }
     assert "doc_intel_jobs" in tables
+    assert "otlp_destination_owners" in tables
 
     indexes = {
         str(row[0])
         for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
     }
     assert "idx_doc_intel_jobs_expiry" in indexes
+    assert "idx_otlp_destination_owners_user" in indexes
     assert "idx_messages_thread_uncompacted" in indexes
     assert "idx_audit_scope_actor_created" in indexes
     assert "idx_req_logs_synced_created" in indexes

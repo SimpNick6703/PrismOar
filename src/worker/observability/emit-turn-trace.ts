@@ -41,23 +41,25 @@ export function buildTurnOtlpDestinationsStatement(
     .prepare(
       `SELECT id, owner_user_id, endpoint_url, auth_header_name, ciphertext, iv
        FROM (
-         SELECT d.id, d.owner_user_id, d.endpoint_url, d.auth_header_name,
+         SELECT d.id, NULL AS owner_user_id, d.endpoint_url, d.auth_header_name,
                 s.ciphertext, s.iv, 0 AS priority, d.created_at
          FROM otlp_destinations d
+         LEFT JOIN otlp_destination_owners o ON o.destination_id = d.id
          LEFT JOIN encrypted_secrets s ON s.key = ('otlp.' || d.id || '.authorization')
-         WHERE d.owner_user_id IS NULL AND d.enabled = 1
+         WHERE o.owner_user_id IS NULL AND d.enabled = 1
          ORDER BY d.created_at ASC
          LIMIT 3
        )
        UNION ALL
        SELECT id, owner_user_id, endpoint_url, auth_header_name, ciphertext, iv
        FROM (
-         SELECT d.id, d.owner_user_id, d.endpoint_url, d.auth_header_name,
+         SELECT d.id, o.owner_user_id, d.endpoint_url, d.auth_header_name,
                 s.ciphertext, s.iv, 1 AS priority, d.created_at
          FROM otlp_destinations d
+         JOIN otlp_destination_owners o ON o.destination_id = d.id
          LEFT JOIN encrypted_secrets s
-           ON s.key = ('otlp.user.' || d.owner_user_id || '.authorization')
-         WHERE d.owner_user_id = ?1 AND d.enabled = 1
+           ON s.key = ('otlp.user.' || o.owner_user_id || '.authorization')
+         WHERE o.owner_user_id = ?1 AND d.enabled = 1
          ORDER BY d.updated_at DESC
          LIMIT 1
        )`,

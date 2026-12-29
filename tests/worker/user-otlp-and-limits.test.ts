@@ -214,13 +214,23 @@ describe("user OTLP destination CRUD and tenant isolation", () => {
     );
 
     sqlite
+      .prepare(`INSERT INTO users (id, display_name, created_at, updated_at) VALUES ('usr_alice', 'Alice', ?, ?), ('usr_bob', 'Bob', ?, ?)`)
+      .run(now, now, now, now);
+    sqlite
       .prepare(
-        `INSERT INTO otlp_destinations (id, name, enabled, endpoint_url, auth_header_name, owner_user_id, updated_at, created_at)
-         VALUES ('adm_1', 'Admin', 1, 'https://admin-otlp.example.com/v1/traces', 'Authorization', NULL, ?, ?),
-                ('otlp_user_usr_alice', 'Alice', 1, 'https://alice-otlp.example.com/v1/traces', 'Authorization', 'usr_alice', ?, ?),
-                ('otlp_user_usr_bob', 'Bob', 1, 'https://bob-otlp.example.com/v1/traces', 'Authorization', 'usr_bob', ?, ?)`,
+        `INSERT INTO otlp_destinations (id, name, enabled, endpoint_url, auth_header_name, updated_at, created_at)
+         VALUES ('adm_1', 'Admin', 1, 'https://admin-otlp.example.com/v1/traces', 'Authorization', ?, ?),
+                ('otlp_user_usr_alice', 'Alice', 1, 'https://alice-otlp.example.com/v1/traces', 'Authorization', ?, ?),
+                ('otlp_user_usr_bob', 'Bob', 1, 'https://bob-otlp.example.com/v1/traces', 'Authorization', ?, ?)`,
       )
       .run(now, now, now, now, now, now);
+    sqlite
+      .prepare(
+        `INSERT INTO otlp_destination_owners (destination_id, owner_user_id, created_at)
+         VALUES ('otlp_user_usr_alice', 'usr_alice', ?),
+                ('otlp_user_usr_bob', 'usr_bob', ?)`,
+      )
+      .run(now, now);
     sqlite
       .prepare(
         `INSERT INTO encrypted_secrets (key, ciphertext, iv, key_version, last4, updated_at)

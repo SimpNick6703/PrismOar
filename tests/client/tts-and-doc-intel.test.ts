@@ -419,6 +419,12 @@ describe("useDocIntel controller abortable backoff and generation guards", () =>
         return secondPollGate.promise;
       }) as unknown as typeof import("../../src/client/api.js").apiFetch,
       buildAzureHeaders: () => ({}),
+      trimPdfImpl: async (f) => ({
+        file: f,
+        originalPages: 1,
+        keptPages: 1,
+        trimmed: false,
+      }),
       setTimer: (fn, ms) => setTimeout(fn, ms),
       clearTimer: (id) => {
         clearedTimers += 1;

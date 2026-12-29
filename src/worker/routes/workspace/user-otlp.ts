@@ -133,8 +133,9 @@ export function registerWorkspaceUserOtlpRoutes(
                 CASE WHEN s.key IS NOT NULL THEN 1 ELSE 0 END AS has_auth,
                 d.updated_at, d.created_at
          FROM otlp_destinations d
+         JOIN otlp_destination_owners o ON o.destination_id = d.id
          LEFT JOIN encrypted_secrets s ON s.key = ?2
-         WHERE d.owner_user_id = ?1
+         WHERE o.owner_user_id = ?1
          ORDER BY d.updated_at DESC
          LIMIT 1`,
       )
@@ -251,13 +252,19 @@ export function registerWorkspaceUserOtlpRoutes(
 
     const stmts: D1PreparedStatement[] = [
       auth.db
-        .prepare(`DELETE FROM otlp_destinations WHERE owner_user_id = ?1 AND id <> ?2`)
+        .prepare(
+          `DELETE FROM otlp_destinations
+           WHERE id IN (
+             SELECT destination_id FROM otlp_destination_owners
+             WHERE owner_user_id = ?1 AND destination_id <> ?2
+           )`,
+        )
         .bind(userId, destId),
       auth.db
         .prepare(
           `INSERT INTO otlp_destinations
-           (id, name, enabled, endpoint_url, auth_header_name, headers_json, resource_attrs_json, owner_user_id, updated_by, updated_at, created_at)
-           VALUES (?1, ?2, ?3, ?4, ?5, '{}', '{}', ?6, ?6, ?7, ?7)
+           (id, name, enabled, endpoint_url, auth_header_name, headers_json, resource_attrs_json, updated_by, updated_at, created_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, '{}', '{}', ?6, ?7, ?7)
            ON CONFLICT(id) DO UPDATE SET
              name = excluded.name,
              enabled = excluded.enabled,
@@ -265,9 +272,18 @@ export function registerWorkspaceUserOtlpRoutes(
              auth_header_name = excluded.auth_header_name,
              updated_by = excluded.updated_by,
              updated_at = excluded.updated_at
-           WHERE otlp_destinations.owner_user_id = excluded.owner_user_id`,
+           WHERE EXISTS (
+             SELECT 1 FROM otlp_destination_owners o
+             WHERE o.destination_id = otlp_destinations.id AND o.owner_user_id = ?6
+           )`,
         )
         .bind(destId, name, enabled, endpointUrl, authHeaderName, userId, now),
+      auth.db
+        .prepare(
+          `INSERT OR IGNORE INTO otlp_destination_owners (destination_id, owner_user_id, created_at)
+           VALUES (?1, ?2, ?3)`,
+        )
+        .bind(destId, userId, now),
     ];
 
     if (authorization.length > 0) {
@@ -347,8 +363,10 @@ export function registerWorkspaceUserOtlpRoutes(
         .bind(userId, sinceMs),
       auth.db
         .prepare(
-          `SELECT id, endpoint_url, auth_header_name FROM otlp_destinations
-           WHERE owner_user_id = ?1 ORDER BY updated_at DESC LIMIT 1`,
+          `SELECT d.id, d.endpoint_url, d.auth_header_name
+           FROM otlp_destinations d
+           JOIN otlp_destination_owners o ON o.destination_id = d.id
+           WHERE o.owner_user_id = ?1 ORDER BY d.updated_at DESC LIMIT 1`,
         )
         .bind(userId),
       auth.db
@@ -465,7 +483,14 @@ export function registerWorkspaceUserOtlpRoutes(
     }
     const userId = auth.session.userId;
     const [delDestRes] = await auth.db.batch([
-      auth.db.prepare(`DELETE FROM otlp_destinations WHERE owner_user_id = ?1`).bind(userId),
+      auth.db
+        .prepare(
+          `DELETE FROM otlp_destinations
+           WHERE id IN (
+             SELECT destination_id FROM otlp_destination_owners WHERE owner_user_id = ?1
+           )`,
+        )
+        .bind(userId),
       auth.db.prepare(`DELETE FROM encrypted_secrets WHERE key = ?1`).bind(userSecretKey(userId)),
     ]);
     if ((delDestRes?.meta.changes ?? 0) === 0) {
