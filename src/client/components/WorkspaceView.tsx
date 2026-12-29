@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactElement, type SetStateAction } from "react";
 import type { CartridgeBundle } from "../../shared/cartridge-schema.js";
 import { buildLearningMap, buildStarterLearningMap } from "../../shared/learning-map.js";
 import { useDisclosureFocus, usePairedToggleFocus } from "../focus-management.js";
@@ -107,6 +107,22 @@ export function WorkspaceView({
   const docIntelFocus = useDisclosureFocus({ open: docIntelOpen, triggerRef: docIntelButtonRef });
 
   const [threads, setThreads] = useState<readonly ThreadSummary[]>(() => initialThreads ?? []);
+  const pendingThreadsSyncRef = useRef(false);
+  const setThreadsAndSyncParent = useCallback(
+    (updater: SetStateAction<readonly ThreadSummary[]>): void => {
+      pendingThreadsSyncRef.current = true;
+      setThreads(updater);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!pendingThreadsSyncRef.current) {
+      return;
+    }
+    pendingThreadsSyncRef.current = false;
+    onThreadsLoaded?.(threads);
+  }, [threads, onThreadsLoaded]);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const activeThreadIdRef = useRef<string | null>(activeThreadId);
   activeThreadIdRef.current = activeThreadId;
@@ -182,9 +198,9 @@ export function WorkspaceView({
     models: bootstrap.models,
     selectedModel: bootstrap.selectedModel,
     selectedNodeId,
+    threads,
     workspacePrefetch,
-    onThreadsLoaded,
-    setThreads,
+    setThreads: setThreadsAndSyncParent,
     setActiveThreadId,
     setUsingStarterPreview,
     setActiveTopicTitle,
@@ -217,6 +233,13 @@ export function WorkspaceView({
       onClearLaunchState?.();
     }
   }, [pendingTopic, initialThreadId, signedIn, requestComposerText, requestViewReset, actions.resetThreadLocalState, actions.handleOpenThread, onClearLaunchState]);
+
+  const handleSidebarOpenThread = useCallback(
+    async (threadId: string): Promise<void> => {
+      await actions.handleOpenThread(threadId);
+    },
+    [actions.handleOpenThread],
+  );
 
   const handleSelectMapNode = useCallback(
     (nodeId: string): void => {
@@ -343,7 +366,7 @@ export function WorkspaceView({
             deleting={actions.deletingThread}
             deleteError={actions.deleteThreadError}
             onNewThread={handleNewThread}
-            onOpenThread={actions.handleOpenThread}
+            onOpenThread={handleSidebarOpenThread}
             onRenameThread={actions.handleRenameThread}
             onDeleteThread={actions.handleDeleteThread}
             onSwitchStarter={handleSwitchStarter}
