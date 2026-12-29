@@ -54,7 +54,10 @@ export interface WorkspaceViewProps {
 }
 
 export const LAST_MODEL_STORAGE_KEY = "prismoar.lastModel";
+export const LAST_EFFORT_STORAGE_KEY = "prismoar.lastReasoningEffort";
 export const SHOW_PROVISIONED_STORAGE_KEY = "prismoar.showProvisionedModels";
+export const ORIENTATION_STORAGE_KEY = "prismoar.mapOrientation";
+export const PANE_SIZES_STORAGE_KEY = "prismoar.paneSizes";
 export const PAN_STEP_PX = 48;
 
 export interface CreditsSummary {
@@ -99,6 +102,7 @@ export interface TurnResponseData {
     readonly contentText: string;
     readonly createdAt: number;
   };
+  readonly finishReason?: string | undefined;
   readonly decision?: PrismDecisionSummary | null;
 }
 
@@ -294,9 +298,12 @@ export function parseTurnResponse(value: unknown): TurnResponseData | null {
   const createdAt = parseFiniteNumber(msgRec["createdAt"]);
   if (id === null || contentText === null || createdAt === null) return null;
   const decision = rec["decision"] === undefined ? undefined : parsePrismDecision(rec["decision"]);
+  const finishReasonRaw = parseString(rec["finishReason"]);
+  const finishReason = finishReasonRaw !== null && finishReasonRaw.length > 0 ? finishReasonRaw : undefined;
   return {
     title,
     assistantMessage: { id, contentText, createdAt },
+    ...(finishReason !== undefined ? { finishReason } : {}),
     ...(decision !== undefined ? { decision } : {}),
   };
 }

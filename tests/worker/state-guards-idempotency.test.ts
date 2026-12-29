@@ -26,8 +26,13 @@ function createSqliteD1(): InlineSqliteD1 {
   sqlite.exec("PRAGMA foreign_keys = ON;");
   const initSql = readFileSync(resolve(process.cwd(), "migrations/0001_init.sql"), "utf8");
   const seedSql = readFileSync(resolve(process.cwd(), "migrations/0002_seed_config.sql"), "utf8");
+  const userOtlpSql = readFileSync(
+    resolve(process.cwd(), "migrations/0007_user_otlp_destinations.sql"),
+    "utf8",
+  );
   sqlite.exec(initSql);
   sqlite.exec(seedSql);
+  sqlite.exec(userOtlpSql);
 
   const makeStmt = (sql: string, bound: readonly SQLInputValue[] = []): D1PreparedStatement => {
     const stmt: D1PreparedStatement = {

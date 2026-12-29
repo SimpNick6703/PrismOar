@@ -18,6 +18,7 @@ export interface WorkspaceMessage {
   readonly createdAtMs: number;
   readonly offTopic?: boolean | undefined;
   readonly prismDecision?: PrismDecisionSummary | undefined;
+  readonly finishReason?: string | undefined;
 }
 
 export interface ModelSelectionResolution {

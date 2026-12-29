@@ -1,4 +1,9 @@
 import { useEffect, useRef, type ReactElement, type RefObject } from "react";
+import {
+  getReasoningEffortOptions,
+  normalizeReasoningEffortForModel,
+  type ReasoningEffort,
+} from "../../../shared/reasoning.js";
 import { getSessionByokKey } from "../../api.js";
 import type { WorkspaceModelItem } from "../../workspace-state.js";
 import { LAST_MODEL_STORAGE_KEY, type CreditsSummary, type Orientation } from "./parsers.js";
@@ -15,6 +20,8 @@ export interface WorkspaceToolbarProps {
   readonly models: readonly WorkspaceModelItem[];
   readonly selectedModel: string;
   readonly onSelectModel: (modelId: string) => void;
+  readonly reasoningEffort?: ReasoningEffort | undefined;
+  readonly onSelectReasoningEffort?: ((effort: ReasoningEffort) => void) | undefined;
   readonly credits: CreditsSummary | null;
   readonly importing: boolean;
   readonly preparingGitSnapshot: boolean;
@@ -43,6 +50,8 @@ export function WorkspaceToolbar({
   models,
   selectedModel,
   onSelectModel,
+  reasoningEffort = "default",
+  onSelectReasoningEffort,
   credits,
   importing,
   preparingGitSnapshot,
@@ -139,26 +148,47 @@ export function WorkspaceToolbar({
 
         <div className="ws-toolbar-right">
           {signedIn && models.length > 0 && (
-            <select
-              className="text-input ws-model-select"
-              value={selectedModel}
-              onChange={(e) => {
-                const nextId = e.target.value;
-                onSelectModel(nextId);
-                try {
-                  window.localStorage.setItem(LAST_MODEL_STORAGE_KEY, nextId);
-                } catch {
-                  // Ignore storage errors.
-                }
-              }}
-              aria-label="Chat model"
-            >
-              {models.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.displayName ?? m.id}
-                </option>
-              ))}
-            </select>
+            <>
+              <select
+                className="text-input ws-model-select"
+                value={selectedModel}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  onSelectModel(nextId);
+                  try {
+                    window.localStorage.setItem(LAST_MODEL_STORAGE_KEY, nextId);
+                  } catch {
+                    // Ignore storage errors.
+                  }
+                }}
+                aria-label="Chat model"
+              >
+                {models.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.displayName ?? m.id}
+                  </option>
+                ))}
+              </select>
+              {onSelectReasoningEffort !== undefined && (
+                <select
+                  className="text-input ws-model-select ws-effort-select"
+                  value={normalizeReasoningEffortForModel(selectedModel, reasoningEffort)}
+                  onChange={(e) =>
+                    onSelectReasoningEffort(
+                      normalizeReasoningEffortForModel(selectedModel, e.target.value),
+                    )
+                  }
+                  aria-label="Reasoning effort"
+                  title="Reasoning effort (default uses the model's built-in setting)"
+                >
+                  {getReasoningEffortOptions(selectedModel).map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </>
           )}
           {signedIn && credits !== null && (
             <span className="tile-tag">

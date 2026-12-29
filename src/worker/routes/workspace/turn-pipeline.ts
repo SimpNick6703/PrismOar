@@ -1,7 +1,9 @@
+import { isTokenLimitFinishReason, type ReasoningEffort } from "../../../shared/reasoning.js";
 import { parseFiniteNumber, parseRecord, parseString } from "../../../shared/runtime-guards.js";
 import { estimateTokens, runCompactionIfNeeded, shouldCompactOnPromptSend } from "../../compaction.js";
 import { readBatchRows } from "../../d1-rows.js";
 import { setDebugInfo, type AppContext } from "../../http-utils.js";
+import { emitTurnTrace, parseTraceDestRow } from "../../observability/emit-turn-trace.js";
 import { parsePromptRows, renderPromptTemplate, type ActivePromptRow } from "../../prompts.js";
 import { readRecentUncompactedMessagesFromBatch } from "../../recent-messages.js";
 import type { ChatCompletionInput, ChatCompletionResult, ChatUsage, OpenAiCompatConfig } from "../../providers/ai/openai-compat.js";
@@ -32,14 +34,17 @@ export interface PreparedTurn {
     readonly active_compaction_summary: string | null;
   };
   readonly messageText: string;
+  readonly attachmentContext: string;
   readonly activeNodeContext: string;
   readonly creds: ResolvedAiCreds;
   readonly selectedModel: string;
+  readonly reasoningEffort?: Exclude<ReasoningEffort, "default"> | undefined;
   readonly contextLength: number;
   readonly wave2Results: readonly D1Result<unknown>[];
   readonly promptsBatchIndex: number;
   readonly precheckBatchIndex: number;
   readonly recentBatchIndex: number;
+  readonly otlpBatchIndex?: number | undefined;
 }
 
 export interface TurnStartPayload {
@@ -63,6 +68,7 @@ export interface TurnCompletionPayload {
     readonly createdAt: number;
   };
   readonly model: string;
+  readonly finishReason: string;
   readonly usage: ChatUsage;
   readonly streamUsage: ChatUsage;
   readonly credentialSource: ResolvedAiCreds["source"];
@@ -75,7 +81,7 @@ export interface TurnExecutionAdapter<TResult> {
   readonly onStart?: ((payload: TurnStartPayload) => void | Promise<void>) | undefined;
   readonly runCompletion: (config: OpenAiCompatConfig, input: ChatCompletionInput) => Promise<ChatCompletionResult>;
   readonly onComplete: (payload: TurnCompletionPayload) => Promise<TResult> | TResult;
-  readonly onError: () => Promise<TResult> | TResult;
+  readonly onError: (errorMessage?: string) => Promise<TResult> | TResult;
 }
 
 function parseActivePromptRow(value: unknown): ActivePromptRow | null {
@@ -171,6 +177,75 @@ export async function persistStreamFailureLog(
   }
 }
 
+export function extractSafeTurnErrorMessage(err: unknown): string {
+  if (!(err instanceof Error)) {
+    return "Could not generate a response.";
+  }
+  const msg = err.message.trim();
+  if (/Upstream SSE error:/i.test(msg)) {
+    return msg.slice(0, 180);
+  }
+  if (/status\s+429\b/i.test(msg)) {
+    return "Provider rate limit reached. Wait a moment and try again.";
+  }
+  if (/status\s+401\b|status\s+403\b/i.test(msg)) {
+    return "Provider rejected the API key or model access for this request.";
+  }
+  const detailMatch = /^Chat completion failed with status\s+(\d{3}):\s*(.+)$/i.exec(msg);
+  if (detailMatch !== null && detailMatch[1] !== undefined && detailMatch[2] !== undefined) {
+    return `Provider error (HTTP ${detailMatch[1]}): ${detailMatch[2].slice(0, 160)}`;
+  }
+  if (/timed?\s*out|AbortError/i.test(msg) || err.name === "TimeoutError") {
+    return "Upstream model timed out before completing the response.";
+  }
+  return "Could not generate a response.";
+}
+
+function scheduleTurnTrace(p: PreparedTurn, params: {
+  readonly status: "ok" | "error";
+  readonly finishReason: string;
+  readonly promptTokens: number;
+  readonly completionTokens: number;
+  readonly totalTokens: number;
+  readonly prismRoute?: string | undefined;
+  readonly prismConfidence?: number | undefined;
+}): void {
+  const prefetchedRows =
+    p.otlpBatchIndex !== undefined && p.otlpBatchIndex >= 0
+      ? readBatchRows(p.wave2Results[p.otlpBatchIndex], parseTraceDestRow)
+      : undefined;
+  if (prefetchedRows !== undefined && prefetchedRows.length === 0) {
+    return;
+  }
+  const tracePromise = emitTurnTrace(
+    p.db,
+    p.c.env,
+    {
+      requestId: p.requestId,
+      userId: p.userId,
+      threadId: p.threadId,
+      model: p.selectedModel,
+      credentialSource: p.creds.source,
+      finishReason: params.finishReason,
+      status: params.status,
+      startedAtMs: p.now,
+      endedAtMs: Date.now(),
+      promptTokens: params.promptTokens,
+      completionTokens: params.completionTokens,
+      totalTokens: params.totalTokens,
+      ...(params.prismRoute !== undefined ? { prismRoute: params.prismRoute } : {}),
+      ...(params.prismConfidence !== undefined ? { prismConfidence: params.prismConfidence } : {}),
+    },
+    fetch,
+    prefetchedRows,
+  );
+  try {
+    p.c.executionCtx.waitUntil(tracePromise);
+  } catch {
+    void tracePromise;
+  }
+}
+
 /**
  * Executes a prepared chat turn across compaction, parallel completion/title/Prism calls,
  * message persistence, and hosted credit settlement or failure release.
@@ -198,7 +273,8 @@ export async function executePreparedTurn<TResult>(
     const promptMap = parsePromptRows(promptRows);
     const precheckRows = readBatchRows(p.wave2Results[p.precheckBatchIndex], parsePrecheckRow);
     const precheckCount = precheckRows[0]?.cnt ?? 0;
-    const precheckTokens = precheckRows[0]?.total_tokens ?? 0;
+    const attachmentTokens = p.attachmentContext.length > 0 ? estimateTokens(p.attachmentContext) : 0;
+    const precheckTokens = (precheckRows[0]?.total_tokens ?? 0) + attachmentTokens;
 
     let activeCompactionSummary = p.thread.active_compaction_summary ?? "";
     let recentMessages = readRecentUncompactedMessagesFromBatch(p.wave2Results[p.recentBatchIndex]);
@@ -235,16 +311,35 @@ export async function executePreparedTurn<TResult>(
           )
         : "You are a concise technical mentor.";
 
+    const outboundMessages: Array<{ readonly role: "system" | "user" | "assistant"; readonly content: string }> = [
+      { role: "system", content: systemPrompt },
+      ...recentMessages.map((m) => ({
+        role: (m.role === "assistant" ? "assistant" : "user") as "user" | "assistant",
+        content: m.content_text,
+      })),
+    ];
+    if (p.attachmentContext.length > 0) {
+      const lastIdx = outboundMessages.length - 1;
+      const lastMsg = outboundMessages[lastIdx];
+      if (lastMsg !== undefined && lastMsg.role === "user") {
+        outboundMessages[lastIdx] = {
+          role: "user",
+          content: `${lastMsg.content}\n\n--- Attached Document Notes ---\n${p.attachmentContext}`,
+        };
+      } else {
+        outboundMessages.push({
+          role: "user",
+          content: `--- Attached Document Notes ---\n${p.attachmentContext}`,
+        });
+      }
+    }
+
     const aiConfig = { baseUrl: p.creds.baseUrl, apiKey: p.creds.apiKey, signal: adapter.signal };
     const completionPromise = adapter.runCompletion(aiConfig, {
       model: p.selectedModel,
-      messages: [
-        { role: "system", content: systemPrompt },
-        ...recentMessages.map((m) => ({
-          role: (m.role === "assistant" ? "assistant" : "user") as "user" | "assistant",
-          content: m.content_text,
-        })),
-      ],
+      contextLength: p.contextLength,
+      ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
+      messages: outboundMessages,
     });
 
     const titlePrompt = promptMap.get("title.generate") ?? null;
@@ -349,6 +444,22 @@ export async function executePreparedTurn<TResult>(
       }
     }
 
+    const finishReason = completion.finishReason || "stop";
+    if (isTokenLimitFinishReason(finishReason) || finishReason === "content_filter") {
+      setDebugInfo(p.c, { finishReason, model: completion.model });
+    }
+
+    scheduleTurnTrace(p, {
+      status: "ok",
+      finishReason,
+      promptTokens: clampNonNegativeTokens(completion.usage.promptTokens),
+      completionTokens: estCompletionTokens,
+      totalTokens: estTotalTokens,
+      ...(decision !== null
+        ? { prismRoute: decision.route, prismConfidence: decision.confidence }
+        : {}),
+    });
+
     return await adapter.onComplete({
       threadId: p.threadId,
       title: updatedTitle,
@@ -356,6 +467,7 @@ export async function executePreparedTurn<TResult>(
       userMessageId: p.userMsgId,
       assistantMessage: { id: p.assistantMsgId, role: "assistant", contentText: completion.content, createdAt: endNow },
       model: completion.model,
+      finishReason,
       usage: completion.usage,
       streamUsage: {
         promptTokens: clampNonNegativeTokens(completion.usage.promptTokens),
@@ -367,6 +479,13 @@ export async function executePreparedTurn<TResult>(
     });
   } catch (err: unknown) {
     recordUpstreamDebugError(p.c, "turn_upstream", p.selectedModel, p.creds.source, err);
+    scheduleTurnTrace(p, {
+      status: "error",
+      finishReason: "error",
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: auxiliaryTokensUsed,
+    });
     if (p.reservationId !== null) {
       try {
         await settleOrReleaseOnTurnFailure(p.db, {
@@ -380,6 +499,6 @@ export async function executePreparedTurn<TResult>(
         setDebugInfo(p.c, { creditReleaseError: releaseErr instanceof Error ? releaseErr.name : "UnknownError" });
       }
     }
-    return await adapter.onError();
+    return await adapter.onError(extractSafeTurnErrorMessage(err));
   }
 }

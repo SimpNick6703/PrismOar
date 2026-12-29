@@ -14,6 +14,7 @@ import {
 } from "../../../shared/runtime-guards.js";
 import { apiFetch } from "../../api.js";
 import { buildAzureDocHeaders } from "../../doc-intel-session.js";
+import { trimPdfToMaxPages, type TrimPdfResult } from "./pdf-trim.js";
 
 const POLL_DELAYS_MS = [2_000, 3_000, 5_000, 8_000] as const;
 const MAX_POLL_ATTEMPTS = 20;
@@ -101,12 +102,15 @@ export type DocIntelUiState =
       readonly markdown: string;
       readonly pageCount: number;
       readonly truncated: boolean;
+      readonly originalPages?: number | undefined;
+      readonly trimmedPages?: number | undefined;
     }
   | { readonly kind: "error"; readonly message: string };
 
 export interface DocIntelControllerDeps {
   readonly apiFetchImpl?: typeof apiFetch;
   readonly buildAzureHeaders?: () => Record<string, string>;
+  readonly trimPdfImpl?: (file: File, maxPages?: number) => Promise<TrimPdfResult>;
   readonly setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   readonly clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
   readonly onStateChange: (next: DocIntelUiState) => void;
@@ -153,6 +157,7 @@ function sleepWithAbort(
 export function createDocIntelController(deps: DocIntelControllerDeps): DocIntelController {
   const fetchApi = deps.apiFetchImpl ?? apiFetch;
   const getAzureHeaders = deps.buildAzureHeaders ?? buildAzureDocHeaders;
+  const trimPdf = deps.trimPdfImpl ?? trimPdfToMaxPages;
   const setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
   const clearTimer = deps.clearTimer ?? ((id) => clearTimeout(id));
 
@@ -196,15 +201,35 @@ export function createDocIntelController(deps: DocIntelControllerDeps): DocIntel
     const isStale = (): boolean => controller.signal.aborted || gen !== generation;
 
     try {
+      let uploadFile = file;
+      let originalPages: number | undefined;
+      let trimmedPages: number | undefined;
       const headerBytes = new Uint8Array(await file.slice(0, 8).arrayBuffer());
       if (isStale()) {
         return;
       }
+      if (provider === "sarvam" && file.name.toLowerCase().endsWith(".pdf")) {
+        const trimResult = await trimPdf(file, DOC_INTEL_LIMITS.maxPagesSarvam);
+        if (isStale()) {
+          return;
+        }
+        if (trimResult.trimmed && trimResult.originalPages !== null && trimResult.keptPages !== null) {
+          uploadFile = trimResult.file;
+          originalPages = trimResult.originalPages;
+          trimmedPages = trimResult.keptPages;
+        }
+      }
+
+      const uploadHeaderBytes =
+        uploadFile === file ? headerBytes : new Uint8Array(await uploadFile.slice(0, 8).arrayBuffer());
+      if (isStale()) {
+        return;
+      }
       const validation = validateDocUpload({
-        filename: file.name,
-        declaredMime: file.type,
-        sizeBytes: file.size,
-        headerBytes,
+        filename: uploadFile.name,
+        declaredMime: uploadFile.type,
+        sizeBytes: uploadFile.size,
+        headerBytes: uploadHeaderBytes,
         provider,
       });
       if (!validation.ok) {
@@ -213,7 +238,7 @@ export function createDocIntelController(deps: DocIntelControllerDeps): DocIntel
       }
 
       const formData = new FormData();
-      formData.append("file", file, file.name);
+      formData.append("file", uploadFile, uploadFile.name);
       formData.append("language", language);
       formData.append("provider", provider);
 
@@ -276,6 +301,8 @@ export function createDocIntelController(deps: DocIntelControllerDeps): DocIntel
             markdown: polled.extractedMarkdown ?? "",
             pageCount: polled.pageCount ?? 0,
             truncated: polled.truncated ?? false,
+            ...(originalPages !== undefined ? { originalPages } : {}),
+            ...(trimmedPages !== undefined ? { trimmedPages } : {}),
           });
           return;
         }

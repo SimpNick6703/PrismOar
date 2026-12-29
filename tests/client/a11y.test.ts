@@ -211,8 +211,8 @@ describe("WorkspaceView Learning Map and composer accessibility", () => {
     expect(html).toContain('aria-label="Pan up"');
     expect(html).toContain('aria-label="Pan down"');
     expect(html).toContain('aria-label="Pan right"');
-    expect(html).toContain('<rect role="button" tabindex="0" aria-pressed="true" aria-label="Observe 502 spike, start"');
-    expect(html).toContain('<rect role="button" tabindex="0" aria-pressed="false" aria-label="Verify rollback, goal"');
+    expect(html).toContain('<rect role="button" tabindex="0" aria-pressed="true" aria-label="Observe 502 spike, start [done]"');
+    expect(html).toContain('<rect role="button" tabindex="0" aria-pressed="false" aria-label="Verify rollback, goal [active]"');
     expect(html).toContain('<text aria-hidden="true"');
     expect(html).not.toContain('aria-labelledby="');
     expect(html).toContain('aria-expanded="true"');

@@ -9,6 +9,7 @@ import {
 } from "react";
 import type { CartridgeBundle } from "../../../shared/cartridge-schema.js";
 import type { LearningMap as LearningMapModel } from "../../../shared/learning-map.js";
+import type { ReasoningEffort } from "../../../shared/reasoning.js";
 import type { WorkspaceMessage, WorkspaceModelItem } from "../../workspace-state.js";
 import type { CreditsSummary, ThreadCompactionSummary, ThreadSummary } from "./parsers.js";
 import {
@@ -39,6 +40,9 @@ export interface UseThreadActionsParams {
   readonly learningMap: LearningMapModel;
   readonly models: readonly WorkspaceModelItem[];
   readonly selectedModel: string;
+  readonly reasoningEffort?: ReasoningEffort | undefined;
+  readonly attachmentContext?: string | null | undefined;
+  readonly onConsumeAttachment?: (() => void) | undefined;
   readonly selectedNodeId: string;
   readonly threads?: readonly ThreadSummary[] | undefined;
   readonly workspacePrefetch?: WorkspacePrefetch | null | undefined;
@@ -119,6 +123,9 @@ export function useThreadActions(params: UseThreadActionsParams): UseThreadActio
     learningMap: params.learningMap,
     models: params.models,
     selectedModel: params.selectedModel,
+    reasoningEffort: params.reasoningEffort,
+    attachmentContext: params.attachmentContext,
+    onConsumeAttachment: params.onConsumeAttachment,
     selectedNodeId: params.selectedNodeId,
     setThreads: params.setThreads,
     setActiveThreadId: params.setActiveThreadId,

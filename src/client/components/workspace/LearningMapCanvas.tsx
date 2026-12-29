@@ -11,7 +11,7 @@ import {
 import type { LearningMap as LearningMapModel } from "../../../shared/learning-map.js";
 import { clampZoom, isMapNodeTarget } from "../../workspace-state.js";
 import { PanelHeader } from "../PanelHeader.js";
-import { LearningMapSvgContent } from "./LearningMapSvgContent.js";
+import { LearningMapSvgContent, statusTagForNode } from "./LearningMapSvgContent.js";
 import { MAP_NODE_HEIGHT, PAN_STEP_PX, type Orientation } from "./parsers.js";
 
 export const MIN_MAP_NODE_TARGET_PX = 24;
@@ -63,6 +63,7 @@ export interface LearningMapCanvasProps {
   readonly canvasH: number;
   readonly selectedNodeId: string;
   readonly onSelectNode: (nodeId: string) => void;
+  readonly onAskAboutNode?: ((promptText: string) => void) | undefined;
   readonly viewResetKey: number;
 }
 
@@ -75,8 +76,10 @@ export const LearningMapCanvas = memo(function LearningMapCanvas({
   canvasH,
   selectedNodeId,
   onSelectNode,
+  onAskAboutNode,
   viewResetKey,
 }: LearningMapCanvasProps): ReactElement {
+  const selectedNode = learningMap.nodes.find((n) => n.id === selectedNodeId) ?? null;
   const [zoom, setZoom] = useState<number>(() =>
     computeMinInitialZoom(
       canvasW,
@@ -342,10 +345,35 @@ export const LearningMapCanvas = memo(function LearningMapCanvas({
           </g>
         </svg>
       </div>
+      {selectedNode !== null && (
+        <div className="ws-node-inspector" role="region" aria-label="Selected learning node">
+          <div className="ws-node-inspector-copy">
+            <strong>{selectedNode.fullLabel ?? selectedNode.label}</strong>
+            <span className="tile-tag">
+              {statusTagForNode(selectedNode)} {selectedNode.kind}
+            </span>
+            {selectedNode.summary !== undefined && selectedNode.summary.length > 0 && (
+              <span className="starter-meta">{selectedNode.summary}</span>
+            )}
+          </div>
+          {onAskAboutNode !== undefined && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() =>
+                onAskAboutNode(
+                  `Let's ${selectedNode.status === "covered" ? "revisit" : "explore"} "${selectedNode.fullLabel ?? selectedNode.label}".`,
+                )
+              }
+            >
+              {selectedNode.status === "covered" ? "Revisit" : "Explore"}
+            </button>
+          )}
+        </div>
+      )}
       <div className="ws-map-footer">
         <span>
-          Scroll to zoom · Drag, arrow keys, or buttons to pan · Solid = main path · Dotted = detour
-          / next
+          Scroll to zoom · Drag, arrow keys, or buttons to pan · Solid = main path · Dotted = branch / detour · [done] [active] [next] [detour]
         </span>
       </div>
     </div>

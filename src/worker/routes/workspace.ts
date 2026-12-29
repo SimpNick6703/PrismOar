@@ -18,6 +18,7 @@ import {
 import { registerWorkspaceThreadRoutes } from "./workspace/threads.js";
 import { registerWorkspaceTtsRoute } from "./workspace/tts.js";
 import { registerWorkspaceTurnRoutes } from "./workspace/turns.js";
+import { registerWorkspaceUserOtlpRoutes } from "./workspace/user-otlp.js";
 
 export {
   buildChunkedMessageInsertStatements,
@@ -41,4 +42,5 @@ export function registerWorkspaceRoutes(
   registerWorkspaceDocIntelRoutes(app);
   registerWorkspaceAccountRoutes(app);
   registerWorkspaceSarvamSettingsRoutes(app);
+  registerWorkspaceUserOtlpRoutes(app);
 }

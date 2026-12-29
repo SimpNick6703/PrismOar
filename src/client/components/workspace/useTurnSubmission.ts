@@ -9,6 +9,7 @@ import {
 } from "react";
 import type { CartridgeBundle } from "../../../shared/cartridge-schema.js";
 import type { LearningMap as LearningMapModel } from "../../../shared/learning-map.js";
+import type { ReasoningEffort } from "../../../shared/reasoning.js";
 import type { WorkspaceMessage, WorkspaceModelItem } from "../../workspace-state.js";
 import type { ThreadSummary } from "./parsers.js";
 import {
@@ -42,6 +43,9 @@ export interface UseTurnSubmissionParams {
   readonly learningMap: LearningMapModel;
   readonly models: readonly WorkspaceModelItem[];
   readonly selectedModel: string;
+  readonly reasoningEffort?: ReasoningEffort | undefined;
+  readonly attachmentContext?: string | null | undefined;
+  readonly onConsumeAttachment?: (() => void) | undefined;
   readonly selectedNodeId: string;
   readonly setThreads: Dispatch<SetStateAction<readonly ThreadSummary[]>>;
   readonly setActiveThreadId: (next: string | null) => void;
@@ -95,6 +99,9 @@ export function useTurnSubmission(params: UseTurnSubmissionParams): UseTurnSubmi
         getLearningMap: () => paramsRef.current.learningMap,
         getModels: () => paramsRef.current.models,
         getSelectedModel: () => paramsRef.current.selectedModel,
+        getReasoningEffort: () => paramsRef.current.reasoningEffort ?? "default",
+        getAttachmentContext: () => paramsRef.current.attachmentContext ?? null,
+        onConsumeAttachment: () => paramsRef.current.onConsumeAttachment?.(),
         getSelectedNodeId: () => paramsRef.current.selectedNodeId,
         setThreads: (updater) => paramsRef.current.setThreads(updater),
         setActiveThreadId: (next) => paramsRef.current.setActiveThreadId(next),

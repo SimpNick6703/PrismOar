@@ -11,10 +11,19 @@ export function nodeStroke(kind: LearningNode["kind"], status: LearningNode["sta
   return "var(--border-control)";
 }
 
-export const MAP_NODE_WIDTH = 168;
+export const MAP_NODE_WIDTH = 220;
 export const MAP_NODE_HEIGHT = 56;
 export const MAP_NODE_HALF_W = MAP_NODE_WIDTH / 2;
 export const MAP_NODE_HALF_H = MAP_NODE_HEIGHT / 2;
+export const MAP_NODE_LINE_HEIGHT = 13;
+export const MAP_NODE_MAX_CHARS = 28;
+export const MAP_NODE_MAX_LINES = 4;
+
+export interface NodeBoxSize {
+  readonly width: number;
+  readonly height: number;
+  readonly lines: readonly string[];
+}
 
 export interface WrappedNodeLabel {
   readonly lines: readonly string[];
@@ -37,8 +46,8 @@ function truncateLine(text: string, maxChars: number): string {
  */
 export function wrapNodeLabel(
   label: string,
-  maxCharsPerLine = 20,
-  maxLines = 2,
+  maxCharsPerLine = MAP_NODE_MAX_CHARS,
+  maxLines = MAP_NODE_MAX_LINES,
 ): WrappedNodeLabel {
   const safeMaxChars = Math.max(1, Math.floor(maxCharsPerLine));
   const safeMaxLines = Math.max(1, Math.floor(maxLines));
@@ -116,8 +125,25 @@ export function wrapNodeLabel(
   return { lines, truncated };
 }
 
+/**
+ * Computes a dynamic node box height that fits all wrapped lines of the node's
+ * full label plus its kind/status caption without truncating typical titles.
+ */
+export function computeNodeBox(node: Pick<LearningNode, "label" | "fullLabel">): NodeBoxSize {
+  const displayLabel = node.fullLabel ?? node.label;
+  const wrapped = wrapNodeLabel(displayLabel, MAP_NODE_MAX_CHARS, MAP_NODE_MAX_LINES);
+  const extraLines = Math.max(0, wrapped.lines.length - 1);
+  const height = Math.max(MAP_NODE_HEIGHT, 44 + extraLines * MAP_NODE_LINE_HEIGHT + 12);
+  return {
+    width: MAP_NODE_WIDTH,
+    height,
+    lines: wrapped.lines,
+  };
+}
+
 export interface MapLayoutResult {
   readonly nodeCoords: ReadonlyMap<string, { readonly x: number; readonly y: number }>;
+  readonly nodeHeights?: ReadonlyMap<string, number>;
   readonly canvasW: number;
   readonly canvasH: number;
 }
@@ -127,42 +153,60 @@ export function computeMapLayout(
   orientation: Orientation,
 ): MapLayoutResult {
   const coords = new Map<string, { readonly x: number; readonly y: number }>();
+  const nodeHeights = new Map<string, number>();
   let maxDepth = 0;
   let minLane = 0;
   let maxLane = 0;
+  let maxNodeH = MAP_NODE_HEIGHT;
   for (const node of learningMap.nodes) {
     if (node.depth > maxDepth) maxDepth = node.depth;
     if (node.lane < minLane) minLane = node.lane;
     if (node.lane > maxLane) maxLane = node.lane;
+    const box = computeNodeBox(node);
+    nodeHeights.set(node.id, box.height);
+    if (box.height > maxNodeH) {
+      maxNodeH = box.height;
+    }
   }
 
+  const extraH = Math.max(0, maxNodeH - MAP_NODE_HEIGHT);
   const hasEdgeLabels = learningMap.edges.some((e) => e.label !== undefined && e.label.length > 0);
-  const depthStep = orientation === "LR" ? (hasEdgeLabels ? 376 : 230) : hasEdgeLabels ? 156 : 118;
-  const laneStep = orientation === "LR" ? (hasEdgeLabels ? 132 : 100) : hasEdgeLabels ? 270 : 210;
+  const depthStep =
+    orientation === "LR"
+      ? hasEdgeLabels
+        ? 410
+        : 280
+      : (hasEdgeLabels ? 168 : 132) + extraH;
+  const laneStep =
+    orientation === "LR"
+      ? (hasEdgeLabels ? 148 : 112) + extraH
+      : hasEdgeLabels
+        ? 300
+        : 260;
   const laneSpan = Math.max(1, maxLane - minLane);
 
   for (const node of learningMap.nodes) {
     if (orientation === "LR") {
       coords.set(node.id, {
-        x: 118 + node.depth * depthStep,
-        y: 86 + (node.lane - minLane) * laneStep,
+        x: 138 + node.depth * depthStep,
+        y: 96 + (node.lane - minLane) * laneStep,
       });
     } else {
       coords.set(node.id, {
-        x: 145 + (node.lane - minLane) * laneStep,
-        y: 66 + node.depth * depthStep,
+        x: 160 + (node.lane - minLane) * laneStep,
+        y: 78 + node.depth * depthStep,
       });
     }
   }
 
   const canvasW =
     orientation === "LR"
-      ? Math.max(760, (maxDepth + 1) * depthStep + 40)
-      : Math.max(520, laneSpan * laneStep + 290);
+      ? Math.max(820, (maxDepth + 1) * depthStep + 60)
+      : Math.max(580, laneSpan * laneStep + 320);
   const canvasH =
     orientation === "LR"
-      ? Math.max(240, laneSpan * laneStep + 168)
-      : Math.max(380, (maxDepth + 1) * depthStep + 64);
+      ? Math.max(260, laneSpan * laneStep + 188 + extraH)
+      : Math.max(420, (maxDepth + 1) * depthStep + 84 + extraH);
 
-  return { nodeCoords: coords, canvasW, canvasH };
+  return { nodeCoords: coords, nodeHeights, canvasW, canvasH };
 }

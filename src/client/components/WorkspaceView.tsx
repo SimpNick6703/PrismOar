@@ -4,10 +4,13 @@ import { buildLearningMap, buildStarterLearningMap } from "../../shared/learning
 import { useDisclosureFocus, usePairedToggleFocus } from "../focus-management.js";
 import type { WorkspaceMessage } from "../workspace-state.js";
 import { LiveAnnouncer } from "./LiveAnnouncer.js";
-import { ChatPane } from "./workspace/ChatPane.js";
+import { ChatPane, type PendingDocAttachment } from "./workspace/ChatPane.js";
 import { LearningMapCanvas } from "./workspace/LearningMapCanvas.js";
+import { PaneResizer } from "./workspace/PaneResizer.js";
 import {
   computeMapLayout,
+  ORIENTATION_STORAGE_KEY,
+  PANE_SIZES_STORAGE_KEY,
   type Orientation,
   type PrefillRequest,
   type ThreadSummary,
@@ -44,6 +47,63 @@ export type { ThreadSummary } from "./workspace/parsers.js";
  * - Real topic-relevant Start -> Checkpoints -> Goal map with dotted detour branches
  * - Safe Markdown rendering for LLM responses
  */
+const DEFAULT_LEFT_WIDTH = 220;
+const DEFAULT_CHAT_WIDTH = 400;
+const DEFAULT_LR_MAP_HEIGHT = 240;
+
+interface PaneSizes {
+  readonly leftW: number;
+  readonly chatW: number;
+  readonly lrMapH: number;
+}
+
+function clampPaneValue(raw: unknown, fallback: number, min: number, max: number): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return fallback;
+  }
+  return Math.max(min, Math.min(max, Math.round(raw)));
+}
+
+function readInitialOrientation(): Orientation {
+  if (typeof window === "undefined") {
+    return "TD";
+  }
+  try {
+    const saved = window.localStorage.getItem(ORIENTATION_STORAGE_KEY);
+    if (saved === "LR" || saved === "TD") {
+      return saved;
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return "TD";
+}
+
+function readInitialPaneSizes(): PaneSizes {
+  const defaults: PaneSizes = {
+    leftW: DEFAULT_LEFT_WIDTH,
+    chatW: DEFAULT_CHAT_WIDTH,
+    lrMapH: DEFAULT_LR_MAP_HEIGHT,
+  };
+  if (typeof window === "undefined") {
+    return defaults;
+  }
+  try {
+    const raw = window.localStorage.getItem(PANE_SIZES_STORAGE_KEY);
+    if (raw === null) {
+      return defaults;
+    }
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      leftW: clampPaneValue(parsed["leftW"], DEFAULT_LEFT_WIDTH, 180, 360),
+      chatW: clampPaneValue(parsed["chatW"], DEFAULT_CHAT_WIDTH, 300, 640),
+      lrMapH: clampPaneValue(parsed["lrMapH"], DEFAULT_LR_MAP_HEIGHT, 180, 560),
+    };
+  } catch {
+    return defaults;
+  }
+}
+
 export function WorkspaceView({
   starters,
   activeBundle,
@@ -61,11 +121,9 @@ export function WorkspaceView({
   onRetryStarters,
   workspacePrefetch = null,
 }: WorkspaceViewProps): ReactElement {
-  const [orientation, setOrientation] = useState<Orientation>(() =>
-    typeof window !== "undefined" && typeof window.innerWidth === "number" && window.innerWidth < 768
-      ? "TD"
-      : "LR",
-  );
+  const [orientation, setOrientation] = useState<Orientation>(readInitialOrientation);
+  const [paneSizes, setPaneSizes] = useState<PaneSizes>(readInitialPaneSizes);
+  const [pendingAttachment, setPendingAttachment] = useState<PendingDocAttachment | null>(null);
   const [leftCollapsed, setLeftCollapsed] = useState<boolean>(() =>
     typeof window !== "undefined" && typeof window.innerWidth === "number" ? window.innerWidth < 768 : false,
   );
@@ -87,7 +145,28 @@ export function WorkspaceView({
   const [lastRequestId, setLastRequestId] = useState<string | null>(null);
   const [docIntelOpen, setDocIntelOpen] = useState(false);
 
+  const workbenchRef = useRef<HTMLDivElement | null>(null);
+  const mainSplitRef = useRef<HTMLDivElement | null>(null);
   const showThreadsButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(ORIENTATION_STORAGE_KEY, orientation);
+    } catch {
+      // Ignore storage errors.
+    }
+  }, [orientation]);
+
+  useEffect(() => {
+    workbenchRef.current?.style.setProperty("--ws-left-w", `${paneSizes.leftW}px`);
+    mainSplitRef.current?.style.setProperty("--ws-chat-w", `${paneSizes.chatW}px`);
+    mainSplitRef.current?.style.setProperty("--ws-lr-map-h", `${paneSizes.lrMapH}px`);
+    try {
+      window.localStorage.setItem(PANE_SIZES_STORAGE_KEY, JSON.stringify(paneSizes));
+    } catch {
+      // Ignore storage errors.
+    }
+  }, [paneSizes]);
   const hideThreadsButtonRef = useRef<HTMLButtonElement | null>(null);
   const showChatButtonRef = useRef<HTMLButtonElement | null>(null);
   const hideChatButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -197,6 +276,9 @@ export function WorkspaceView({
     learningMap,
     models: bootstrap.models,
     selectedModel: bootstrap.selectedModel,
+    reasoningEffort: bootstrap.reasoningEffort,
+    attachmentContext: pendingAttachment?.markdown ?? null,
+    onConsumeAttachment: () => setPendingAttachment(null),
     selectedNodeId,
     threads,
     workspacePrefetch,
@@ -295,6 +377,8 @@ export function WorkspaceView({
         models={bootstrap.models}
         selectedModel={bootstrap.selectedModel}
         onSelectModel={bootstrap.setSelectedModel}
+        reasoningEffort={bootstrap.reasoningEffort}
+        onSelectReasoningEffort={bootstrap.setReasoningEffort}
         credits={bootstrap.credits}
         importing={actions.importing}
         preparingGitSnapshot={git.preparingGitSnapshot}
@@ -315,8 +399,11 @@ export function WorkspaceView({
         <Suspense fallback={<p className="starter-meta" role="status">Loading Document AI...</p>}>
           <DocIntelLazyPanel
             provider={bootstrap.docIntelProvider}
-            onInsertIntoChat={(markdown, language) => {
-              requestComposerText(`Help me study these extracted document notes (${language}):\n\n${markdown.trim().slice(0, 8_000)}`);
+            onInsertIntoChat={(attachment) => {
+              setPendingAttachment(attachment);
+              requestComposerText(
+                `Help me study the attached document (${attachment.language}, ${attachment.pageCount} page(s)).`,
+              );
               chatFocus.markProgrammaticChange();
               setChatCollapsed(false);
             }}
@@ -351,32 +438,47 @@ export function WorkspaceView({
         </section>
       )}
 
-      <div className={`ws-workbench${leftCollapsed ? " no-left" : ""}`}>
+      <div ref={workbenchRef} className={`ws-workbench${leftCollapsed ? " no-left" : ""}`}>
         {!leftCollapsed && (
-          <ThreadSidebar
-            signedIn={signedIn}
-            threads={threads}
-            activeThreadId={activeThreadId}
-            starters={starters}
-            activeTopicTitle={activeTopicTitle}
-            searchNote={actions.searchNote}
-            exportStatus={exportStatus}
-            renaming={actions.renaming}
-            renameError={actions.renameError}
-            deleting={actions.deletingThread}
-            deleteError={actions.deleteThreadError}
-            onNewThread={handleNewThread}
-            onOpenThread={handleSidebarOpenThread}
-            onRenameThread={actions.handleRenameThread}
-            onDeleteThread={actions.handleDeleteThread}
-            onSwitchStarter={handleSwitchStarter}
-            onSearchTranscript={actions.handleSearchTranscript}
-            onCollapse={() => { threadsFocus.markCollapsedByUser(); setLeftCollapsed(true); }}
-            hideButtonRef={hideThreadsButtonRef}
-          />
+          <>
+            <ThreadSidebar
+              signedIn={signedIn}
+              threads={threads}
+              activeThreadId={activeThreadId}
+              starters={starters}
+              activeTopicTitle={activeTopicTitle}
+              searchNote={actions.searchNote}
+              exportStatus={exportStatus}
+              renaming={actions.renaming}
+              renameError={actions.renameError}
+              deleting={actions.deletingThread}
+              deleteError={actions.deleteThreadError}
+              onNewThread={handleNewThread}
+              onOpenThread={handleSidebarOpenThread}
+              onRenameThread={actions.handleRenameThread}
+              onDeleteThread={actions.handleDeleteThread}
+              onSwitchStarter={handleSwitchStarter}
+              onSearchTranscript={actions.handleSearchTranscript}
+              onCollapse={() => { threadsFocus.markCollapsedByUser(); setLeftCollapsed(true); }}
+              hideButtonRef={hideThreadsButtonRef}
+            />
+            <PaneResizer
+              orientation="vertical"
+              label="Resize threads sidebar"
+              value={paneSizes.leftW}
+              min={180}
+              max={360}
+              defaultValue={DEFAULT_LEFT_WIDTH}
+              onChange={(nextW) => setPaneSizes((prev) => ({ ...prev, leftW: nextW }))}
+              className="ws-resizer-left"
+            />
+          </>
         )}
 
-        <div className={`ws-main-split ${orientation === "LR" ? "ws-layout-lr" : "ws-layout-td"}${chatCollapsed ? " chat-hidden" : ""}`}>
+        <div
+          ref={mainSplitRef}
+          className={`ws-main-split ${orientation === "LR" ? "ws-layout-lr" : "ws-layout-td"}${chatCollapsed ? " chat-hidden" : ""}`}
+        >
           <div className="ws-map-stack">
             <LearningMapCanvas
               orientation={orientation}
@@ -387,6 +489,11 @@ export function WorkspaceView({
               canvasH={canvasH}
               selectedNodeId={selectedNodeId}
               onSelectNode={handleSelectMapNode}
+              onAskAboutNode={(promptText) => {
+                requestComposerText(promptText);
+                chatFocus.markProgrammaticChange();
+                setChatCollapsed(false);
+              }}
               viewResetKey={viewResetKey}
             />
             {!signedIn && usingStarterPreview && activeBundle !== null && (
@@ -402,26 +509,49 @@ export function WorkspaceView({
           </div>
 
           {!chatCollapsed && (
-            <ChatPane
-              lastRequestId={lastRequestId}
-              activeTopicTitle={activeTopicTitle}
-              activeThreadId={activeThreadId}
-              signedIn={signedIn}
-              onSignInClick={onSignInClick}
-              messages={messages}
-              sending={actions.sendingThreadIds.has(activeThreadId ?? PENDING_THREAD_LOCK_KEY)}
-              streamingReplyStore={actions.streamingReplyStore}
-              streamingMessageId={actions.streamingMessageId}
-              streamStatusMessage={actions.streamStatusMessage}
-              prefillRequest={prefillRequest}
-              onSubmitMessage={actions.handleSubmitMessage}
-              compaction={actions.activeCompaction}
-              hasMoreMessages={actions.hasMoreMessages}
-              loadingEarlier={actions.loadingEarlier}
-              onLoadEarlier={actions.handleLoadEarlierMessages}
-              onCollapse={() => { chatFocus.markCollapsedByUser(); setChatCollapsed(true); }}
-              hideButtonRef={hideChatButtonRef}
-            />
+            <>
+              <PaneResizer
+                orientation={orientation === "TD" ? "vertical" : "horizontal"}
+                label={
+                  orientation === "TD"
+                    ? "Resize conversation width"
+                    : "Resize learning map height"
+                }
+                value={orientation === "TD" ? paneSizes.chatW : paneSizes.lrMapH}
+                min={orientation === "TD" ? 300 : 180}
+                max={orientation === "TD" ? 640 : 560}
+                defaultValue={orientation === "TD" ? DEFAULT_CHAT_WIDTH : DEFAULT_LR_MAP_HEIGHT}
+                invertDrag={orientation === "TD"}
+                onChange={(nextVal) =>
+                  setPaneSizes((prev) =>
+                    orientation === "TD" ? { ...prev, chatW: nextVal } : { ...prev, lrMapH: nextVal },
+                  )
+                }
+                className="ws-resizer-split"
+              />
+              <ChatPane
+                lastRequestId={lastRequestId}
+                activeTopicTitle={activeTopicTitle}
+                activeThreadId={activeThreadId}
+                signedIn={signedIn}
+                onSignInClick={onSignInClick}
+                messages={messages}
+                sending={actions.sendingThreadIds.has(activeThreadId ?? PENDING_THREAD_LOCK_KEY)}
+                streamingReplyStore={actions.streamingReplyStore}
+                streamingMessageId={actions.streamingMessageId}
+                streamStatusMessage={actions.streamStatusMessage}
+                prefillRequest={prefillRequest}
+                pendingAttachment={pendingAttachment}
+                onRemoveAttachment={() => setPendingAttachment(null)}
+                onSubmitMessage={actions.handleSubmitMessage}
+                compaction={actions.activeCompaction}
+                hasMoreMessages={actions.hasMoreMessages}
+                loadingEarlier={actions.loadingEarlier}
+                onLoadEarlier={actions.handleLoadEarlierMessages}
+                onCollapse={() => { chatFocus.markCollapsedByUser(); setChatCollapsed(true); }}
+                hideButtonRef={hideChatButtonRef}
+              />
+            </>
           )}
         </div>
       </div>

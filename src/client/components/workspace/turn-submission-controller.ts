@@ -200,9 +200,12 @@ export function createTurnSubmissionController(
         ]);
       }
 
+      const pendingAttachment = deps.getAttachmentContext?.() ?? null;
       const payload = buildTurnStreamPayload({
         message: trimmed,
         selectedModel: deps.getSelectedModel(),
+        reasoningEffort: deps.getReasoningEffort?.(),
+        attachmentContext: pendingAttachment,
         models: deps.getModels(),
         selectedNodeId: deps.getSelectedNodeId(),
         learningMap: deps.getLearningMap(),
@@ -322,6 +325,9 @@ export function createTurnSubmissionController(
             reconcileCompletedTurnMessages(prev, reconciledUserId, streamResult.data),
           );
           deps.setActiveTopicTitle(nextTitle);
+          if (pendingAttachment !== null && pendingAttachment.trim().length > 0) {
+            deps.onConsumeAttachment?.();
+          }
           deps.setStreamStatusMessage("Assistant response complete");
         }
         succeeded = true;

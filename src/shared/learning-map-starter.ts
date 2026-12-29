@@ -182,9 +182,11 @@ export function buildStarterLearningMap(graph: GraphDefinition): LearningMap {
     const kind = mapStarterNodeKind(node.kind, depth, out, nodesAtDepth);
     const status: LearningNode["status"] =
       kind === "start" ? "covered" : depth === 1 ? "active" : "upcoming";
+    const cleanLabel = node.label.trim().replace(/\s+/g, " ");
     return {
       id: node.id,
-      label: shorten(node.label, 28),
+      label: shorten(cleanLabel, 28),
+      fullLabel: shorten(cleanLabel, 120),
       kind,
       status,
       depth,

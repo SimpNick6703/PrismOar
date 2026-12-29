@@ -92,6 +92,15 @@ export const StreamingReplySubscriber = memo(function StreamingReplySubscriber({
   return <StreamingReplyBubble reply={reply} />;
 });
 
+export interface PendingDocAttachment {
+  readonly markdown: string;
+  readonly language: string;
+  readonly pageCount: number;
+  readonly trimmedPages?: number | undefined;
+  readonly originalPages?: number | undefined;
+  readonly truncatedChars: boolean;
+}
+
 export interface ChatPaneProps {
   readonly lastRequestId: string | null;
   readonly activeTopicTitle: string;
@@ -105,6 +114,8 @@ export interface ChatPaneProps {
   readonly streamingMessageId?: string | null;
   readonly streamStatusMessage?: string | null;
   readonly prefillRequest: PrefillRequest | null;
+  readonly pendingAttachment?: PendingDocAttachment | null | undefined;
+  readonly onRemoveAttachment?: (() => void) | undefined;
   readonly onSubmitMessage: (trimmedText: string) => Promise<boolean>;
   readonly onCollapse?: () => void;
   readonly hideButtonRef?: RefObject<HTMLButtonElement | null>;
@@ -127,6 +138,8 @@ export function ChatPane({
   streamingMessageId = null,
   streamStatusMessage = null,
   prefillRequest,
+  pendingAttachment = null,
+  onRemoveAttachment,
   onSubmitMessage,
   onCollapse,
   hideButtonRef,
@@ -294,6 +307,10 @@ export function ChatPane({
             ttsStatus={status}
             ttsErrorMessage={errorMessage}
             onToggleSpeak={handleToggleSpeak}
+            onContinueReply={
+              signedIn ? () => void onSubmitMessage("Continue exactly where you left off.") : undefined
+            }
+            sending={sending}
             compaction={compaction}
             hasMoreMessages={hasMoreMessages}
             loadingEarlier={loadingEarlier}
@@ -307,6 +324,28 @@ export function ChatPane({
             streamingReply !== null && <StreamingReplyBubble reply={streamingReply} />
           )}
         </ScrollableRegion>
+        {pendingAttachment !== null && (
+          <div className="ws-attachment-chip" role="status">
+            <span>
+              Attached doc: {pendingAttachment.pageCount} page(s) · {pendingAttachment.language} ·{" "}
+              {pendingAttachment.markdown.length.toLocaleString()} chars
+              {pendingAttachment.trimmedPages !== undefined &&
+                pendingAttachment.originalPages !== undefined &&
+                ` (first ${pendingAttachment.trimmedPages} of ${pendingAttachment.originalPages} pages)`}
+              {pendingAttachment.truncatedChars ? " (capped at 64K chars)" : ""}
+            </span>
+            {onRemoveAttachment !== undefined && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={onRemoveAttachment}
+                aria-label="Remove attached document notes"
+              >
+                Remove
+              </button>
+            )}
+          </div>
+        )}
         <ChatComposer
           sending={sending}
           prefillRequest={prefillRequest}

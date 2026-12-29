@@ -235,7 +235,7 @@ describe("LearningMap accessible node hit targets", () => {
     expect(html).toContain('<g data-map-node="true" class="ws-map-node">');
     expect(html).toContain(`<title>${longTitle}</title>`);
     expect(html).toContain(
-      `<rect role="button" tabindex="0" aria-pressed="true" aria-label="${longTitle}, checkpoint"`,
+      `<rect role="button" tabindex="0" aria-pressed="true" aria-label="${longTitle}, checkpoint [next]"`,
     );
     expect(html).toContain('stroke="var(--border-control)"');
     expect(html).not.toContain('aria-labelledby="');
@@ -305,8 +305,8 @@ describe("LearningMap accessible node hit targets", () => {
           signedIn: false,
         }),
       );
-      expect(desktopHtml).toContain("LEARNING MAP (LR)");
-      expect(desktopHtml).toContain("ws-layout-lr");
+      expect(desktopHtml).toContain("LEARNING MAP (TD)");
+      expect(desktopHtml).toContain("ws-layout-td");
     } finally {
       if (originalWindow !== undefined) {
         Object.defineProperty(globalThis, "window", originalWindow);

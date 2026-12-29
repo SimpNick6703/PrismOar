@@ -63,11 +63,27 @@ function hasOverlap(
   return false;
 }
 
-function extractSections(markdown: string): Array<{ title: string; branches: string[] }> {
-  const sections: Array<{ title: string; branches: string[] }> = [];
+function extractSummarySentence(rawLine: string): string {
+  const cleaned = rawLine
+    .replace(/^(?:\d+\.|[-*])\s+/, "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .trim();
+  if (cleaned.length < 8 || cleaned.startsWith("|") || cleaned.startsWith("#")) {
+    return "";
+  }
+  const sentenceMatch = /^([^.!?]+[.!?])/.exec(cleaned);
+  const candidate = sentenceMatch?.[1] ?? cleaned;
+  return shorten(candidate, 160);
+}
+
+function extractSections(
+  markdown: string,
+): Array<{ title: string; summary: string; branches: string[] }> {
+  const sections: Array<{ title: string; summary: string; branches: string[] }> = [];
   const lines = markdown.split(/\r?\n/);
 
-  let current: { title: string; branches: string[] } | null = null;
+  let current: { title: string; summary: string; branches: string[] } | null = null;
   let fenceChar: "`" | "~" | null = null;
   let fenceLen = 0;
 
@@ -100,17 +116,22 @@ function extractSections(markdown: string): Array<{ title: string; branches: str
     if (headingMatch !== null && headingMatch[1] !== undefined) {
       const cleanTitle = headingMatch[1].replace(/[*`?:.]+$/g, "").replace(/\*\*/g, "").trim();
       if (cleanTitle.length >= 3) {
-        current = { title: cleanTitle, branches: [] };
+        current = { title: cleanTitle, summary: "", branches: [] };
         sections.push(current);
       }
       continue;
     }
-    if (current !== null && current.branches.length < 4) {
-      const boldBullet = /^(?:\d+\.|[-*])\s+\*\*([^*]+)\*\*/.exec(line);
-      if (boldBullet !== null && boldBullet[1] !== undefined) {
-        const label = boldBullet[1].replace(/[:.,]+$/g, "").trim();
-        if (label.length >= 2 && label.length <= 28 && !current.branches.includes(label)) {
-          current.branches.push(label);
+    if (current !== null) {
+      if (current.summary.length === 0 && line.length > 0) {
+        current.summary = extractSummarySentence(line);
+      }
+      if (current.branches.length < 4) {
+        const boldBullet = /^(?:\d+\.|[-*])\s+\*\*([^*]+)\*\*/.exec(line);
+        if (boldBullet !== null && boldBullet[1] !== undefined) {
+          const label = boldBullet[1].replace(/[:.,]+$/g, "").trim();
+          if (label.length >= 2 && label.length <= 64 && !current.branches.includes(label)) {
+            current.branches.push(label);
+          }
         }
       }
     }
@@ -183,6 +204,8 @@ export function buildLearningMap(
         nodes.push({
           id: cpId,
           label: shorten(sec.title),
+          fullLabel: shorten(sec.title, 120),
+          ...(sec.summary.length > 0 ? { summary: sec.summary } : {}),
           kind: "checkpoint",
           status: "covered",
           depth: currentDepth,
@@ -224,6 +247,7 @@ export function buildLearningMap(
             nodes.push({
               id: brId,
               label: shorten(branchLabel, 22),
+              fullLabel: shorten(branchLabel, 120),
               kind: "branch",
               status: "upcoming",
               depth: branchDepth,
@@ -269,6 +293,8 @@ export function buildLearningMap(
         nodes.push({
           id: detourId,
           label: shorten(msg.text, 22),
+          fullLabel: shorten(msg.text, 120),
+          summary: shorten(msg.text, 160),
           kind: "detour",
           status: "active",
           depth: detourDepth,
@@ -314,6 +340,7 @@ export function buildLearningMap(
   updatedNodes.push({
     id: goalId,
     label: shorten(conciseTopic, 28),
+    fullLabel: shorten(conciseTopic, 120),
     kind: "goal",
     status: nodeCounter >= 4 ? "covered" : "upcoming",
     depth: goalDepth,

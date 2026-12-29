@@ -1,11 +1,11 @@
 import { type ReactElement } from "react";
 import type { DocIntelProviderId } from "../../../shared/doc-intel.js";
-import { DocIntelPanel } from "./DocIntelPanel.js";
+import { DocIntelPanel, type DocIntelAttachPayload } from "./DocIntelPanel.js";
 import { useDocIntel } from "./useDocIntel.js";
 
 export interface DocIntelLazyPanelProps {
   readonly provider: DocIntelProviderId;
-  readonly onInsertIntoChat: (markdown: string, language: string) => void;
+  readonly onInsertIntoChat: (attachment: DocIntelAttachPayload) => void;
   readonly onDismiss: () => void;
 }
 

@@ -72,7 +72,7 @@ describe("Document AI client parsers and panel", () => {
     );
     expect(html).not.toContain("<strong>Document AI");
     expect(html).toContain(
-      '<div class="ws-doc-result"><div class="ws-git-panel-head"><span class="starter-meta">Ready to insert',
+      '<div class="ws-doc-result"><div class="ws-git-panel-head"><span class="starter-meta">Ready to attach',
     );
     expect(html).toContain("hi-IN");
     expect(html).toContain("ta-IN");
@@ -80,7 +80,7 @@ describe("Document AI client parsers and panel", () => {
     expect(html).toContain("sat-IN");
     expect(html).toContain("20 MB");
     expect(html).toContain("100 MB");
-    expect(html).toContain("Insert into Chat");
+    expect(html).toContain("Attach to Chat");
     expect(html).toContain('accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"');
     expect(html).toContain(
       'aria-label="Upload PDF / Image, PDF, PNG, or JPEG for text extraction"',
@@ -149,7 +149,7 @@ describe("Document AI client parsers and panel", () => {
     expect(odiaHtml).toContain(
       '<div class="scrollable-region ws-doc-preview" tabindex="0" role="region" aria-label="Extracted document preview" lang="or-IN">',
     );
-    expect(odiaHtml).toContain("Ready to insert (1 page(s) · od-IN)");
+    expect(odiaHtml).toContain("Ready to attach (1 page(s) · od-IN");
 
     const emptyFallbackHtml = renderToStaticMarkup(
       createElement(DocIntelPanel, {

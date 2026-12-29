@@ -33,7 +33,7 @@ export function registerWorkspaceTurnRoutes(
       return csrfErr;
     }
     const threadId = c.req.param("id") ?? "";
-    const bounded = await readBoundedText(c, 64 * 1024);
+    const bounded = await readBoundedText(c, 128 * 1024);
     if (!bounded.ok) {
       return bounded.response;
     }
@@ -137,16 +137,17 @@ export function registerWorkspaceTurnRoutes(
                 userMessageId: payload.userMessageId,
                 assistantMessage: payload.assistantMessage,
                 model: payload.model,
+                finishReason: payload.finishReason,
                 usage: payload.streamUsage,
                 credentialSource: payload.credentialSource,
                 decision: payload.decision,
               });
             },
-            onError: async () => {
+            onError: async (errorMessage) => {
               emit("error", {
                 requestId,
                 responseCode: "TURN_UPSTREAM_FAILED",
-                message: "Could not generate a response.",
+                message: errorMessage ?? "Could not generate a response.",
                 retryable: true,
               });
               await persistStreamFailureLog(auth.db, {
@@ -216,18 +217,19 @@ export function registerWorkspaceTurnRoutes(
                 userMessageId: payload.userMessageId,
                 assistantMessage: payload.assistantMessage,
                 model: payload.model,
+                finishReason: payload.finishReason,
                 usage: payload.usage,
                 credentialSource: payload.credentialSource,
                 decision: payload.decision,
               },
               message: "Turn completed.",
             }),
-          onError: () =>
+          onError: (errorMessage) =>
             errorEnvelope({
               requestId,
               statusCode: 502,
               responseCode: "TURN_UPSTREAM_FAILED",
-              message: "Could not generate a response.",
+              message: errorMessage ?? "Could not generate a response.",
               retryable: true,
             }),
         });
