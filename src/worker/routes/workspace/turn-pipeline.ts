@@ -3,6 +3,7 @@ import { estimateTokens, runCompactionIfNeeded, shouldCompactOnPromptSend } from
 import { readBatchRows } from "../../d1-rows.js";
 import { setDebugInfo, type AppContext } from "../../http-utils.js";
 import { parsePromptRows, renderPromptTemplate, type ActivePromptRow } from "../../prompts.js";
+import { readRecentUncompactedMessagesFromBatch } from "../../recent-messages.js";
 import type { ChatCompletionInput, ChatCompletionResult, ChatUsage, OpenAiCompatConfig } from "../../providers/ai/openai-compat.js";
 import { classifyTurnWithPrism, type PrismTurnDecision } from "../../providers/ai/sarvam-prism.js";
 import { redactObject } from "../../security.js";
@@ -88,12 +89,6 @@ function parsePrecheckRow(value: unknown): { readonly cnt: number; readonly tota
   const rec = parseRecord(value);
   const cnt = rec ? parseFiniteNumber(rec["cnt"]) : null, total_tokens = rec ? parseFiniteNumber(rec["total_tokens"]) : null;
   return cnt !== null && total_tokens !== null ? { cnt, total_tokens } : null;
-}
-
-function parseRecentMessageRow(value: unknown): { readonly role: string; readonly content_text: string } | null {
-  const rec = parseRecord(value);
-  const role = rec ? parseString(rec["role"]) : null, content_text = rec ? parseString(rec["content_text"]) : null;
-  return role !== null && content_text !== null ? { role, content_text } : null;
 }
 
 function parseThreadTitleRow(value: unknown): { readonly title: string; readonly title_source: string } | null {
@@ -205,7 +200,7 @@ export async function executePreparedTurn<TResult>(
     const precheckTokens = precheckRows[0]?.total_tokens ?? 0;
 
     let activeCompactionSummary = p.thread.active_compaction_summary ?? "";
-    let recentMessages = readBatchRows(p.wave2Results[p.recentBatchIndex], parseRecentMessageRow);
+    let recentMessages = readRecentUncompactedMessagesFromBatch(p.wave2Results[p.recentBatchIndex]);
 
     const compactPrompt = promptMap.get("compaction.summarize") ?? null;
     if (compactPrompt !== null && precheckCount >= 4 && shouldCompactOnPromptSend(precheckTokens, p.contextLength)) {

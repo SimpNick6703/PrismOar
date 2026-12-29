@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it, vi } from "vitest";
+import { createSqliteD1Harness } from "./helpers/sqlite-d1.js";
+import { RECENT_UNCOMPACTED_MESSAGES_SQL } from "../../src/worker/recent-messages.js";
 import { fetchActivePrompts, renderPromptTemplate } from "../../src/worker/prompts.js";
 import {
   DEFAULT_TITLE_PROMPT_MD,
@@ -540,9 +542,73 @@ describe("compaction helpers", () => {
     expect(res.refreshedMessages).toEqual([{ role: "user", content_text: "Latest uncompacted turn" }]);
     expect(capturedBatch).toHaveLength(4);
     expect(capturedBatch[3]?.sql).toContain("SELECT role, content_text FROM messages");
-    expect(capturedBatch[3]?.sql).toContain("ORDER BY created_at ASC, id ASC LIMIT 40");
+    expect(capturedBatch[3]?.sql).toContain("ORDER BY created_at DESC, id DESC LIMIT 40");
     expect(standaloneSql).toHaveLength(1);
     expect(standaloneSql[0]).toContain("SELECT id, role, content_text, token_estimate, created_at");
+  });
+
+  it("refreshes the newest 40 remaining uncompacted messages in ascending chronological order after compaction", async () => {
+    const { sqlite, db } = createSqliteD1Harness();
+    try {
+      const now = 1_700_000_000_000;
+      sqlite
+        .prepare(`INSERT INTO users (id, display_name, created_at, updated_at) VALUES (?, ?, ?, ?)`)
+        .run("usr_cmp_1", "Compaction Tester", now, now);
+      sqlite
+        .prepare(
+          `INSERT INTO threads (id, user_id, title, title_source, mode, last_activity_at, expires_at, created_at)
+           VALUES (?, ?, 'Long Thread', 'manual', 'guided_chat', ?, ?, ?)`,
+        )
+        .run("thr_cmp_long", "usr_cmp_1", now, now + 86_400_000, now);
+
+      const insertMsg = sqlite.prepare(
+        `INSERT INTO messages (id, thread_id, role, content_text, token_estimate, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      for (let i = 1; i <= 100; i += 1) {
+        const padded = String(i).padStart(3, "0");
+        insertMsg.run(
+          `msg_${padded}`,
+          "thr_cmp_long",
+          i % 2 === 1 ? "user" : "assistant",
+          `Message ${i}`,
+          2_000,
+          now + i * 1_000,
+        );
+      }
+
+      const mockFetch = vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            model: "sarvam-105b",
+            choices: [{ message: { content: "Compacted summary of first 50" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+      const res = await runCompactionIfNeeded(
+        db,
+        { baseUrl: "https://api.sarvam.ai/v2", apiKey: "test-key" },
+        "sarvam-105b",
+        128_000,
+        "thr_cmp_long",
+        "Summarize:\n{{transcript_chunk}}",
+        now + 200_000,
+        mockFetch,
+        { messageCount: 100, totalTokens: 200_000, includeRefreshedMessages: true },
+      );
+
+      expect(res.compacted).toBe(true);
+      expect(res.coveredMessageCount).toBe(50);
+      expect(res.refreshedMessages).toHaveLength(40);
+      expect(res.refreshedMessages?.map((m) => m.content_text)).toEqual(
+        Array.from({ length: 40 }, (_, idx) => `Message ${61 + idx}`),
+      );
+    } finally {
+      sqlite.close();
+    }
   });
 
   it("uses idx_messages_thread_uncompacted with zero TEMP B-TREE on all uncompacted message queries", () => {
@@ -574,9 +640,7 @@ describe("compaction helpers", () => {
         { name: "precheck", sql: COMPACTION_PRECHECK_SQL, params: ["thr_1"] },
         {
           name: "recentMessages",
-          sql: `SELECT role, content_text FROM messages
-                WHERE thread_id = ?1 AND compaction_id IS NULL
-                ORDER BY created_at ASC, id ASC LIMIT 40`,
+          sql: RECENT_UNCOMPACTED_MESSAGES_SQL,
           params: ["thr_1"],
         },
         {
@@ -606,12 +670,7 @@ describe("compaction helpers", () => {
 
       // Regression check: dropping the partial index reintroduces a non-partial plan/temp sort.
       sqlite.exec("DROP INDEX idx_messages_thread_uncompacted;");
-      const droppedPlan = explain(
-        `SELECT role, content_text FROM messages
-         WHERE thread_id = ?1 AND compaction_id IS NULL
-         ORDER BY created_at ASC, id ASC LIMIT 40`,
-        ["thr_1"],
-      );
+      const droppedPlan = explain(RECENT_UNCOMPACTED_MESSAGES_SQL, ["thr_1"]);
       expect(droppedPlan).not.toContain("idx_messages_thread_uncompacted");
     } finally {
       sqlite.close();
