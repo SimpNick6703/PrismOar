@@ -76,7 +76,7 @@ describe("otlp-config shared helpers", () => {
       model: true,
       tokens: true,
       routing: true,
-      content: false,
+      content: true,
     });
     expect(DEFAULT_USER_OTLP_FIELDS).toEqual({
       model: true,
@@ -86,8 +86,8 @@ describe("otlp-config shared helpers", () => {
     });
     expect(parseOtlpExportFields(null, DEFAULT_USER_OTLP_FIELDS)).toEqual(DEFAULT_USER_OTLP_FIELDS);
     expect(
-      parseOtlpExportFields({ content: true, routing: false }, DEFAULT_PLATFORM_OTLP_FIELDS),
-    ).toEqual({ model: true, tokens: true, routing: false, content: true });
+      parseOtlpExportFields({ content: false, routing: false }, DEFAULT_PLATFORM_OTLP_FIELDS),
+    ).toEqual({ model: true, tokens: true, routing: false, content: false });
     expect(parseOtlpExportFields("{invalid", DEFAULT_PLATFORM_OTLP_FIELDS)).toEqual(
       DEFAULT_PLATFORM_OTLP_FIELDS,
     );

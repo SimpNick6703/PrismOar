@@ -385,8 +385,9 @@ export function OtlpDestinationCard({ onStatus }: OtlpDestinationCardProps): Rea
       <form className="panel-body" onSubmit={(e) => void handleSave(e)}>
         <div className="starter-meta">
           Send OpenTelemetry GenAI turn traces (model, tokens, routing, and optional secret-redacted
-          prompt/reply content) to your own HTTPS OTLP/HTTP JSON endpoint (for example, Langfuse,
-          Grafana Cloud, or Axiom). Limit: 1 destination per account.
+          prompt/reply content; never PrismOar system prompts) to your own HTTPS OTLP/HTTP JSON
+          endpoint (for example, Langfuse, Grafana Cloud, or Axiom). Limit: 1 destination per
+          account.
         </div>
         {localError !== null && (
           <div className="ws-tts-error" role="alert">
@@ -500,7 +501,10 @@ export function OtlpDestinationCard({ onStatus }: OtlpDestinationCardProps): Rea
           </label>
         ))}
 
-        <div className="starter-meta">Platform (system) OTLP privacy controls</div>
+        <div className="starter-meta">
+          Platform (system) OTLP privacy controls (defaults to full secret-redacted traces until
+          you opt out)
+        </div>
         <label className="check-row">
           <input
             type="checkbox"
