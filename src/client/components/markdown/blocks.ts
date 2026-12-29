@@ -13,7 +13,7 @@ const isOpeningFence = (trimmedLine: string): boolean => /^```[^`]*$/.test(trimm
 const isClosingFence = (trimmedLine: string): boolean => /^```\s*$/.test(trimmedLine);
 
 type DisplayMathResult =
-  | { readonly matched: false }
+  | { readonly matched: false; readonly reachedEof: boolean }
   | { readonly matched: true; readonly nextIndex: number; readonly tex: string | null };
 
 function tryParseDisplayMathBlock(
@@ -23,7 +23,7 @@ function tryParseDisplayMathBlock(
   closeDelim: "$$" | "\\]",
 ): DisplayMathResult {
   const line = (lines[startIndex] ?? "").trim();
-  if (!line.startsWith(openDelim)) return { matched: false };
+  if (!line.startsWith(openDelim)) return { matched: false, reachedEof: false };
 
   const inlineClose = line.indexOf(closeDelim, openDelim.length);
   if (inlineClose !== -1) {
@@ -31,7 +31,7 @@ function tryParseDisplayMathBlock(
       const body = line.slice(openDelim.length, -closeDelim.length).trim();
       return { matched: true, nextIndex: startIndex + 1, tex: body.length > 0 ? body : null };
     }
-    return { matched: false };
+    return { matched: false, reachedEof: false };
   }
 
   const mathLines: string[] = [];
@@ -47,13 +47,15 @@ function tryParseDisplayMathBlock(
     }
     mathLines.push(lines[m] ?? "");
   }
-  return { matched: false };
+  return { matched: false, reachedEof: true };
 }
 
 export function parseMarkdown(text: string): ParsedMarkdown {
   const lines = text.split(/\r?\n/);
   const blocks: MarkdownBlock[] = [];
   let hasMath = false;
+  let noDoubleDollarBlockClose = false;
+  let noBracketMathBlockClose = false;
   let listItems: (readonly InlineNode[])[] = [];
   let orderedItems: (readonly InlineNode[])[] = [];
 
@@ -96,8 +98,12 @@ export function parseMarkdown(text: string): ParsedMarkdown {
       continue;
     }
 
-    if (line.startsWith("$$") || line.startsWith("\\[")) {
-      const res = line.startsWith("$$")
+    if (
+      (line.startsWith("$$") && !noDoubleDollarBlockClose) ||
+      (line.startsWith("\\[") && !noBracketMathBlockClose)
+    ) {
+      const isDoubleDollar = line.startsWith("$$");
+      const res = isDoubleDollar
         ? tryParseDisplayMathBlock(lines, i, "$$", "$$")
         : tryParseDisplayMathBlock(lines, i, "\\[", "\\]");
       if (res.matched) {
@@ -108,6 +114,10 @@ export function parseMarkdown(text: string): ParsedMarkdown {
         }
         i = res.nextIndex;
         continue;
+      }
+      if (res.reachedEof) {
+        if (isDoubleDollar) noDoubleDollarBlockClose = true;
+        else noBracketMathBlockClose = true;
       }
     }
 

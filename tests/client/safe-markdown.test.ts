@@ -272,4 +272,88 @@ describe("SafeMarkdown stateful parser", () => {
     );
     expect(emptyPairTable).toContain("<td>``</td><td>next</td><td>col3</td>");
   });
+
+  it("scans thousands of unclosed $$ and \\[ lines in linear time with exact fallback output", () => {
+    const unclosedDollarDoc = `${"$$ x\n".repeat(6_400)}tail`;
+    const dollarStart = performance.now();
+    const dollarParsed = parseMarkdown(unclosedDollarDoc);
+    const dollarElapsedMs = performance.now() - dollarStart;
+
+    expect(dollarParsed.hasMath).toBe(false);
+    expect(dollarParsed.blocks).toHaveLength(6_401);
+    expect(dollarParsed.blocks[0]).toEqual({
+      kind: "paragraph",
+      children: [{ kind: "text", value: "$$ x" }],
+    });
+    expect(dollarParsed.blocks[6_400]).toEqual({
+      kind: "paragraph",
+      children: [{ kind: "text", value: "tail" }],
+    });
+    expect(dollarElapsedMs).toBeLessThan(100);
+
+    const unclosedBracketDoc = `${"\\[ x\n".repeat(6_400)}tail`;
+    const bracketStart = performance.now();
+    const bracketParsed = parseMarkdown(unclosedBracketDoc);
+    const bracketElapsedMs = performance.now() - bracketStart;
+
+    expect(bracketParsed.hasMath).toBe(false);
+    expect(bracketParsed.blocks).toHaveLength(6_401);
+    expect(bracketParsed.blocks[0]).toEqual({
+      kind: "paragraph",
+      children: [{ kind: "text", value: "\\[ x" }],
+    });
+    expect(bracketParsed.blocks[6_400]).toEqual({
+      kind: "paragraph",
+      children: [{ kind: "text", value: "tail" }],
+    });
+    expect(bracketElapsedMs).toBeLessThan(100);
+  });
+
+  it("does not suppress later display math blocks after a same-line $$...$$ miss", () => {
+    const parsed = parseMarkdown("$$a$$ and $$b$$\n$$\nx^2 + 1\n$$");
+    expect(parsed.hasMath).toBe(true);
+    expect(parsed.blocks).toHaveLength(2);
+    expect(parsed.blocks[0]?.kind).toBe("paragraph");
+    expect(parsed.blocks[1]).toEqual({ kind: "math", tex: "x^2 + 1" });
+  });
+
+  it("splits pipe lines with repeated unclosed \\(, $$, and $ in linear time with exact fallback output", () => {
+    const unclosedParenLine = `|${"\\(x ".repeat(4_000)}|`;
+    const parenStart = performance.now();
+    const parenCells = splitTableCells(unclosedParenLine);
+    const parenElapsedMs = performance.now() - parenStart;
+
+    expect(parenCells).toEqual(["\\(x ".repeat(4_000).trim()]);
+    expect(parenElapsedMs).toBeLessThan(50);
+
+    const unclosedParenDoc = `a | b\n${unclosedParenLine}`;
+    const docStart = performance.now();
+    const docParsed = parseMarkdown(unclosedParenDoc);
+    const docElapsedMs = performance.now() - docStart;
+    expect(docParsed.hasMath).toBe(false);
+    expect(docParsed.blocks).toHaveLength(2);
+    expect(docElapsedMs).toBeLessThan(50);
+
+    const unclosedDoubleDollarLine = `|${"$$".repeat(1)}${"\\$$ ".repeat(4_000)}|`;
+    const ddStart = performance.now();
+    const ddCells = splitTableCells(unclosedDoubleDollarLine);
+    const ddElapsedMs = performance.now() - ddStart;
+    expect(ddCells).toEqual([`${"$$"}${"\\$$ ".repeat(4_000)}`.trim()]);
+    expect(ddElapsedMs).toBeLessThan(50);
+
+    const unclosedSingleDollarLine = `|$a ${"\\$ ".repeat(4_000)}|`;
+    const sdStart = performance.now();
+    const sdCells = splitTableCells(unclosedSingleDollarLine);
+    const sdElapsedMs = performance.now() - sdStart;
+    expect(sdCells).toEqual([`$a ${"\\$ ".repeat(4_000)}`.trim()]);
+    expect(sdElapsedMs).toBeLessThan(50);
+  });
+
+  it("preserves single-dollar math after rejected currency and endedWithPipe across escaped pipes and backticks", () => {
+    expect(splitTableCells("| $5 and $|x|$ | next |")).toEqual(["$5 and $|x|$", "next"]);
+    expect(splitTableCells("| A \\|")).toEqual(["A |"]);
+    expect(splitTableCells("| A | `x | y`")).toEqual(["A", "`x | y`"]);
+    expect(splitTableCells("| A | `x | y` |")).toEqual(["A", "`x | y`"]);
+    expect(splitTableCells("| \\|")).toEqual(["|"]);
+  });
 });
