@@ -10,7 +10,7 @@ import {
   type AppVariables,
 } from "../../http-utils.js";
 import { createChatCompletion, streamChatCompletion } from "../../providers/ai/openai-compat.js";
-import { parseJsonRecord, runWithOptionalIdempotency } from "./ai-credentials.js";
+import { parseJsonRecord, runWithOptionalIdempotency } from "./workspace-helpers.js";
 import { executePreparedTurn, persistStreamFailureLog } from "./turn-pipeline.js";
 import { prepareTurnExecution } from "./turn-prepare.js";
 

@@ -19,7 +19,7 @@ import {
   THIRTY_DAYS_MS,
   parseOptionalJsonRecord,
   runWithOptionalIdempotency,
-} from "./ai-credentials.js";
+} from "./workspace-helpers.js";
 import { handleGetThreadDetail } from "./threads-detail.js";
 
 const MAX_STARTER_ID_LENGTH = 128;

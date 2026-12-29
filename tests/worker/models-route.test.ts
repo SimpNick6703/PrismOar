@@ -3,11 +3,12 @@ import type { ApiEnvelope } from "../../src/shared/api-envelope.js";
 import { encryptWithAad } from "../../src/worker/crypto.js";
 import type { AppEnv } from "../../src/worker/env.js";
 import worker from "../../src/worker/index.js";
+import { resolveAiCredentialsWithAllowlist } from "../../src/worker/routes/workspace/ai-credentials.js";
 import {
   clearHostedModelsCache,
   clearModelsCatalogCache,
   getCachedHostedModelIds,
-} from "../../src/worker/routes/workspace/ai-credentials.js";
+} from "../../src/worker/routes/workspace/models-cache.js";
 
 const TEST_ENCRYPTION_KEY_A = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
 const TEST_ENCRYPTION_KEY_B = "ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA=";
@@ -439,6 +440,190 @@ describe("GET /api/models credential and provisioned gating", () => {
 
     expect(res.status).toBe(503);
     expect(res.headers.get("Cache-Control")).toBe("no-store");
+    expect(mockDb.batchCalls).toHaveLength(0);
+    expect(mockDb.getRoundTripCount()).toBe(1);
+  });
+
+  it("treats whitespace-only X-Sarvam-Key as absent and falls back to saved BYOK", async () => {
+    const encrypted = await encryptWithAad("saved-byok-key", TEST_ENCRYPTION_KEY_A, "usr_1");
+    const mockDb = createMockDb({
+      savedByokRow: {
+        ciphertext: encrypted.ciphertext,
+        iv: encrypted.iv,
+        preferred_model: "prismoar-chat-v1",
+      },
+      hostedAllowedModels: ["prismoar-chat-v1"],
+    });
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify(MULTI_MODEL_UPSTREAM_PAYLOAD), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const env: AppEnv = {
+      DB: mockDb.db,
+      HOSTED_AI_BASE_URL: "https://api.example.com/v2",
+      SARVAM_API_KEY: "hosted-key",
+      CREDENTIAL_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY_A,
+    };
+
+    const resolved = await resolveAiCredentialsWithAllowlist(
+      mockDb.db,
+      env,
+      "usr_1",
+      "   \t  ",
+      Date.now(),
+    );
+    expect(resolved.creds?.source).toBe("byok_saved");
+    expect(resolved.creds?.apiKey).toBe("saved-byok-key");
+    expect(resolved.hostedAllowedModels).toBeNull();
+
+    const routeDb = createMockDb({
+      savedByokRow: {
+        ciphertext: encrypted.ciphertext,
+        iv: encrypted.iv,
+        preferred_model: "prismoar-chat-v1",
+      },
+      hostedAllowedModels: ["prismoar-chat-v1"],
+    });
+    const res = await worker.fetch(
+      new Request("https://prismoar.example.com/api/models?includeProvisioned=true", {
+        headers: {
+          Cookie: "__Host-session=valid-session-token-1234567890",
+          "X-Sarvam-Key": "   ",
+        },
+      }),
+      { ...env, DB: routeDb.db },
+    );
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as ApiEnvelope<{
+      readonly source: string;
+      readonly models: readonly { readonly id: string }[];
+    }>;
+    expect(body.data?.source).toBe("byok_saved");
+    expect(body.data?.models.map((m) => m.id)).toEqual([
+      "prismoar-chat-v1",
+      "prismoar-chat-v2",
+      "provisioned-chat",
+    ]);
+    expect(routeDb.getRoundTripCount()).toBe(2);
+    expect(routeDb.batchCalls).toHaveLength(1);
+  });
+
+  it("treats whitespace-only X-Sarvam-Key as absent and falls back to hosted credentials with allowlist", async () => {
+    const mockDb = createMockDb({ hostedAllowedModels: ["prismoar-chat-v2"] });
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => {
+      mockDb.events.push("upstream_fetch");
+      return new Response(JSON.stringify(MULTI_MODEL_UPSTREAM_PAYLOAD), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const env: AppEnv = {
+      DB: mockDb.db,
+      HOSTED_AI_BASE_URL: "https://api.example.com/v2",
+      SARVAM_API_KEY: "hosted-key",
+      CREDENTIAL_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY_A,
+    };
+
+    const resolved = await resolveAiCredentialsWithAllowlist(
+      mockDb.db,
+      env,
+      "usr_1",
+      "   ",
+      Date.now(),
+    );
+    expect(resolved.creds?.source).toBe("hosted");
+    expect(resolved.creds?.apiKey).toBe("hosted-key");
+    expect(resolved.hostedAllowedModels).toEqual(["prismoar-chat-v2"]);
+
+    const routeDb = createMockDb({ hostedAllowedModels: ["prismoar-chat-v2"] });
+    const routeFetch = vi.fn<typeof fetch>().mockImplementation(async () => {
+      routeDb.events.push("upstream_fetch");
+      return new Response(JSON.stringify(MULTI_MODEL_UPSTREAM_PAYLOAD), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", routeFetch);
+
+    const res = await worker.fetch(
+      new Request("https://prismoar.example.com/api/models", {
+        headers: {
+          Cookie: "__Host-session=valid-session-token-1234567890",
+          "X-Sarvam-Key": "   ",
+        },
+      }),
+      { ...env, DB: routeDb.db },
+    );
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as ApiEnvelope<{
+      readonly source: string;
+      readonly models: readonly { readonly id: string }[];
+    }>;
+    expect(body.data?.source).toBe("hosted");
+    expect(body.data?.models.map((m) => m.id)).toEqual(["prismoar-chat-v2"]);
+    expect(routeDb.getRoundTripCount()).toBe(2);
+    expect(routeDb.batchCalls).toHaveLength(1);
+    const fetchIndex = routeDb.events.indexOf("upstream_fetch");
+    expect(fetchIndex).toBeGreaterThan(0);
+    expect(routeDb.events.slice(fetchIndex + 1)).toEqual([]);
+  });
+
+  it("trims leading and trailing spaces from X-Sarvam-Key before upstream authentication", async () => {
+    const mockDb = createMockDb();
+    let capturedAuthHeader: string | null = null;
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (_input, init) => {
+      const headers = new Headers(init?.headers);
+      capturedAuthHeader = headers.get("Authorization");
+      return new Response(JSON.stringify(UPSTREAM_MODELS_PAYLOAD), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const env: AppEnv = {
+      DB: mockDb.db,
+      HOSTED_AI_BASE_URL: "https://api.example.com/v2",
+      SARVAM_API_KEY: "hosted-key",
+    };
+
+    const resolved = await resolveAiCredentialsWithAllowlist(
+      mockDb.db,
+      env,
+      "usr_1",
+      "  byok-session-key  ",
+      Date.now(),
+    );
+    expect(resolved.creds?.source).toBe("byok_session");
+    expect(resolved.creds?.apiKey).toBe("byok-session-key");
+    expect(resolved.hostedAllowedModels).toBeNull();
+    expect(mockDb.batchCalls).toHaveLength(0);
+
+    const res = await worker.fetch(
+      new Request("https://prismoar.example.com/api/models", {
+        headers: {
+          Cookie: "__Host-session=valid-session-token-1234567890",
+          "X-Sarvam-Key": "  byok-session-key  ",
+        },
+      }),
+      env,
+    );
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as ApiEnvelope<{
+      readonly source: string;
+      readonly models: readonly { readonly id: string }[];
+    }>;
+    expect(body.data?.source).toBe("byok_session");
+    expect(capturedAuthHeader).toBe("Bearer byok-session-key");
     expect(mockDb.batchCalls).toHaveLength(0);
     expect(mockDb.getRoundTripCount()).toBe(1);
   });

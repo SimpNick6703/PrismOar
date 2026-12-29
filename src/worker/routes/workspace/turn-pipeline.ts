@@ -8,7 +8,8 @@ import type { ChatCompletionInput, ChatCompletionResult, ChatUsage, OpenAiCompat
 import { classifyTurnWithPrism, type PrismTurnDecision } from "../../providers/ai/sarvam-prism.js";
 import { redactObject } from "../../security.js";
 import { DEFAULT_TITLE_PROMPT_MD, generateThreadTitle } from "../../titles.js";
-import { THIRTY_DAYS_MS, type ResolvedAiCreds } from "./ai-credentials.js";
+import type { ResolvedAiCreds } from "./ai-credentials.js";
+import { THIRTY_DAYS_MS } from "./workspace-helpers.js";
 import { buildSettleReservationStatements, computeActualInr, settleOrReleaseOnTurnFailure } from "./turn-credits.js";
 
 export interface PreparedTurn {

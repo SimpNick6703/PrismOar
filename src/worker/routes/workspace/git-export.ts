@@ -18,7 +18,7 @@ import {
   type AppContext,
   type AppVariables,
 } from "../../http-utils.js";
-import { TWENTY_FOUR_HOURS_MS } from "./ai-credentials.js";
+import { TWENTY_FOUR_HOURS_MS } from "./workspace-helpers.js";
 import {
   deleteArtifactsRepoBestEffort,
   provisionAndPushArtifactsRepo,

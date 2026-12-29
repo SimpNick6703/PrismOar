@@ -1,12 +1,12 @@
 import { errorEnvelope, type ApiEnvelope } from "../../../shared/api-envelope.js";
 import { fetchModels, filterChatModels } from "../../providers/ai/openai-compat.js";
 import type { AppSettingRow } from "../../settings-store.js";
+import type { ResolvedAiCreds } from "./ai-credentials.js";
 import {
   getCachedHostedModelIds,
   parseHostedAllowedModelsRows,
   setCachedHostedModelIds,
-  type ResolvedAiCreds,
-} from "./ai-credentials.js";
+} from "./models-cache.js";
 
 export function computeActualInr(totalTokens: number): number {
   const safeTokens = Number.isFinite(totalTokens) && totalTokens > 0 ? totalTokens : 0;

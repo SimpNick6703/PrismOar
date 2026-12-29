@@ -17,7 +17,7 @@ import {
   THIRTY_DAYS_MS,
   parseJsonRecord,
   runWithOptionalIdempotency,
-} from "./ai-credentials.js";
+} from "./workspace-helpers.js";
 
 const IMPORT_INSERT_CHUNK_SIZE = 16;
 
