@@ -1,7 +1,7 @@
 # PrismOar — Product and System Design
 
 **Status:** Draft  
-**Last Updated:** 2026-12-26  
+**Last Updated:** 2026-12-28  
 **Project Name:** PrismOar (`prismoar.simpnick6703.dpdns.org`)  
 **Core Focus:** Modular Skill-Learning Chat, Decision-Graph Engine, Hot-Swappable Admin Console & WAL-Synced Persistence
 
@@ -203,3 +203,49 @@ Bootstrap secrets live in [`.env.example`](../.env.example); runtime knobs (`cre
 2. **Initial Admin Bootstrap:** Set `INITIAL_ADMIN_IDENTITIES` as comma-separated `<provider>:<provider_user_id>` entries (for example, `discord:<id>`) in `.env` or Worker secrets.
 3. **Postgres Archive Sync Mode:** Toggle `postgres_sync.mode` (`disabled` | `http` | `hyperdrive`) inside the Admin Console. `hyperdrive` requires the five `POSTGRES_DB_*` connection fields bound as `env.HYPERDRIVE`; `http` uses `POSTGRES_SYNC_URL` and `POSTGRES_SYNC_AUTH_TOKEN`.
 4. **Credits & Multi-Destination OTLP:** Seeded `credits.daily_limit_inr` (`100`) and `credits.expires_at` (`2026-12-31T23:59:00+05:30`) live in `app_settings`; OTLP observability destinations (Langfuse, Grafana Cloud, Honeycomb, Axiom, or any OTLP/HTTP JSON collector) are managed in Admin Console -> Observability with write-only encrypted `Authorization` values in `encrypted_secrets` (`otlp.<id>.authorization`).
+
+---
+
+## 9. Design Guidelines & Visual Verification
+
+These guidelines are mirrored in repo-root [`AGENTS.md`](../AGENTS.md) and checked for drift by `tests/shared/docs-drift.test.ts`.
+
+### Corner Radius and Shapes
+1. Use different corner radii for components of different sizes.
+2. Adjust inner corner radii based on the outer corner radius and spacing.
+3. Do not make all buttons and tags pill-shaped.
+4. Keep the corner radius consistent for components of the same type.
+
+### Spacing and White Space
+5. Prioritize pixel spacings: `4`, `8`, `12`, `16`, `24`, `32`, `48`.
+6. Spacing within a group must be smaller than spacing between groups.
+7. Text must not sit flush against card edges.
+8. Avoid large areas of pointless white space.
+
+### Alignment and Layout
+9. Strictly align headings, body text, icons, and buttons.
+10. Standardize icon size, stroke weight, and text spacing.
+11. Use indentation to distinguish menu levels.
+12. Do not force all content into equal-sized cards.
+
+### Typography and Information Hierarchy
+13. Every section needs a clear visual focal point.
+14. Avoid bolding all text at once.
+15. Secondary text should be de-emphasized while remaining readable (WCAG AA).
+16. Highlight key numbers and align numbers consistently.
+
+### Color and Decoration
+17. Do not default to blue-purple gradients or glow effects.
+18. Do not give every icon a colored background.
+19. Reduce nested cards and redundant borders.
+20. Keep shadows soft and natural; avoid heavy shadows.
+21. Do not rely on color alone to distinguish different states.
+
+### Product Identity
+22. Avoid cookie-cutter homepage templates.
+23. Choose a design style grounded in PrismOar's engineering-blueprint purpose.
+24. Use real content; never fabricate data or features.
+25. Keep brand, typography, and interaction style consistent across dark and light themes.
+
+### Mandatory Visual Verification Before Delivery
+Before marking any UI or CSS PR complete, open a real browser and capture screenshots across desktop (`1440x900`), tablet (`768x1024`), and phone (`390x844`) in both dark and light themes. Inspect every viewport for corner radius, spacing, alignment, visual focal points, decoration, information density, color/contrast, multi-screen adaptation, and product identity. Fix any defects found and re-capture to confirm before finishing.

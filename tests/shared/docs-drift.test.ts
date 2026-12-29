@@ -120,4 +120,35 @@ describe("companion docs drift checks", () => {
       );
     }
   });
+
+  it("keeps repo-root AGENTS.md and docs/DESIGN.md synchronized on Design Guidelines and Visual Verification", () => {
+    const agentsPath = resolve(ROOT, "AGENTS.md");
+    expect(existsSync(agentsPath), "repo-root AGENTS.md must exist").toBe(true);
+
+    const agentsContent = readFileSync(agentsPath, "utf8");
+    const designContent = readFileSync(resolve(DOCS_DIR, "DESIGN.md"), "utf8");
+
+    const startMarker = "### Corner Radius and Shapes";
+    const endMarker =
+      "Fix any defects found and re-capture to confirm before finishing.";
+
+    const extractGuidelinesBlock = (content: string, label: string): string => {
+      const startIndex = content.indexOf(startMarker);
+      expect(startIndex, `${label} must include "${startMarker}"`).toBeGreaterThanOrEqual(0);
+      const endIndex = content.indexOf(endMarker, startIndex);
+      expect(endIndex, `${label} must include "${endMarker}"`).toBeGreaterThan(startIndex);
+      return content.slice(startIndex, endIndex + endMarker.length).trim();
+    };
+
+    const agentsBlock = extractGuidelinesBlock(agentsContent, "AGENTS.md");
+    const designBlock = extractGuidelinesBlock(designContent, "docs/DESIGN.md");
+
+    expect(designBlock).toBe(agentsBlock);
+    expect(agentsBlock).toContain("### Mandatory Visual Verification Before Delivery");
+    for (let index = 1; index <= 25; index += 1) {
+      expect(agentsBlock, `Guideline ${index} must be present`).toMatch(
+        new RegExp(`^${index}\\. `, "m"),
+      );
+    }
+  });
 });
