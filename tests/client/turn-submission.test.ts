@@ -32,13 +32,60 @@ interface StreamInvocation {
   readonly deferred: ReturnType<typeof createDeferred<StreamTurnResult>>;
 }
 
+interface MockFrameQueue {
+  readonly requestFrame: (cb: () => void) => number;
+  readonly cancelFrame: (id: number) => void;
+  readonly flushNext: () => boolean;
+  readonly pendingCount: () => number;
+  readonly scheduledIds: readonly number[];
+  readonly cancelledIds: readonly number[];
+}
+
+function createMockFrameQueue(): MockFrameQueue {
+  let nextId = 1;
+  const callbacks = new Map<number, () => void>();
+  const scheduledIds: number[] = [];
+  const cancelledIds: number[] = [];
+
+  return {
+    requestFrame(cb: () => void): number {
+      const id = nextId++;
+      callbacks.set(id, cb);
+      scheduledIds.push(id);
+      return id;
+    },
+    cancelFrame(id: number): void {
+      if (callbacks.delete(id)) {
+        cancelledIds.push(id);
+      }
+    },
+    flushNext(): boolean {
+      const first = callbacks.entries().next();
+      if (first.done) {
+        return false;
+      }
+      const [id, cb] = first.value;
+      callbacks.delete(id);
+      cb();
+      return true;
+    },
+    pendingCount: () => callbacks.size,
+    scheduledIds,
+    cancelledIds,
+  };
+}
+
 function createHarness(options?: {
   initialThreadId?: string | null;
   signedIn?: boolean;
+  useRaf?: boolean;
+  autoResolveOnAbort?: boolean;
   createThreadImpl?: (
     signal: AbortSignal | undefined,
   ) => Promise<ApiResult<ThreadSummary>>;
 }) {
+  const frameQueue = options?.useRaf === true ? createMockFrameQueue() : null;
+  const autoResolveOnAbort = options?.autoResolveOnAbort ?? true;
   let mounted = true;
   let signedIn = options?.signedIn ?? true;
   const activeThreadIdRef: { current: string | null } = {
@@ -132,6 +179,12 @@ function createHarness(options?: {
       clock += 10;
       return clock;
     },
+    ...(frameQueue !== null
+      ? {
+          requestFrame: frameQueue.requestFrame,
+          cancelFrame: frameQueue.cancelFrame,
+        }
+      : {}),
     apiFetchImpl: (async (_path: string, _parser: unknown, init?: RequestInit) => {
       createThreadCalls += 1;
       if (options?.createThreadImpl !== undefined) {
@@ -167,7 +220,7 @@ function createHarness(options?: {
         signal,
         deferred,
       });
-      if (signal !== undefined) {
+      if (autoResolveOnAbort && signal !== undefined) {
         if (signal.aborted) {
           deferred.resolve({ kind: "aborted", requestId: null });
         } else {
@@ -188,6 +241,7 @@ function createHarness(options?: {
 
   return {
     controller,
+    frameQueue,
     activeThreadIdRef,
     streamCalls,
     setMounted: (next: boolean) => {
@@ -509,5 +563,195 @@ describe("createTurnSubmissionController", () => {
     expect(await p1).toBe(false);
     expect(h.streamCalls.length).toBe(0);
     expect(h.getState().stateWriteCountAfterUnmount).toBe(0);
+  });
+
+  it("preserves a resubmitted turn's streaming reply and pending frame flush when the aborted turn settles later", async () => {
+    const h = createHarness({
+      initialThreadId: "thr_A",
+      useRaf: true,
+      autoResolveOnAbort: false,
+    });
+
+    const p1 = h.controller.submitMessage("First slow prompt");
+    await vi.waitFor(() => {
+      expect(h.streamCalls.length).toBe(1);
+    });
+    const firstCall = h.streamCalls[0];
+    expect(firstCall).toBeDefined();
+    if (firstCall === undefined) {
+      return;
+    }
+
+    firstCall.handlers.onStart?.({
+      requestId: "req_1",
+      threadId: "thr_A",
+      userMessageId: "srv_u1",
+      assistantMessageId: "srv_a1",
+      model: "sarvam-105b",
+    });
+    firstCall.handlers.onDelta("Stale partial ");
+    expect(h.frameQueue?.pendingCount()).toBe(1);
+
+    // Abort turn 1 and immediately resubmit on the same thread before turn 1 settles.
+    h.controller.abortThreadTurn("thr_A");
+    expect(firstCall.signal?.aborted).toBe(true);
+    expect(h.frameQueue?.pendingCount()).toBe(0);
+
+    const p2 = h.controller.submitMessage("Second fast prompt");
+    await vi.waitFor(() => {
+      expect(h.streamCalls.length).toBe(2);
+    });
+    const secondCall = h.streamCalls[1];
+    expect(secondCall).toBeDefined();
+    if (secondCall === undefined) {
+      return;
+    }
+
+    secondCall.handlers.onStart?.({
+      requestId: "req_2",
+      threadId: "thr_A",
+      userMessageId: "srv_u2",
+      assistantMessageId: "srv_a2",
+      model: "sarvam-105b",
+    });
+    secondCall.handlers.onDelta("Fresh reply chunk");
+    expect(h.frameQueue?.pendingCount()).toBe(1);
+    expect(h.getState().streamingMessageId).toBe("srv_a2");
+    expect(h.getState().streamStatusMessage).toBe("Assistant is responding");
+
+    // Turn 1 settles after turn 2 is already active with a pending animation-frame flush.
+    firstCall.deferred.resolve({ kind: "aborted", requestId: null });
+    expect(await p1).toBe(false);
+
+    // Turn 2's pending frame, streaming state, status, and lock remain completely intact.
+    expect(h.frameQueue?.pendingCount()).toBe(1);
+    expect(h.getState().streamingReply).toEqual({
+      id: "srv_a2",
+      text: "",
+      createdAtMs: expect.any(Number),
+    });
+    expect(h.getState().streamingMessageId).toBe("srv_a2");
+    expect(h.getState().streamStatusMessage).toBe("Assistant is responding");
+    expect(h.getState().sendingThreadIds.has("thr_A")).toBe(true);
+
+    // Flushing turn 2's frame renders the fresh delta text.
+    expect(h.frameQueue?.flushNext()).toBe(true);
+    expect(h.getState().streamingReply?.id).toBe("srv_a2");
+    expect(h.getState().streamingReply?.text).toBe("Fresh reply chunk");
+
+    secondCall.deferred.resolve({
+      kind: "completed",
+      requestId: "req_2",
+      data: makeDoneData({
+        assistantMessage: {
+          id: "srv_a2",
+          contentText: "Fresh reply chunk",
+          createdAt: 1_700_000_009_000,
+        },
+      }),
+    });
+    expect(await p2).toBe(true);
+    expect(h.getState().streamingReply).toBeNull();
+    expect(h.getState().streamStatusMessage).toBe("Assistant response complete");
+    expect(h.getState().sendingThreadIds.size).toBe(0);
+    expect(h.getState().messages.some((m) => m.id === "srv_a2" && m.text === "Fresh reply chunk")).toBe(true);
+  });
+
+  it("preserves a resubmitted turn when the aborted turn rejects with an exception after resubmit", async () => {
+    const h = createHarness({
+      initialThreadId: "thr_A",
+      useRaf: true,
+      autoResolveOnAbort: false,
+    });
+
+    const p1 = h.controller.submitMessage("First prompt");
+    await vi.waitFor(() => {
+      expect(h.streamCalls.length).toBe(1);
+    });
+    const firstCall = h.streamCalls[0];
+    expect(firstCall).toBeDefined();
+    if (firstCall === undefined) {
+      return;
+    }
+
+    h.controller.abortThreadTurn("thr_A");
+    const p2 = h.controller.submitMessage("Second prompt");
+    await vi.waitFor(() => {
+      expect(h.streamCalls.length).toBe(2);
+    });
+    const secondCall = h.streamCalls[1];
+    expect(secondCall).toBeDefined();
+    if (secondCall === undefined) {
+      return;
+    }
+
+    secondCall.handlers.onStart?.({
+      requestId: "req_2",
+      threadId: "thr_A",
+      userMessageId: "srv_u2",
+      assistantMessageId: "srv_a2",
+      model: "sarvam-105b",
+    });
+    secondCall.handlers.onDelta("Live second stream");
+    expect(h.frameQueue?.pendingCount()).toBe(1);
+
+    // Aborted turn 1 rejects asynchronously with an AbortError after turn 2 is streaming.
+    firstCall.deferred.reject(new DOMException("The operation was aborted.", "AbortError"));
+    expect(await p1).toBe(false);
+
+    expect(h.frameQueue?.pendingCount()).toBe(1);
+    expect(h.getState().streamingMessageId).toBe("srv_a2");
+    expect(h.getState().streamStatusMessage).toBe("Assistant is responding");
+    expect(h.getState().workspaceError).toBeNull();
+    expect(h.getState().sendingThreadIds.has("thr_A")).toBe(true);
+
+    expect(h.frameQueue?.flushNext()).toBe(true);
+    expect(h.getState().streamingReply?.text).toBe("Live second stream");
+
+    secondCall.deferred.resolve({
+      kind: "completed",
+      requestId: "req_2",
+      data: makeDoneData({
+        assistantMessage: {
+          id: "srv_a2",
+          contentText: "Live second stream",
+          createdAt: 1_700_000_010_000,
+        },
+      }),
+    });
+    expect(await p2).toBe(true);
+    expect(h.getState().sendingThreadIds.size).toBe(0);
+  });
+
+  it("surfaces workspace error and failure status when POST /api/threads rejects with a network error", async () => {
+    const h = createHarness({
+      initialThreadId: null,
+      createThreadImpl: () => Promise.reject(new TypeError("Failed to fetch")),
+    });
+
+    const result = await h.controller.submitMessage("Start offline thread");
+
+    expect(result).toBe(false);
+    expect(h.streamCalls.length).toBe(0);
+    expect(h.getState().workspaceError).toBe("Failed to fetch");
+    expect(h.getState().streamStatusMessage).toBe("Assistant response failed");
+    expect(h.getState().sendingThreadIds.size).toBe(0);
+  });
+
+  it("does not overwrite workspace error if user switched threads before POST /api/threads rejected", async () => {
+    const createDeferredResult = createDeferred<ApiResult<ThreadSummary>>();
+    const h = createHarness({
+      initialThreadId: null,
+      createThreadImpl: () => createDeferredResult.promise,
+    });
+
+    const p1 = h.controller.submitMessage("Start offline thread");
+    h.activeThreadIdRef.current = "thr_existing";
+    createDeferredResult.reject(new TypeError("Failed to fetch"));
+
+    expect(await p1).toBe(false);
+    expect(h.getState().workspaceError).toBeNull();
+    expect(h.getState().streamStatusMessage).toBeNull();
+    expect(h.getState().sendingThreadIds.size).toBe(0);
   });
 });
