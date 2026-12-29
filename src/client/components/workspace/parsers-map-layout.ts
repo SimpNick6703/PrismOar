@@ -183,30 +183,31 @@ export function computeMapLayout(
       : hasEdgeLabels
         ? 300
         : 260;
-  const laneSpan = Math.max(1, maxLane - minLane);
+  const laneSpan = Math.max(0, maxLane - minLane);
+  const midLane = (minLane + maxLane) / 2;
+
+  const canvasW =
+    orientation === "LR"
+      ? Math.max(820, (maxDepth + 1) * depthStep + 60)
+      : Math.max(320, laneSpan * laneStep + MAP_NODE_WIDTH + 100);
+  const canvasH =
+    orientation === "LR"
+      ? Math.max(260, laneSpan * laneStep + 188 + extraH)
+      : Math.max(420, (maxDepth + 1) * depthStep + 84 + extraH);
 
   for (const node of learningMap.nodes) {
     if (orientation === "LR") {
       coords.set(node.id, {
         x: 138 + node.depth * depthStep,
-        y: 96 + (node.lane - minLane) * laneStep,
+        y: canvasH / 2 + (node.lane - midLane) * laneStep,
       });
     } else {
       coords.set(node.id, {
-        x: 160 + (node.lane - minLane) * laneStep,
+        x: canvasW / 2 + (node.lane - midLane) * laneStep,
         y: 78 + node.depth * depthStep,
       });
     }
   }
-
-  const canvasW =
-    orientation === "LR"
-      ? Math.max(820, (maxDepth + 1) * depthStep + 60)
-      : Math.max(580, laneSpan * laneStep + 320);
-  const canvasH =
-    orientation === "LR"
-      ? Math.max(260, laneSpan * laneStep + 188 + extraH)
-      : Math.max(420, (maxDepth + 1) * depthStep + 84 + extraH);
 
   return { nodeCoords: coords, nodeHeights, canvasW, canvasH };
 }
