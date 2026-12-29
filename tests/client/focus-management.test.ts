@@ -441,6 +441,13 @@ describe("useAccessibleTabs and StarterNotesPanel", () => {
     expect(resolveNextTabIndex(0, "End", 3)).toBe(2);
     expect(resolveNextTabIndex(0, "Tab", 3)).toBeNull();
     expect(resolveNextTabIndex(0, "ArrowRight", 0)).toBeNull();
+
+    // AdminConsole 7-tab wrap-around navigation
+    expect(resolveNextTabIndex(0, "ArrowRight", 7)).toBe(1);
+    expect(resolveNextTabIndex(6, "ArrowRight", 7)).toBe(0);
+    expect(resolveNextTabIndex(0, "ArrowLeft", 7)).toBe(6);
+    expect(resolveNextTabIndex(3, "Home", 7)).toBe(0);
+    expect(resolveNextTabIndex(0, "End", 7)).toBe(6);
   });
 
   it("renders StarterNotesPanel as a section landmark with linked tablist and focusable tabpanel", () => {
@@ -500,7 +507,7 @@ describe("GitSnapshotPanel, ThreadSidebar, ChatPane, WorkspaceToolbar, and Admin
     expect(describedMatch).not.toBeNull();
   });
 
-  it("renders ThreadSidebar with named aside, h2 headings, and no duplicate role=status on exportStatus", () => {
+  it("renders ThreadSidebar with named section, h2 headings, and no duplicate role=status on exportStatus", () => {
     const html = renderToStaticMarkup(
       createElement(ThreadSidebar, {
         signedIn: true,
@@ -520,7 +527,8 @@ describe("GitSnapshotPanel, ThreadSidebar, ChatPane, WorkspaceToolbar, and Admin
         onSearchTranscript: async () => {},
       }),
     );
-    expect(html).toContain('<aside class="ws-col ws-sidebar" aria-label="Workspace threads">');
+    expect(html).toContain('<section class="ws-col ws-sidebar" aria-label="Workspace threads">');
+    expect(html).not.toContain("<aside");
     expect(html).toContain('<h2 class="starter-meta">THREADS</h2>');
     expect(html).toContain('<h2 class="starter-meta">SEARCH (FTS5)</h2>');
     expect(html).toContain('<span class="tile-tag">Saved prismoar-map.json</span>');

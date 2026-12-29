@@ -194,7 +194,8 @@ describe("header, footer, settings, overview, and toolbar polish", () => {
     expect(footerHtml).toContain(">Terms<");
     expect(footerHtml).toContain("health-pill");
     expect(footerHtml).not.toContain(">Board Duel<");
-    expect(appHtml).toContain('class="overview-duel-rail"');
+    expect(appHtml).toContain('<section class="overview-duel-rail" aria-label="Optional mini-game">');
+    expect(appHtml).not.toContain("<aside");
     expect(appHtml).toContain(">Board Duel<");
     expect(appHtml).not.toContain("minigame-dock");
     expect(appHtml).not.toContain("style=");
@@ -303,6 +304,7 @@ describe("header, footer, settings, overview, and toolbar polish", () => {
     expect(signedInWorkspace).not.toContain("Starter Notes &amp; Files");
     expect(signedInWorkspace).not.toContain("Hide Threads");
     expect(signedInWorkspace).not.toContain("Hide Chat");
+    expect(signedInWorkspace).not.toContain("<aside");
     expect(signedInWorkspace).not.toContain("style=");
   });
 
@@ -383,8 +385,11 @@ describe("mobile CSS stacking order, Export menu anchoring, and 24px target floo
   const mobileBlockStart = stylesCss.indexOf("@media (max-width: 640px)");
   const mobileBlock = mobileBlockStart >= 0 ? stylesCss.slice(mobileBlockStart) : "";
 
-  it("layers mobile .view-as-ribbon > .topbar > .health-error-banner > lower overlays", () => {
+  it("keeps mobile .health-error-banner in normal flow while layering .view-as-ribbon > .topbar > lower overlays and preserving scroll-padding-top", () => {
     expect(mobileBlockStart).toBeGreaterThan(-1);
+
+    const htmlRule = extractCssRuleBody(stylesCss, "html");
+    expect(htmlRule).toMatch(/scroll-padding-top\s*:\s*120px/);
 
     const viewAsRule = extractCssRuleBody(mobileBlock, ".view-as-ribbon");
     const topbarRule = extractCssRuleBody(mobileBlock, ".topbar");
@@ -392,21 +397,22 @@ describe("mobile CSS stacking order, Export menu anchoring, and 24px target floo
 
     expect(viewAsRule).toMatch(/position\s*:\s*sticky/);
     expect(viewAsRule).toMatch(/top\s*:\s*0/);
-    expect(healthBannerRule).toMatch(/position\s*:\s*sticky/);
-    expect(healthBannerRule).toMatch(/top\s*:\s*0/);
+    expect(healthBannerRule).toMatch(/position\s*:\s*static/);
+    expect(healthBannerRule).toMatch(/top\s*:\s*auto/);
+    expect(healthBannerRule).toMatch(/z-index\s*:\s*auto/);
+    expect(healthBannerRule).not.toMatch(/position\s*:\s*sticky/);
+    expect(healthBannerRule).not.toMatch(/top\s*:\s*0/);
     expect(topbarRule).toMatch(/position\s*:\s*relative/);
 
     const viewAsZ = parseZIndex(viewAsRule);
     const topbarZ = parseZIndex(topbarRule);
-    const healthBannerZ = parseZIndex(healthBannerRule);
     const exportMenuZ = parseZIndex(extractCssRuleBody(stylesCss, ".ws-export-menu-panel"));
     const duelRailZ = parseZIndex(extractCssRuleBody(stylesCss, ".overview-duel-rail"));
     const footerZ = parseZIndex(extractCssRuleBody(stylesCss, ".footer"));
 
     expect(topbarZ).toBe(40);
     expect(viewAsZ).toBeGreaterThan(topbarZ);
-    expect(healthBannerZ).toBeLessThan(topbarZ);
-    expect(healthBannerZ).toBeGreaterThan(exportMenuZ);
+    expect(topbarZ).toBeGreaterThan(exportMenuZ);
     expect(exportMenuZ).toBeGreaterThan(duelRailZ);
     expect(duelRailZ).toBeGreaterThan(footerZ);
   });

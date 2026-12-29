@@ -24,7 +24,7 @@ export function CircuitMiniGamePanel({
   onHide,
 }: CircuitMiniGamePanelProps): ReactElement | null {
   const [state, setState] = useState(() => createInitialDuel());
-  const dockRef = useRef<HTMLElement | null>(null);
+  const dockRef = useRef<HTMLDivElement | null>(null);
   const hideButtonRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
@@ -74,8 +74,9 @@ export function CircuitMiniGamePanel({
             : "No adjacent empty cells for that marker.";
 
   return (
-    <aside
+    <div
       ref={dockRef}
+      role="group"
       id="board-duel-panel"
       className="minigame-popover"
       aria-label="Adjacent Alignment Duel vs AI"
@@ -143,6 +144,6 @@ export function CircuitMiniGamePanel({
           </button>
         </div>
       </div>
-    </aside>
+    </div>
   );
 }
