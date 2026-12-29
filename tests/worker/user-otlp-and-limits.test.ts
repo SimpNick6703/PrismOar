@@ -198,7 +198,7 @@ describe("user OTLP destination CRUD and tenant isolation", () => {
     expect(del2.status).toBe(404);
   });
 
-  it("emits live redacted turn spans only to platform destinations + turn owner", async () => {
+  it("emits GenAI metadata to platform (no content by default) and full redacted content to user destination, honoring opt-out", async () => {
     const { sqlite, db } = createSqliteD1Harness();
     const now = Date.now();
     const adminEnc = await encryptWithAad("Bearer admin-key", ENC_KEY, "otlp.adm_1.authorization");
@@ -250,12 +250,10 @@ describe("user OTLP destination CRUD and tenant isolation", () => {
         now,
       );
 
-    const calledUrls: string[] = [];
+    const payloadsByUrl = new Map<string, string>();
     const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      calledUrls.push(url);
-      const bodyStr = String(init?.body ?? "");
-      expect(bodyStr).not.toContain("secret prompt");
+      payloadsByUrl.set(url, String(init?.body ?? ""));
       return new Response("ok", { status: 200 });
     });
 
@@ -275,14 +273,163 @@ describe("user OTLP destination CRUD and tenant isolation", () => {
         promptTokens: 100,
         completionTokens: 200,
         totalTokens: 300,
+        prismRoute: "diagnose",
+        prismConfidence: 0.85,
+        userMessage: "Explain OTLP with Bearer secret_should_redact",
+        assistantMessage: "An OTLP span tracks one operation.",
       },
       fetchMock,
     );
 
-    expect(calledUrls.sort()).toEqual([
+    expect([...payloadsByUrl.keys()].sort()).toEqual([
       "https://admin-otlp.example.com/v1/traces",
       "https://alice-otlp.example.com/v1/traces",
     ]);
+
+    const adminBody = payloadsByUrl.get("https://admin-otlp.example.com/v1/traces") ?? "";
+    expect(adminBody).toContain("gen_ai.request.model");
+    expect(adminBody).toContain("gen_ai.operation.name");
+    expect(adminBody).toContain("langfuse.observation.type");
+    expect(adminBody).toContain("session.id");
+    expect(adminBody).toContain("user.id");
+    expect(adminBody).not.toContain("Explain OTLP");
+    expect(adminBody).not.toContain("An OTLP span tracks");
+
+    const aliceBody = payloadsByUrl.get("https://alice-otlp.example.com/v1/traces") ?? "";
+    expect(aliceBody).toContain("gen_ai.request.model");
+    expect(aliceBody).toContain("gen_ai.input.messages");
+    expect(aliceBody).toContain("gen_ai.output.messages");
+    expect(aliceBody).toContain("langfuse.observation.input");
+    expect(aliceBody).toContain("langfuse.observation.output");
+    expect(aliceBody).toContain("Explain OTLP");
+    expect(aliceBody).toContain("An OTLP span tracks one operation.");
+    expect(aliceBody).not.toContain("secret_should_redact");
+
+    // Platform opt-out suppresses admin destination while keeping Alice's custom export.
+    sqlite
+      .prepare(
+        `INSERT INTO user_otlp_preferences (user_id, platform_otlp_opt_out, platform_fields_json, user_fields_json, updated_at)
+         VALUES ('usr_alice', 1, '{"model":true,"tokens":true,"routing":true,"content":false}', '{"model":true,"tokens":false,"routing":false,"content":false}', ?)`,
+      )
+      .run(now);
+    payloadsByUrl.clear();
+
+    await emitTurnTrace(
+      db,
+      { DB: db, CREDENTIAL_ENCRYPTION_KEY: ENC_KEY },
+      {
+        requestId: "req-trace-2",
+        userId: "usr_alice",
+        threadId: "thr_1",
+        model: "glm5.3",
+        credentialSource: "hosted",
+        finishReason: "stop",
+        status: "ok",
+        startedAtMs: now - 500,
+        endedAtMs: now,
+        promptTokens: 50,
+        completionTokens: 60,
+        totalTokens: 110,
+        prismRoute: "guided_chat",
+        prismConfidence: 0.72,
+        userMessage: "Private question",
+        assistantMessage: "Private answer",
+      },
+      fetchMock,
+    );
+
+    expect([...payloadsByUrl.keys()]).toEqual(["https://alice-otlp.example.com/v1/traces"]);
+    const filteredAliceBody = payloadsByUrl.get("https://alice-otlp.example.com/v1/traces") ?? "";
+    expect(filteredAliceBody).toContain("gen_ai.request.model");
+    expect(filteredAliceBody).not.toContain("gen_ai.usage.input_tokens");
+    expect(filteredAliceBody).not.toContain("prismoar.prism.route");
+    expect(filteredAliceBody).not.toContain("Private question");
+  });
+
+  it("auto-prefixes Basic for bare Langfuse keys and supports standalone /api/me/observability/preferences", async () => {
+    const { sqlite, db } = createSqliteD1Harness();
+    sqlite.exec(SEED_SQL);
+    const alice = await makeUser(sqlite, "usr_alice2", "session_token_alice2_12345", "csrf_token_alice2_12345");
+    const env: AppEnv = { DB: db, APP_ORIGIN: BASE_URL, CREDENTIAL_ENCRYPTION_KEY: ENC_KEY };
+
+    // Opt out of platform OTLP even without a custom destination configured.
+    const prefRes = await worker.fetch(
+      new Request(`${BASE_URL}/api/me/observability/preferences`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: BASE_URL,
+          Cookie: alice.cookie,
+          "X-CSRF-Token": alice.csrf,
+        },
+        body: JSON.stringify({
+          platformOptOut: true,
+          platformFields: { model: true, tokens: false, routing: false, content: false },
+          userFields: { model: true, tokens: true, routing: true, content: true },
+        }),
+      }),
+      env,
+      makeCtx().ctx,
+    );
+    expect(prefRes.status).toBe(200);
+    const prefBody = (await prefRes.json()) as {
+      data: {
+        platformOptOut: boolean;
+        platformFields: { tokens: boolean };
+        userFields: { content: boolean };
+      };
+    };
+    expect(prefBody.data.platformOptOut).toBe(true);
+    expect(prefBody.data.platformFields.tokens).toBe(false);
+    expect(prefBody.data.userFields.content).toBe(true);
+
+    // Save bare Langfuse key -> auto-prefixed with "Basic ".
+    const putRes = await worker.fetch(
+      new Request(`${BASE_URL}/api/me/observability/destination`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: BASE_URL,
+          Cookie: alice.cookie,
+          "X-CSRF-Token": alice.csrf,
+        },
+        body: JSON.stringify({
+          name: "Alice Langfuse",
+          endpointUrl: "https://hipaa.cloud.langfuse.com/api/public/otel/v1/traces",
+          authHeaderName: "Authorization",
+          authorization: "cGstbGYtMTIzOnNrLWxmLTQ1Ng==",
+          enabled: true,
+        }),
+      }),
+      env,
+      makeCtx().ctx,
+    );
+    expect(putRes.status).toBe(200);
+    const putBody = (await putRes.json()) as { data: { authSchemeNormalized?: boolean } };
+    expect(putBody.data.authSchemeNormalized).toBe(true);
+
+    let sentAuth = "";
+    let sentBody = "";
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const headers = new Headers(init?.headers);
+      sentAuth = headers.get("Authorization") ?? "";
+      sentBody = String(init?.body ?? "");
+      return new Response("ok", { status: 200 });
+    });
+
+    const testRes = await worker.fetch(
+      new Request(`${BASE_URL}/api/me/observability/destination/test`, {
+        method: "POST",
+        headers: { Origin: BASE_URL, Cookie: alice.cookie, "X-CSRF-Token": alice.csrf },
+      }),
+      env,
+      makeCtx().ctx,
+    );
+    expect(testRes.status).toBe(200);
+    expect(sentAuth).toBe("Basic cGstbGYtMTIzOnNrLWxmLTQ1Ng==");
+    expect(sentBody).toContain("prismoar.probe");
+    expect(sentBody).toContain("prismoar.test");
+    fetchSpy.mockRestore();
   });
 });
 

@@ -30,9 +30,14 @@ function createSqliteD1(): InlineSqliteD1 {
     resolve(process.cwd(), "migrations/0007_user_otlp_destinations.sql"),
     "utf8",
   );
+  const userOtlpPrefsSql = readFileSync(
+    resolve(process.cwd(), "migrations/0008_user_otlp_preferences.sql"),
+    "utf8",
+  );
   sqlite.exec(initSql);
   sqlite.exec(seedSql);
   sqlite.exec(userOtlpSql);
+  sqlite.exec(userOtlpPrefsSql);
 
   const makeStmt = (sql: string, bound: readonly SQLInputValue[] = []): D1PreparedStatement => {
     const stmt: D1PreparedStatement = {

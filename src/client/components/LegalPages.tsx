@@ -53,9 +53,11 @@ export function LegalPages({ kind }: LegalPageProps): ReactElement {
           </li>
           <li>
             Users may optionally configure one personal HTTPS OTLP observability destination in
-            Settings. When enabled, redacted turn-level metadata spans (no prompt or reply text)
-            are exported to that endpoint; any authorization header is stored write-only with
-            AES-256-GCM encryption in D1.
+            Settings, opt out of platform (system) OTLP tracing, and select which fields are
+            exported per scope (model/latency, tokens/cost, routing, and prompt/reply content).
+            Platform destinations omit prompt and reply text by default; personal destinations send
+            all fields including secret-redacted prompt and reply text by default. Any authorization
+            header is stored write-only with AES-256-GCM encryption in D1.
           </li>
           <li>
             Bulbul TTS speech synthesis (POST /api/tts) forwards up to 2,000 characters of

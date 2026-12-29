@@ -207,8 +207,10 @@ function scheduleTurnTrace(p: PreparedTurn, params: {
   readonly promptTokens: number;
   readonly completionTokens: number;
   readonly totalTokens: number;
+  readonly estimatedCostInr?: number | undefined;
   readonly prismRoute?: string | undefined;
   readonly prismConfidence?: number | undefined;
+  readonly assistantMessage?: string | undefined;
 }): void {
   const prefetchedRows =
     p.otlpBatchIndex !== undefined && p.otlpBatchIndex >= 0
@@ -233,8 +235,12 @@ function scheduleTurnTrace(p: PreparedTurn, params: {
       promptTokens: params.promptTokens,
       completionTokens: params.completionTokens,
       totalTokens: params.totalTokens,
+      ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
+      ...(params.estimatedCostInr !== undefined ? { estimatedCostInr: params.estimatedCostInr } : {}),
       ...(params.prismRoute !== undefined ? { prismRoute: params.prismRoute } : {}),
       ...(params.prismConfidence !== undefined ? { prismConfidence: params.prismConfidence } : {}),
+      userMessage: p.messageText,
+      ...(params.assistantMessage !== undefined ? { assistantMessage: params.assistantMessage } : {}),
     },
     fetch,
     prefetchedRows,
@@ -421,15 +427,15 @@ export async function executePreparedTurn<TResult>(
       batchStmts.push(p.db.prepare(`SELECT title, title_source FROM threads WHERE id = ?1 LIMIT 1`).bind(p.threadId));
     }
 
+    const estimatedCostInr = computeActualInr(estTotalTokens + auxiliaryTokensUsed);
     if (p.reservationId !== null) {
-      const actualInr = computeActualInr(estTotalTokens + auxiliaryTokensUsed);
       batchStmts.push(
         ...buildSettleReservationStatements(p.db, {
           userId: p.userId,
           usageDate: p.usageDate,
           reservationId: p.reservationId,
           estimatedInr: p.estimatedInr,
-          actualInr,
+          actualInr: estimatedCostInr,
           nowMs: endNow,
         }),
       );
@@ -455,9 +461,11 @@ export async function executePreparedTurn<TResult>(
       promptTokens: clampNonNegativeTokens(completion.usage.promptTokens),
       completionTokens: estCompletionTokens,
       totalTokens: estTotalTokens,
+      estimatedCostInr,
       ...(decision !== null
         ? { prismRoute: decision.route, prismConfidence: decision.confidence }
         : {}),
+      assistantMessage: completion.content,
     });
 
     return await adapter.onComplete({
