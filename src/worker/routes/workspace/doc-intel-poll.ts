@@ -3,6 +3,7 @@ import { isValidDocIntelJobId } from "../../../shared/doc-intel.js";
 import { parseRecord, parseString } from "../../../shared/runtime-guards.js";
 import { readBatchRows } from "../../d1-rows.js";
 import { jsonResponse, requireSession, type AppContext } from "../../http-utils.js";
+import { ResponseSizeLimitError } from "../../outbound-fetch.js";
 import { pollAzureDocJob } from "../../providers/doc-intel/azure.js";
 import {
   DEFAULT_SARVAM_DOC_AI_BASE_URL,
@@ -252,6 +253,19 @@ export async function handlePollDocIntelJob(c: AppContext): Promise<Response> {
     );
   } catch (err: unknown) {
     recordDocIntelUpstreamDebug(c, "doc_intel_poll", provider, err);
+    if (err instanceof ResponseSizeLimitError) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 502,
+          responseCode: "DOC_INTEL_RESULT_TOO_LARGE",
+          message:
+            "Extracted document result exceeds the 2 MiB processing limit. Split the document into smaller files or fewer pages and try again.",
+          retryable: false,
+        }),
+      );
+    }
     return jsonResponse<null>(
       requestId,
       errorEnvelope({

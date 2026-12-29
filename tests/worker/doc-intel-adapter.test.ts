@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { DOC_INTEL_LIMITS } from "../../src/shared/doc-intel.js";
+import { ResponseSizeLimitError } from "../../src/worker/outbound-fetch.js";
 import {
   pollAzureDocJob,
   submitAzureDocJob,
@@ -195,6 +197,142 @@ describe("Sarvam Document AI adapter", () => {
     expect(polled.status).toBe("succeeded");
     expect(polled.extractedMarkdown).toBe("नमस्ते");
   });
+
+  it("rejects Sarvam /results responses above 2 MiB (Content-Length and chunked) with ResponseSizeLimitError and cancels streams early", async () => {
+    const TWO_MIB = 2 * 1024 * 1024;
+    let headerCanceled = false;
+    const headerStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("{}"));
+      },
+      cancel() {
+        headerCanceled = true;
+      },
+    });
+
+    const headerOverflowFetch = vi.fn<typeof fetch>(async (url) => {
+      if (String(url).endsWith("/status")) {
+        return new Response(
+          JSON.stringify({ job_id: "job_2mib_hdr", status: "completed", usage: { pages_total: 4 } }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(headerStream, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": String(TWO_MIB + 1),
+        },
+      });
+    });
+
+    await expect(
+      pollSarvamDocJob({ apiKey: "sk_sarvam_test_123456" }, "job_2mib_hdr", headerOverflowFetch),
+    ).rejects.toBeInstanceOf(ResponseSizeLimitError);
+    expect(headerCanceled).toBe(true);
+
+    let chunkedCanceled = false;
+    let chunksEmitted = 0;
+    const chunkSize = 512 * 1024;
+    const chunkedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksEmitted += 1;
+        if (chunksEmitted > 10) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(new Uint8Array(chunkSize).fill(65));
+      },
+      cancel() {
+        chunkedCanceled = true;
+      },
+    });
+
+    const chunkedOverflowFetch = vi.fn<typeof fetch>(async (url) => {
+      if (String(url).endsWith("/status")) {
+        return new Response(
+          JSON.stringify({ job_id: "job_2mib_chk", status: "completed", usage: { pages_total: 4 } }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(chunkedStream, {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    await expect(
+      pollSarvamDocJob({ apiKey: "sk_sarvam_test_123456" }, "job_2mib_chk", chunkedOverflowFetch),
+    ).rejects.toBeInstanceOf(ResponseSizeLimitError);
+    expect(chunkedCanceled).toBe(true);
+    expect(chunksEmitted).toBeLessThan(10);
+  });
+
+  it("stops extracting Sarvam page blocks once output exceeds maxExtractedChars while preserving accurate pageCount", () => {
+    let skippedPagesRead = 0;
+    const makeLazyPage = (pageNumber: number): Record<string, unknown> => {
+      const page: Record<string, unknown> = { page_number: pageNumber };
+      Object.defineProperty(page, "blocks", {
+        enumerable: true,
+        get(): unknown[] {
+          skippedPagesRead += 1;
+          return [{ reading_order: 1, layout_tag: "paragraph", text: `Page ${pageNumber}` }];
+        },
+      });
+      return page;
+    };
+
+    const page1Text = "A".repeat(40_000);
+    const page2Text = "B".repeat(30_000);
+    const formatted = formatSarvamResultsMarkdown({
+      documents: [
+        {
+          pages: [
+            {
+              page_number: 1,
+              blocks: [{ reading_order: 1, layout_tag: "paragraph", text: page1Text }],
+            },
+            {
+              page_number: 2,
+              blocks: [{ reading_order: 1, layout_tag: "paragraph", text: page2Text }],
+            },
+            makeLazyPage(3),
+            makeLazyPage(4),
+            makeLazyPage(5),
+          ],
+        },
+      ],
+    });
+
+    expect(formatted.truncated).toBe(true);
+    expect(formatted.markdown.length).toBeLessThanOrEqual(DOC_INTEL_LIMITS.maxExtractedChars);
+    expect(formatted.pageCount).toBe(5);
+    expect(skippedPagesRead).toBe(0);
+
+    // Also verify early-stop on root.pages fallback payloads
+    let rootSkippedRead = 0;
+    const lazyRootPage: Record<string, unknown> = { page_number: 3 };
+    Object.defineProperty(lazyRootPage, "blocks", {
+      enumerable: true,
+      get(): unknown[] {
+        rootSkippedRead += 1;
+        return [{ reading_order: 1, layout_tag: "paragraph", text: "Unreached" }];
+      },
+    });
+
+    const rootFormatted = formatSarvamResultsMarkdown({
+      pages: [
+        { page_number: 1, blocks: [{ reading_order: 1, layout_tag: "paragraph", text: page1Text }] },
+        { page_number: 2, blocks: [{ reading_order: 1, layout_tag: "paragraph", text: page2Text }] },
+        lazyRootPage,
+      ],
+    });
+
+    expect(rootFormatted.truncated).toBe(true);
+    expect(rootFormatted.markdown.length).toBeLessThanOrEqual(DOC_INTEL_LIMITS.maxExtractedChars);
+    expect(rootFormatted.pageCount).toBe(3);
+    expect(rootSkippedRead).toBe(0);
+  });
 });
 
 describe("Azure Document Intelligence adapter", () => {
@@ -310,5 +448,77 @@ describe("Azure Document Intelligence adapter", () => {
       pageCount: 1,
       truncated: false,
     });
+  });
+
+  it("rejects Azure poll responses above 2 MiB (Content-Length and chunked) with ResponseSizeLimitError and cancels streams early", async () => {
+    const TWO_MIB = 2 * 1024 * 1024;
+    let headerCanceled = false;
+    const headerStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("{}"));
+      },
+      cancel() {
+        headerCanceled = true;
+      },
+    });
+
+    const headerOverflowFetch = vi.fn<typeof fetch>(async () =>
+      new Response(headerStream, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": String(TWO_MIB + 1),
+        },
+      }),
+    );
+
+    await expect(
+      pollAzureDocJob(
+        {
+          endpoint: "https://contoso.cognitiveservices.azure.com",
+          apiKey: "azure_secret_key_123",
+        },
+        "res_2mib_hdr1",
+        headerOverflowFetch,
+      ),
+    ).rejects.toBeInstanceOf(ResponseSizeLimitError);
+    expect(headerCanceled).toBe(true);
+
+    let chunkedCanceled = false;
+    let chunksEmitted = 0;
+    const chunkSize = 512 * 1024;
+    const chunkedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksEmitted += 1;
+        if (chunksEmitted > 10) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(new Uint8Array(chunkSize).fill(66));
+      },
+      cancel() {
+        chunkedCanceled = true;
+      },
+    });
+
+    const chunkedOverflowFetch = vi.fn<typeof fetch>(async () =>
+      new Response(chunkedStream, {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    await expect(
+      pollAzureDocJob(
+        {
+          endpoint: "https://contoso.cognitiveservices.azure.com",
+          apiKey: "azure_secret_key_123",
+        },
+        "res_2mib_chk1",
+        chunkedOverflowFetch,
+      ),
+    ).rejects.toBeInstanceOf(ResponseSizeLimitError);
+    expect(chunkedCanceled).toBe(true);
+    expect(chunksEmitted).toBeLessThan(10);
   });
 });

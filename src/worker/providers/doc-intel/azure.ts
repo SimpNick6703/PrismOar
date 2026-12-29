@@ -11,7 +11,7 @@ import {
 const AZURE_API_VERSION = "2024-11-30";
 const SUBMIT_TIMEOUT_MS = 30_000;
 const POLL_TIMEOUT_MS = 15_000;
-const MAX_AZURE_POLL_RESPONSE_BYTES = 8 * 1024 * 1024;
+const MAX_AZURE_POLL_RESPONSE_BYTES = 2 * 1024 * 1024;
 const RESULT_ID_RE = /\/analyzeResults\/([A-Za-z0-9_-]{8,128})(?:\?|$)/;
 
 export interface AzureDocIntelConfig {
