@@ -221,7 +221,7 @@ export function ThreadSidebar({
   }
 
   return (
-    <aside className="ws-col ws-sidebar" aria-label="Workspace threads">
+    <section className="ws-col ws-sidebar" aria-label="Workspace threads">
       <div className="panel">
         <div className="panel-body">
           <div className="ws-pane-head-row">
@@ -417,6 +417,6 @@ export function ThreadSidebar({
           {exportStatus !== null && <span className="tile-tag">{exportStatus}</span>}
         </div>
       </div>
-    </aside>
+    </section>
   );
 }

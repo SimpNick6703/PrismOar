@@ -190,9 +190,9 @@ export function App(): ReactElement {
               onOpenStarter={launch.handleOpenStarter}
               onSignInClick={session.handleExternalSignInClick}
             />
-            <aside className="overview-duel-rail" aria-label="Optional mini-game">
+            <section className="overview-duel-rail" aria-label="Optional mini-game">
               <CircuitMiniGame defaultOpenOnDesktop />
-            </aside>
+            </section>
           </div>
         )}
         {route !== "overview" && (

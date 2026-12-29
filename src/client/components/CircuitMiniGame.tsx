@@ -43,7 +43,12 @@ class MiniGameErrorBoundary extends Component<
   public override render(): ReactNode {
     if (this.state.hasError) {
       return (
-        <aside id="board-duel-panel" className="minigame-popover" aria-label="Board Duel unavailable">
+        <div
+          role="group"
+          id="board-duel-panel"
+          className="minigame-popover"
+          aria-label="Board Duel unavailable"
+        >
           <div className="minigame-card">
             <div className="tile-head">
               <span className="tile-tag">vs ai</span>
@@ -62,7 +67,7 @@ class MiniGameErrorBoundary extends Component<
               <LiveAnnouncer tone="assertive" message="Could not load Board Duel. Please retry." />
             </p>
           </div>
-        </aside>
+        </div>
       );
     }
     return this.props.children;
@@ -159,7 +164,8 @@ export function CircuitMiniGame({
           <Suspense
             fallback={
               open ? (
-                <aside
+                <div
+                  role="group"
                   id="board-duel-panel"
                   className="minigame-popover"
                   aria-label="Loading Board Duel"
@@ -169,7 +175,7 @@ export function CircuitMiniGame({
                       Loading Board Duel...
                     </p>
                   </div>
-                </aside>
+                </div>
               ) : null
             }
           >
