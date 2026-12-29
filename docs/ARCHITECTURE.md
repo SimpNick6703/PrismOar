@@ -456,23 +456,21 @@ sequenceDiagram
 ```
 
 ### 4.3 Route Surface (`/api/*`, `/auth/*` Only)
-* **Public:** `GET /api/health`, `GET /auth/providers` *(lists enabled OAuth providers dynamically for login UI)*
-* **Auth (Parameterized, Plug-and-Play — Discord & GitHub Built-In):** `GET /auth/:provider/login`, `GET /auth/:provider/link` *(Auth + CSRF; attaches to existing `users.id`)*, `GET /auth/:provider/callback` *(handles both `login` and `link`; never auto-links by email)*, `POST /auth/logout`
+* **Public:** `GET /api/health` *(also accepts `HEAD`; returns `405` for other methods)*, `GET /auth/providers` *(lists enabled OAuth providers dynamically for login UI)*. Static/SEO paths (`/`, `/privacy`, `/terms`, `/llms.md`, `/robots.txt`, `/sitemap.xml`, `/starters/*.json`) are served via Cloudflare Static Assets / SPA fallback rather than Worker Hono routes.
+* **Auth (Parameterized, Plug-and-Play — Discord & GitHub Built-In):** `GET /auth/:provider/login`, `GET /auth/:provider/callback` *(never auto-links by email)*, `POST /auth/logout`
 * **User (`effectiveRole` = `user` or `admin`):**
-  * `GET /api/me` *(includes `features.userAuditLogEnabled` and `preferences.docIntelProvider`)*, `GET /api/me/identities`, `DELETE /api/me/identities/:provider` *(blocks last-identity & last-admin unlink)*, `GET /api/me/audit-logs` *(gated by `audit.user_log_enabled`; strictly `scope = 'user' AND actor_user_id = session.user_id`)*, `POST/DELETE /api/settings/sarvam`, `GET/PATCH /api/me/preferences` *(moderation opt-out, `doc_intel_provider`)*, `GET /api/models`
-  * `GET /api/suggestions`, `GET/POST /api/threads`, `GET/PATCH/DELETE /api/threads/:id`
-  * `POST /api/threads/:id/turn`, `GET /api/threads/:id/transcript/search?q=...`, `POST /api/tts`
-  * `POST /api/threads/import-json`, `POST /api/threads/:id/export-git/prepare`, `PATCH /api/threads/:id/export-git/head`, `GET /api/artifacts/*`
+  * `GET /api/me` *(includes `features.userAuditLogEnabled` and `preferences.docIntelProvider`)*, `GET /api/me/credits`, `GET/PATCH /api/me/preferences` *(moderation opt-out, `doc_intel_provider`)*, `GET /api/me/identities`, `DELETE /api/me/identities/:provider` *(blocks last-identity & last-admin unlink)*, `GET /api/me/audit-logs` *(gated by `audit.user_log_enabled`; strictly `scope = 'user' AND actor_user_id = session.user_id`)*
+  * `POST/DELETE /api/settings/sarvam`, `GET /api/models`
+  * `GET/POST /api/threads`, `GET/PATCH/DELETE /api/threads/:id`, `POST /api/threads/:id/turn`, `GET /api/threads/:id/transcript/search?q=...`
+  * `POST /api/tts`, `POST /api/doc-intel/jobs`, `GET /api/doc-intel/jobs/:jobId`
+  * `POST /api/threads/import-json`, `POST /api/threads/:id/export-git/prepare`, `PATCH /api/threads/:id/export-git/head`
 * **Admin (`effectiveRole === 'admin'`):**
-  * `GET /api/admin/modules` *(registered modules + `ConfigFieldSchema[]` driving dynamic settings UI)*, `GET /api/admin/modules/health`
-  * `GET/POST/PUT/DELETE /api/admin/oauth-providers` *(plug in / toggle any OAuth2/OIDC provider via callback URI + URLs; secrets stored in `encrypted_secrets`)*
-  * `GET/POST /api/admin/prompts`, `GET/DELETE /api/admin/prompts/:slug`, `GET/POST /api/admin/prompts/:slug/versions`, `POST /api/admin/prompts/:slug/publish/:version`
-  * `GET /api/admin/settings`, `PATCH /api/admin/settings/:key`, `PUT/DELETE /api/admin/secrets/:key` *(write-only; returns `last4` metadata only)*
-  * `GET/POST/DELETE /api/admin/admins` *(manages `(provider, provider_user_id)`; prevents removing last admin)*
-  * `GET /api/admin/debug/:requestId`, `GET /api/admin/debug?responseCode=...&limit=...`
+  * `GET /api/admin/prompts`, `GET /api/admin/prompts/:slug`, `POST /api/admin/prompts/:slug/versions`
+  * `GET /api/admin/settings`, `PATCH /api/admin/settings/:key`, `GET /api/admin/secrets`, `PUT/DELETE /api/admin/secrets/:key` *(write-only; returns `last4` metadata only)*
+  * `GET/POST /api/admin/admins`, `DELETE /api/admin/admins/:provider/:providerUserId` *(manages `(provider, provider_user_id)`; prevents removing last admin)*
+  * `GET /api/admin/debug/:requestId`
   * `GET /api/admin/audit-logs?scope=admin|user&actorUserId=&resourceType=&action=&requestId=&cursor=&limit=` *(returns all admins' CUD actions and optional user-scope filter)*
-  * `GET/POST /api/admin/observability/destinations`, `PATCH/DELETE /api/admin/observability/destinations/:id`, `POST /api/admin/observability/destinations/:id/test` *(multi-destination OTLP CRUD; `Authorization` is strictly write-only — returns `hasAuth` boolean only, never header contents)*
-  * `GET /api/admin/sync/status`, `POST /api/admin/sync/trigger`, `POST /api/admin/jobs/:jobId/run`
+  * `GET/POST /api/admin/observability/destinations`, `POST /api/admin/observability/destinations/:id/test`, `DELETE /api/admin/observability/destinations/:id` *(multi-destination OTLP management; `Authorization` is strictly write-only — returns `hasAuth` boolean only, never header contents)*
   * `POST /api/admin/view-as` *(sets `preview_role = 'user'`)*
 * **Admin Exit (`actualRole === 'admin'`):**
   * `POST /api/admin/view-as/exit` *(clears `preview_role`)*
@@ -569,7 +567,7 @@ Workers Free enforces a **50-subrequest limit per invocation** (and 128 MB isola
 | **`POST /api/threads/:id/turn`** | `<= 14` (typical `4–8`) | 1 moderation + 0–1 compaction + 1 Prism + 1 chat (+ max 1 bounded `search_compacted_transcript` hop) + up to `3` batched OTLP `waitUntil` POSTs (default cap) + max 1 transient retry. |
 | **`POST /api/threads` (+ title)** | `<= 5` | 1 moderation + 1 `sarvam-105b` title + 1 batched OTLP. |
 | **5-Minute Cron (`*/5 * * * *`) WAL Sync** | `<= 5` | **One batched HTTP request** per Cron run (never 1 call per row). |
-| **Hourly Cron (`24h Git` purge)** | `<= 25` | Caps `Artifacts.delete()` at **`<= 20` repos per run**; remaining expired repos drain next hour. |
+| **Hourly Cron (`24h Git` expiry)** | `<= 2` (D1 only) | Marks up to **`<= 20` expired `exported_repos` rows** as `status = 'expired'` in D1 per run (`src/worker/maintenance.ts`) without deleting Cloudflare Artifacts repositories; remaining expired rows drain next hour. |
 | **Slice 2 `Document AI` ingest** | `1` submit / `1` per poll | **Never** `while`-poll inside one Worker request; return `jobId` and let browser poll with backoff. |
 
 ---

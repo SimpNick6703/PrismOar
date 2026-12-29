@@ -1,7 +1,9 @@
 # ADR-0006: On-Demand 24h Browser `isomorphic-git` Export and Anti-Abuse Limits
 
-**Status:** Proposed (Slice 0 CORS Spike)  
+**Status:** Superseded  
 **Date:** 2026-12-25  
+
+> **Supersession Note:** Browser-side `isomorphic-git` packing was superseded by the shipped server-side Git packfile push in `src/worker/git-pack-push.ts` and `src/worker/routes/workspace/git-export.ts`, and hourly maintenance marks expired `exported_repos` rows in D1 (`src/worker/maintenance.ts`) without calling Cloudflare Artifacts delete APIs. The original historical decision is preserved below.
 
 ## Context
 Cloudflare Artifacts Free tier allows `1,000 ops/day`, `1,000 repos/account`, `32 MB/repo`, and `100 MB total`, with **no built-in retention expiry**. Furthermore, `env.ARTIFACTS` cannot pack Git commits directly, packing inside a Worker risks hitting the **10 ms CPU cap**, and plain text extensions alone do not stop users from abusing the platform to host large code repositories or act as a coding agent.

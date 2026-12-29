@@ -1,7 +1,9 @@
 # ADR-0013: WAL Outbox Sync to Hosted Postgres (~5s Durable Object Alarm) and Conditional Flush
 
-**Status:** Proposed  
+**Status:** Superseded  
 **Date:** 2026-12-25  
+
+> **Supersession Note:** The ~5s Durable Object alarm (`WalSyncCoordinator`) was superseded by the shipped 5-minute Cloudflare Workers Cron trigger (`*/5 * * * *`) configured in `wrangler.jsonc` and executed via `src/worker/index.ts`, `src/worker/maintenance.ts`, and `src/worker/archive/archive-sink.ts`. The original historical decision is preserved below.
 
 ## Context
 PrismOar replicates archival data from Cloudflare D1 to a hosted Postgres database ~5 seconds after writes, supports full outage catch-up when Postgres recovers, and runs age-based D1 flushing (`15`–`30` days configurable) without losing unsynced rows. Cloudflare Workers Cron Triggers have a **1-minute minimum** interval and cannot fire every 5 seconds.

@@ -35,7 +35,7 @@ This file defines mandatory engineering guardrails, design guidelines, and visua
 ### UI, Time Formatting & Public Repo Hygiene
 - Support both dark (`data-theme="dark"`) and soft light (`data-theme="light"`) themes with WCAG 2.2 AA contrast, keyboard navigation, and zero horizontal overflow at `390x844`.
 - Format displayed timestamps in the viewer's local system timezone via `src/shared/format-time.ts` (`Intl.DateTimeFormat(undefined, ...)`). Never hardcode `UTC`, `Asia/Kolkata`, or `+05:30` in UI output.
-- Maintain UTF-8 safety, clean repo hygiene (never commit secrets, `.env`, or `.dev.vars`), and keep `README.md`, `docs/DESIGN.md`, `public/llms.md`, `public/_headers`, and `public/robots.txt` synchronized with live routes.
+- Maintain UTF-8 safety, clean repo hygiene (never commit secrets, `.env`, or `.dev.vars`), and keep `README.md`, `docs/DESIGN.md`, `public/llms.md`, `public/_headers`, `public/robots.txt`, and `public/sitemap.xml` synchronized with live routes.
 - Target pull requests to base branch `staging`.
 
 ---
