@@ -230,14 +230,14 @@ export async function saveByokToD1(apiKey: string, options: SaveByokOptions): Pr
  * Removes a saved D1 BYOK key, verifies deleted === true before reporting
  * success, and refreshes only credits and conditional audit logs in parallel.
  */
-export async function deleteSavedByok(options: DeleteByokOptions): Promise<void> {
+export async function deleteSavedByok(options: DeleteByokOptions): Promise<boolean> {
   try {
     const res = await apiFetch(
       "/api/settings/sarvam",
       parseDeletedFlag,
       buildRequestInit(options.signal, { method: "DELETE" }),
     );
-    if (options.signal?.aborted || options.isCurrent?.() === false) return;
+    if (options.signal?.aborted || options.isCurrent?.() === false) return false;
     if (res.ok && res.envelope?.data?.deleted === true) {
       options.setStatusMsg("Saved BYOK key removed from D1.");
       await Promise.all([
@@ -246,15 +246,19 @@ export async function deleteSavedByok(options: DeleteByokOptions): Promise<void>
           ? refreshAuditLogs(options.setAuditLogs, options.signal)
           : Promise.resolve(),
       ]);
-    } else {
-      const message = res.ok
-        ? "Failed to delete saved BYOK key."
-        : (res.envelope?.message ?? "Failed to delete saved BYOK key.");
-      options.setStatusMsg(message);
+      return !(options.signal?.aborted || options.isCurrent?.() === false);
     }
+    const message = res.ok
+      ? "Failed to delete saved BYOK key."
+      : (res.envelope?.message ?? "Failed to delete saved BYOK key.");
+    options.setStatusMsg(message);
+    return false;
   } catch (err: unknown) {
-    if (isAbortError(err) || options.signal?.aborted || options.isCurrent?.() === false) return;
+    if (isAbortError(err) || options.signal?.aborted || options.isCurrent?.() === false) {
+      return false;
+    }
     options.setStatusMsg("Failed to delete saved BYOK key.");
+    return false;
   }
 }
 

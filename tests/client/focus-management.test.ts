@@ -15,7 +15,10 @@ import { LiveAnnouncer } from "../../src/client/components/LiveAnnouncer.js";
 import { PanelHeader } from "../../src/client/components/PanelHeader.js";
 import { ScrollableRegion } from "../../src/client/components/ScrollableRegion.js";
 import { SettingsView } from "../../src/client/components/SettingsView.js";
-import { unlinkIdentity } from "../../src/client/components/settings/useSettingsData.js";
+import {
+  deleteSavedByok,
+  unlinkIdentity,
+} from "../../src/client/components/settings/useSettingsData.js";
 import { StatusBanner } from "../../src/client/components/StatusBanner.js";
 import { resolveNextTabIndex } from "../../src/client/components/useAccessibleTabs.js";
 import { ChatPane } from "../../src/client/components/workspace/ChatPane.js";
@@ -205,6 +208,104 @@ describe("AuthPopover and SettingsView focus landmarks and unlink result", () =>
       setStatusMsg,
     });
     expect(failResult).toBe(false);
+  });
+
+  it("renders SettingsView Hosted Credits panel with tabindex=-1 fallback and returns boolean from deleteSavedByok", async () => {
+    const html = renderToStaticMarkup(
+      createElement(SettingsView, { userAuditLogEnabled: false }),
+    );
+    expect(html).toContain(
+      '<div class="panel" tabindex="-1"><div class="panel-head"><h2>Hosted Credits</h2>',
+    );
+
+    // Single saved BYOK button removed -> 0 remaining: focus Hosted Credits fallback
+    expect(resolveListRemovalFocusIndex(0, 0)).toBeNull();
+
+    vi.stubGlobal("document", { cookie: "__Host-csrf=test-csrf" });
+    let deleteMode: "ok" | "error" | "abort" = "ok";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (method === "DELETE" && url === "/api/settings/sarvam") {
+          if (deleteMode === "abort") {
+            throw new DOMException("The operation was aborted.", "AbortError");
+          }
+          if (deleteMode === "error") {
+            return new Response(
+              JSON.stringify(
+                errorEnvelope({
+                  requestId: "req-err",
+                  statusCode: 500,
+                  responseCode: "DELETE_FAILED",
+                  message: "Failed to delete saved BYOK key.",
+                  retryable: true,
+                }),
+              ),
+              { status: 500, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify(okEnvelope({ requestId: "req-1", data: { deleted: true }, message: "OK" })),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (method === "GET" && url === "/api/me/credits") {
+          return new Response(
+            JSON.stringify(
+              okEnvelope({
+                requestId: "req-2",
+                data: {
+                  percentUsed: 10,
+                  dailyLimitInr: 50,
+                  expiresAt: "2026-12-31T00:00:00.000Z",
+                  byokSaved: false,
+                  byokExpiresAt: null,
+                },
+                message: "OK",
+              }),
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        throw new Error(`Unexpected request: ${method} ${url}`);
+      }),
+    );
+
+    const setCredits = vi.fn();
+    const setAuditLogs = vi.fn();
+    const setStatusMsg = vi.fn();
+
+    const okResult = await deleteSavedByok({
+      userAuditLogEnabled: false,
+      setCredits,
+      setAuditLogs,
+      setStatusMsg,
+    });
+    expect(okResult).toBe(true);
+
+    deleteMode = "error";
+    const errResult = await deleteSavedByok({
+      userAuditLogEnabled: false,
+      setCredits,
+      setAuditLogs,
+      setStatusMsg,
+    });
+    expect(errResult).toBe(false);
+
+    deleteMode = "abort";
+    const abortController = new AbortController();
+    abortController.abort();
+    const abortResult = await deleteSavedByok({
+      userAuditLogEnabled: false,
+      setCredits,
+      setAuditLogs,
+      setStatusMsg,
+      signal: abortController.signal,
+    });
+    expect(abortResult).toBe(false);
   });
 });
 

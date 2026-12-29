@@ -337,13 +337,14 @@ describe("useSettingsData parallel loads, abort cleanup, and scoped refreshes", 
     const setAuditLogs = vi.fn();
     const setStatusMsg = vi.fn();
 
-    await deleteSavedByok({
+    const result = await deleteSavedByok({
       userAuditLogEnabled: true,
       setCredits,
       setAuditLogs,
       setStatusMsg,
     });
 
+    expect(result).toBe(true);
     expect(calls).toEqual([
       { method: "DELETE", url: "/api/settings/sarvam" },
       { method: "GET", url: "/api/me/credits" },
@@ -364,12 +365,13 @@ describe("useSettingsData parallel loads, abort cleanup, and scoped refreshes", 
       "fetch",
       vi.fn().mockResolvedValue(jsonErr(500, "Could not delete credential from D1.")),
     );
-    await deleteSavedByok({
+    const errEnvelopeResult = await deleteSavedByok({
       userAuditLogEnabled: true,
       setCredits,
       setAuditLogs,
       setStatusMsg,
     });
+    expect(errEnvelopeResult).toBe(false);
     expect(setStatusMsg).toHaveBeenCalledWith("Could not delete credential from D1.");
     expect(setCredits).not.toHaveBeenCalled();
     expect(setAuditLogs).not.toHaveBeenCalled();
@@ -377,23 +379,25 @@ describe("useSettingsData parallel loads, abort cleanup, and scoped refreshes", 
     // Case 2: Non-JSON HTTP failure falls back to default error message
     setStatusMsg.mockClear();
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("Bad Gateway", { status: 502 })));
-    await deleteSavedByok({
+    const nonJsonResult = await deleteSavedByok({
       userAuditLogEnabled: true,
       setCredits,
       setAuditLogs,
       setStatusMsg,
     });
+    expect(nonJsonResult).toBe(false);
     expect(setStatusMsg).toHaveBeenCalledWith("Failed to delete saved BYOK key.");
 
     // Case 3: Network rejection caught cleanly
     setStatusMsg.mockClear();
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Network down")));
-    await deleteSavedByok({
+    const networkErrResult = await deleteSavedByok({
       userAuditLogEnabled: true,
       setCredits,
       setAuditLogs,
       setStatusMsg,
     });
+    expect(networkErrResult).toBe(false);
     expect(setStatusMsg).toHaveBeenCalledWith("Failed to delete saved BYOK key.");
   });
 
@@ -520,17 +524,59 @@ describe("useSettingsData parallel loads, abort cleanup, and scoped refreshes", 
     const setAuditLogs = vi.fn();
     const setStatusMsg = vi.fn();
 
-    await deleteSavedByok({
+    const result = await deleteSavedByok({
       userAuditLogEnabled: true,
       setCredits,
       setAuditLogs,
       setStatusMsg,
     });
 
+    expect(result).toBe(false);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(setStatusMsg).toHaveBeenCalledWith("Failed to delete saved BYOK key.");
     expect(setCredits).not.toHaveBeenCalled();
     expect(setAuditLogs).not.toHaveBeenCalled();
+  });
+
+  it("deleteSavedByok returns false on abort and superseded requests without updating status", async () => {
+    const abortController = new AbortController();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_input: string | URL | Request, init?: RequestInit) => {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+          });
+        });
+      }),
+    );
+
+    const setCredits = vi.fn();
+    const setAuditLogs = vi.fn();
+    const setStatusMsg = vi.fn();
+
+    const abortPromise = deleteSavedByok({
+      userAuditLogEnabled: false,
+      setCredits,
+      setAuditLogs,
+      setStatusMsg,
+      signal: abortController.signal,
+    });
+    abortController.abort();
+    expect(await abortPromise).toBe(false);
+    expect(setStatusMsg).not.toHaveBeenCalled();
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonOk({ deleted: true })));
+    const supersededResult = await deleteSavedByok({
+      userAuditLogEnabled: false,
+      setCredits,
+      setAuditLogs,
+      setStatusMsg,
+      isCurrent: () => false,
+    });
+    expect(supersededResult).toBe(false);
+    expect(setCredits).not.toHaveBeenCalled();
+    expect(setStatusMsg).not.toHaveBeenCalled();
   });
 
   it("unlinkIdentity treats HTTP 200 with unlinked:false as failure and skips refreshes", async () => {
@@ -887,7 +933,8 @@ describe("createSettingsController hook state, validation, abort, toggle, and ra
     };
     // Newer delete refresh resolves first
     deleteCreditsRefresh.resolve(jsonOk(deletedCredits));
-    await deletePromise;
+    const deleteOk = await deletePromise;
+    expect(deleteOk).toBe(true);
     expect(state.isDeletingByok).toBe(false);
     expect(state.credits).toEqual(deletedCredits);
 
