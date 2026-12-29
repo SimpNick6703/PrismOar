@@ -2,7 +2,6 @@ import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope } from "../../../shared/api-envelope.js";
 import { utcDateKey } from "../../../shared/format-time.js";
 import {
-  asTrimmedString,
   parseFiniteNumber,
   parseRecord,
   parseString,
@@ -154,21 +153,81 @@ export function registerWorkspaceAccountRoutes(
       return parsed.response;
     }
     const body = parsed.data;
-    const modOptOut = body?.["moderationOptOut"] === true ? 1 : 0;
-    const providerRaw = asTrimmedString(body?.["docIntelProvider"]);
-    const docIntelProvider = providerRaw === "azure" ? "azure" : "sarvam";
+    if (body === null) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 400,
+          responseCode: "INVALID_PREFERENCES",
+          message: "Request body must be a JSON object with at least one preference field.",
+          retryable: false,
+        }),
+      );
+    }
+    const hasModerationOptOut = Object.prototype.hasOwnProperty.call(body, "moderationOptOut");
+    const hasDocIntelProvider = Object.prototype.hasOwnProperty.call(body, "docIntelProvider");
+    if (!hasModerationOptOut && !hasDocIntelProvider) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 400,
+          responseCode: "INVALID_PREFERENCES",
+          message: "At least one of moderationOptOut or docIntelProvider must be provided.",
+          retryable: false,
+        }),
+      );
+    }
+    let modOptOutParam: number | null = null;
+    if (hasModerationOptOut) {
+      if (typeof body["moderationOptOut"] !== "boolean") {
+        return jsonResponse<null>(
+          requestId,
+          errorEnvelope({
+            requestId,
+            statusCode: 400,
+            responseCode: "INVALID_PREFERENCES",
+            message: "moderationOptOut must be a boolean.",
+            retryable: false,
+          }),
+        );
+      }
+      modOptOutParam = body["moderationOptOut"] ? 1 : 0;
+    }
+    let docIntelProviderParam: "sarvam" | "azure" | null = null;
+    if (hasDocIntelProvider) {
+      const rawProvider = body["docIntelProvider"];
+      if (rawProvider !== "sarvam" && rawProvider !== "azure") {
+        return jsonResponse<null>(
+          requestId,
+          errorEnvelope({
+            requestId,
+            statusCode: 400,
+            responseCode: "INVALID_PREFERENCES",
+            message: "docIntelProvider must be 'sarvam' or 'azure'.",
+            retryable: false,
+          }),
+        );
+      }
+      docIntelProviderParam = rawProvider;
+    }
     const now = Date.now();
-    await auth.db
+    const persisted = await auth.db
       .prepare(
         `INSERT INTO user_preferences (user_id, moderation_opt_out, doc_intel_provider, updated_at)
-         VALUES (?1, ?2, ?3, ?4)
+         VALUES (?1, COALESCE(?2, 0), COALESCE(?3, 'sarvam'), ?4)
          ON CONFLICT(user_id) DO UPDATE SET
-           moderation_opt_out = excluded.moderation_opt_out,
-           doc_intel_provider = excluded.doc_intel_provider,
-           updated_at = excluded.updated_at`,
+           moderation_opt_out = COALESCE(?2, user_preferences.moderation_opt_out),
+           doc_intel_provider = COALESCE(?3, user_preferences.doc_intel_provider),
+           updated_at = excluded.updated_at
+         RETURNING moderation_opt_out, doc_intel_provider`,
       )
-      .bind(auth.session.userId, modOptOut, docIntelProvider, now)
-      .run();
+      .bind(auth.session.userId, modOptOutParam, docIntelProviderParam, now)
+      .first<{ moderation_opt_out: number; doc_intel_provider: string }>();
+
+    const moderationOptOut = (persisted?.moderation_opt_out ?? (modOptOutParam ?? 0)) === 1;
+    const docIntelProvider = persisted?.doc_intel_provider ?? (docIntelProviderParam ?? "sarvam");
 
     await writeAuditLog(auth.db, {
       scope: "user",
@@ -179,7 +238,7 @@ export function registerWorkspaceAccountRoutes(
       resourceType: "user_preferences",
       resourceId: auth.session.userId,
       summary: "Updated personal workspace preferences.",
-      diff: { moderationOptOut: modOptOut === 1, docIntelProvider },
+      diff: { moderationOptOut, docIntelProvider },
       requestId,
       nowMs: now,
     });
@@ -188,7 +247,7 @@ export function registerWorkspaceAccountRoutes(
       requestId,
       okEnvelope({
         requestId,
-        data: { moderationOptOut: modOptOut === 1, docIntelProvider },
+        data: { moderationOptOut, docIntelProvider },
         message: "Preferences saved.",
       }),
     );
