@@ -172,23 +172,13 @@ export function registerWorkspaceTtsRoute(
       reservation = reserveRes.reservation;
     }
 
+    let speech: Awaited<ReturnType<typeof synthesizeSpeech>>;
     try {
       const ttsBaseUrl = (c.env.TTS_BASE_URL ?? DEFAULT_TTS_BASE_URL).trim() || DEFAULT_TTS_BASE_URL;
-      const speech = await synthesizeSpeech(
+      speech = await synthesizeSpeech(
         { baseUrl: ttsBaseUrl, apiKey: creds.apiKey },
         { text, voice, language, model, pace },
       );
-      if (reservation !== null) {
-        await settleHostedCreditReservation(auth.db, reservation, reservation.estimatedInr, Date.now());
-      }
-      return new Response(speech.bytes, {
-        status: 200,
-        headers: {
-          "Content-Type": speech.contentType,
-          "X-Content-Type-Options": "nosniff",
-          "Cache-Control": "no-store",
-        },
-      });
     } catch (err: unknown) {
       if (reservation !== null) {
         try {
@@ -216,5 +206,32 @@ export function registerWorkspaceTtsRoute(
         }),
       );
     }
+
+    if (reservation !== null) {
+      try {
+        await settleHostedCreditReservation(
+          auth.db,
+          reservation,
+          reservation.estimatedInr,
+          Date.now(),
+        );
+      } catch (settleErr: unknown) {
+        // Speech is already synthesized; do not refund or fail the 200 audio response.
+        const errName = settleErr instanceof Error ? settleErr.name : "UnknownError";
+        setDebugInfo(c, {
+          stage: "tts_credit_settle",
+          errorName: errName,
+        });
+      }
+    }
+
+    return new Response(speech.bytes, {
+      status: 200,
+      headers: {
+        "Content-Type": speech.contentType,
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+      },
+    });
   });
 }
