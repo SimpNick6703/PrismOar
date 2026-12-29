@@ -212,6 +212,24 @@ function createAdminSessionDb(sessionTokenHash: string, csrfHash: string): D1Dat
         },
       };
     },
+    async batch<T = unknown>(statements: readonly D1PreparedStatement[]): Promise<D1Result<T>[]> {
+      return statements.map(
+        () =>
+          ({
+            success: true,
+            results: [],
+            meta: {
+              duration: 0,
+              size_after: 0,
+              rows_read: 0,
+              rows_written: 1,
+              last_row_id: 0,
+              changed_db: true,
+              changes: 1,
+            },
+          }) as unknown as D1Result<T>,
+      );
+    },
   };
   return mockDb as unknown as D1Database;
 }

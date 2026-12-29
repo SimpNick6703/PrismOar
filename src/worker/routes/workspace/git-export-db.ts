@@ -74,30 +74,6 @@ export async function deletePendingExportRepo(
 }
 
 /**
- * Finds an active pending_push export row matching the user, thread, and content hash.
- */
-export async function findPendingExportRepo(
-  db: D1Database,
-  params: {
-    readonly repoName: string;
-    readonly userId: string;
-    readonly threadId: string;
-    readonly contentSha256: string;
-    readonly now: number;
-  },
-): Promise<{ readonly repo_name: string } | null> {
-  return db
-    .prepare(
-      `SELECT repo_name
-       FROM exported_repos
-       WHERE repo_name = ?1 AND user_id = ?2 AND thread_id = ?3
-         AND content_sha256 = ?4 AND status = 'pending_push' AND expires_at > ?5`,
-    )
-    .bind(params.repoName, params.userId, params.threadId, params.contentSha256, params.now)
-    .first<{ repo_name: string }>();
-}
-
-/**
  * Atomically activates a pending_push export and records last_export_hash on the
  * owning thread, guarding both statements on thread and export liveness.
  */

@@ -1,7 +1,10 @@
 import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope } from "../../../shared/api-envelope.js";
 import { asTrimmedString } from "../../../shared/runtime-guards.js";
-import { writeAuditLog } from "../../audit.js";
+import {
+  buildAuditLogStatement,
+  buildConditionalAuditLogStatement,
+} from "../../audit.js";
 import type { AppEnv } from "../../env.js";
 import {
   jsonResponse,
@@ -76,26 +79,27 @@ export function registerAdminAllowlistRoutes(
       );
     }
     const now = Date.now();
-    await auth.db
-      .prepare(
-        `INSERT INTO admin_allowlist (provider, provider_user_id, note, added_by, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(provider, provider_user_id) DO UPDATE SET note = excluded.note`,
-      )
-      .bind(provider, providerUserId, note, auth.session.userId, now)
-      .run();
-    await writeAuditLog(auth.db, {
-      scope: "admin",
-      actorUserId: auth.session.userId,
-      actorRole: "admin",
-      actorDisplay: auth.session.displayName,
-      action: "admin.add",
-      resourceType: "admin_allowlist",
-      resourceId: `${provider}:${providerUserId}`,
-      summary: `Added admin ${provider}:${providerUserId}.`,
-      requestId,
-      nowMs: now,
-    });
+    await auth.db.batch([
+      auth.db
+        .prepare(
+          `INSERT INTO admin_allowlist (provider, provider_user_id, note, added_by, created_at)
+           VALUES (?1, ?2, ?3, ?4, ?5)
+           ON CONFLICT(provider, provider_user_id) DO UPDATE SET note = excluded.note`,
+        )
+        .bind(provider, providerUserId, note, auth.session.userId, now),
+      buildAuditLogStatement(auth.db, {
+        scope: "admin",
+        actorUserId: auth.session.userId,
+        actorRole: "admin",
+        actorDisplay: auth.session.displayName,
+        action: "admin.add",
+        resourceType: "admin_allowlist",
+        resourceId: `${provider}:${providerUserId}`,
+        summary: `Added admin ${provider}:${providerUserId}.`,
+        requestId,
+        nowMs: now,
+      }),
+    ]);
     return jsonResponse(
       requestId,
       okEnvelope({
@@ -119,15 +123,27 @@ export function registerAdminAllowlistRoutes(
     }
     const provider = c.req.param("provider") ?? "";
     const providerUserId = c.req.param("providerUserId") ?? "";
-    const deleteResult = await auth.db
-      .prepare(
-        `DELETE FROM admin_allowlist
-         WHERE provider = ?1 AND provider_user_id = ?2
-           AND (SELECT COUNT(*) FROM admin_allowlist) > 1`,
-      )
-      .bind(provider, providerUserId)
-      .run();
-    if ((deleteResult.meta?.changes ?? 0) === 0) {
+    const [deleteResult] = await auth.db.batch([
+      auth.db
+        .prepare(
+          `DELETE FROM admin_allowlist
+           WHERE provider = ?1 AND provider_user_id = ?2
+             AND (SELECT COUNT(*) FROM admin_allowlist) > 1`,
+        )
+        .bind(provider, providerUserId),
+      buildConditionalAuditLogStatement(auth.db, {
+        scope: "admin",
+        actorUserId: auth.session.userId,
+        actorRole: "admin",
+        actorDisplay: auth.session.displayName,
+        action: "admin.remove",
+        resourceType: "admin_allowlist",
+        resourceId: `${provider}:${providerUserId}`,
+        summary: `Removed admin ${provider}:${providerUserId}.`,
+        requestId,
+      }),
+    ]);
+    if ((deleteResult?.meta?.changes ?? 0) === 0) {
       const targetRow = await auth.db
         .prepare(
           `SELECT 1 AS found FROM admin_allowlist WHERE provider = ?1 AND provider_user_id = ?2 LIMIT 1`,
@@ -157,17 +173,6 @@ export function registerAdminAllowlistRoutes(
         }),
       );
     }
-    await writeAuditLog(auth.db, {
-      scope: "admin",
-      actorUserId: auth.session.userId,
-      actorRole: "admin",
-      actorDisplay: auth.session.displayName,
-      action: "admin.remove",
-      resourceType: "admin_allowlist",
-      resourceId: `${provider}:${providerUserId}`,
-      summary: `Removed admin ${provider}:${providerUserId}.`,
-      requestId,
-    });
     return jsonResponse(
       requestId,
       okEnvelope({

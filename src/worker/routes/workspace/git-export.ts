@@ -27,7 +27,6 @@ import {
   activateExportedRepoBatch,
   cleanupFailedPrepareActivation,
   deletePendingExportRepo,
-  findPendingExportRepo,
   insertPendingExportRepo,
   loadActiveThreadForExport,
 } from "./git-export-db.js";
@@ -305,40 +304,6 @@ export function registerWorkspaceGitExportRoutes(
       );
     }
     const now = Date.now();
-    const thread = await loadActiveThreadForExport(auth.db, threadId, auth.session.userId, now);
-    if (thread === null) {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 404,
-          responseCode: "THREAD_NOT_FOUND",
-          message: "Thread not found.",
-          retryable: false,
-        }),
-      );
-    }
-
-    const pendingExport = await findPendingExportRepo(auth.db, {
-      repoName,
-      userId: auth.session.userId,
-      threadId,
-      contentSha256,
-      now,
-    });
-    if (pendingExport === null) {
-      return jsonResponse<null>(
-        requestId,
-        errorEnvelope({
-          requestId,
-          statusCode: 404,
-          responseCode: "EXPORT_NOT_FOUND",
-          message: "Pending Git export not found.",
-          retryable: false,
-        }),
-      );
-    }
-
     const { exportChanges, threadChanges } = await activateExportedRepoBatch(auth.db, {
       headSha,
       repoName,
@@ -349,6 +314,19 @@ export function registerWorkspaceGitExportRoutes(
     });
 
     if (exportChanges !== 1) {
+      const thread = await loadActiveThreadForExport(auth.db, threadId, auth.session.userId, now);
+      if (thread === null) {
+        return jsonResponse<null>(
+          requestId,
+          errorEnvelope({
+            requestId,
+            statusCode: 404,
+            responseCode: "THREAD_NOT_FOUND",
+            message: "Thread not found.",
+            retryable: false,
+          }),
+        );
+      }
       return jsonResponse<null>(
         requestId,
         errorEnvelope({

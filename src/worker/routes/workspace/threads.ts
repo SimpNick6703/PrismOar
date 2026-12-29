@@ -1,9 +1,10 @@
 import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope, type ApiEnvelope } from "../../../shared/api-envelope.js";
 import { isValidLearningMode } from "../../../shared/modes/mode-ids.js";
-import { asTrimmedString, parseRecord } from "../../../shared/runtime-guards.js";
-import { writeAuditLog } from "../../audit.js";
-import { searchTranscriptFts } from "../../compaction.js";
+import { asTrimmedString, parseRecord, parseString } from "../../../shared/runtime-guards.js";
+import { buildConditionalAuditLogStatement } from "../../audit.js";
+import { buildTranscriptFtsStatement, parseTranscriptSearchRow } from "../../compaction.js";
+import { readBatchRows } from "../../d1-rows.js";
 import type { AppEnv } from "../../env.js";
 import {
   jsonResponse,
@@ -23,6 +24,14 @@ import {
 import { handleGetThreadDetail } from "./threads-detail.js";
 
 const MAX_STARTER_ID_LENGTH = 128;
+
+function parseThreadIdRow(value: unknown): { readonly id: string } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  if (id === null) return null;
+  return { id };
+}
 
 /**
  * Registers workspace thread CRUD and transcript search routes.
@@ -177,19 +186,20 @@ export function registerWorkspaceThreadRoutes(
     const body = parseRecord(parsed.data);
     const title = sanitizeManualTitle(asTrimmedString(body?.["title"]), 80);
     const now = Date.now();
-    const res = await auth.db
+    const updated = await auth.db
       .prepare(
         `UPDATE threads
          SET title = CASE WHEN ?1 != '' THEN ?1 ELSE title END,
              title_source = CASE WHEN ?1 != '' THEN 'manual' ELSE title_source END,
              last_activity_at = ?2,
              expires_at = ?3
-         WHERE id = ?4 AND user_id = ?5 AND expires_at > ?2`,
+         WHERE id = ?4 AND user_id = ?5 AND expires_at > ?2
+         RETURNING title`,
       )
       .bind(title, now, now + THIRTY_DAYS_MS, threadId, auth.session.userId)
-      .run();
+      .first<{ title: string }>();
 
-    if ((res.meta.changes ?? 0) === 0) {
+    if (updated === null) {
       return jsonResponse<null>(
         requestId,
         errorEnvelope({
@@ -202,20 +212,11 @@ export function registerWorkspaceThreadRoutes(
       );
     }
 
-    let resolvedTitle = title;
-    if (resolvedTitle.length === 0) {
-      const current = await auth.db
-        .prepare(`SELECT title FROM threads WHERE id = ?1 AND user_id = ?2 LIMIT 1`)
-        .bind(threadId, auth.session.userId)
-        .first<{ title: string }>();
-      resolvedTitle = current?.title ?? "";
-    }
-
     return jsonResponse(
       requestId,
       okEnvelope({
         requestId,
-        data: { id: threadId, updated: true, title: resolvedTitle },
+        data: { id: threadId, updated: true, title: updated.title },
         message: "Thread updated.",
       }),
     );
@@ -232,11 +233,23 @@ export function registerWorkspaceThreadRoutes(
       return csrfErr;
     }
     const threadId = c.req.param("id") ?? "";
-    const res = await auth.db
-      .prepare(`DELETE FROM threads WHERE id = ?1 AND user_id = ?2`)
-      .bind(threadId, auth.session.userId)
-      .run();
-    if ((res.meta.changes ?? 0) === 0) {
+    const [deleteRes] = await auth.db.batch([
+      auth.db
+        .prepare(`DELETE FROM threads WHERE id = ?1 AND user_id = ?2`)
+        .bind(threadId, auth.session.userId),
+      buildConditionalAuditLogStatement(auth.db, {
+        scope: "user",
+        actorUserId: auth.session.userId,
+        actorRole: auth.session.effectiveRole,
+        actorDisplay: auth.session.displayName,
+        action: "thread.delete",
+        resourceType: "thread",
+        resourceId: threadId,
+        summary: "Deleted learning thread.",
+        requestId,
+      }),
+    ]);
+    if ((deleteRes?.meta.changes ?? 0) === 0) {
       return jsonResponse<null>(
         requestId,
         errorEnvelope({
@@ -248,17 +261,6 @@ export function registerWorkspaceThreadRoutes(
         }),
       );
     }
-    await writeAuditLog(auth.db, {
-      scope: "user",
-      actorUserId: auth.session.userId,
-      actorRole: auth.session.effectiveRole,
-      actorDisplay: auth.session.displayName,
-      action: "thread.delete",
-      resourceType: "thread",
-      resourceId: threadId,
-      summary: "Deleted learning thread.",
-      requestId,
-    });
     return jsonResponse(
       requestId,
       okEnvelope({
@@ -276,11 +278,38 @@ export function registerWorkspaceThreadRoutes(
       return auth.response;
     }
     const threadId = c.req.param("id") ?? "";
-    const owned = await auth.db
-      .prepare(`SELECT id FROM threads WHERE id = ?1 AND user_id = ?2 AND expires_at > ?3`)
-      .bind(threadId, auth.session.userId, Date.now())
-      .first<{ id: string }>();
-    if (owned === null) {
+    const q = c.req.query("q") ?? "";
+    const ownedStmt = auth.db
+      .prepare(`SELECT id FROM threads WHERE id = ?1 AND user_id = ?2 AND expires_at > ?3 LIMIT 1`)
+      .bind(threadId, auth.session.userId, Date.now());
+    const ftsStmt = buildTranscriptFtsStatement(auth.db, threadId, q, 15);
+    if (ftsStmt === null) {
+      const owned = await ownedStmt.first<{ id: string }>();
+      if (owned === null) {
+        return jsonResponse<null>(
+          requestId,
+          errorEnvelope({
+            requestId,
+            statusCode: 404,
+            responseCode: "THREAD_NOT_FOUND",
+            message: "Thread not found.",
+            retryable: false,
+          }),
+        );
+      }
+      return jsonResponse(
+        requestId,
+        okEnvelope({
+          requestId,
+          data: [],
+          message: "Transcript search completed.",
+        }),
+      );
+    }
+
+    const [ownedBatch, ftsBatch] = await auth.db.batch([ownedStmt, ftsStmt]);
+    const ownedRows = readBatchRows(ownedBatch, parseThreadIdRow);
+    if (ownedRows.length === 0) {
       return jsonResponse<null>(
         requestId,
         errorEnvelope({
@@ -292,8 +321,7 @@ export function registerWorkspaceThreadRoutes(
         }),
       );
     }
-    const q = c.req.query("q") ?? "";
-    const hits = await searchTranscriptFts(auth.db, threadId, q, 15);
+    const hits = readBatchRows(ftsBatch, parseTranscriptSearchRow);
     return jsonResponse(
       requestId,
       okEnvelope({

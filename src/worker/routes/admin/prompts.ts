@@ -1,7 +1,6 @@
 import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope } from "../../../shared/api-envelope.js";
 import { asTrimmedString, parseFiniteNumber, parseRecord } from "../../../shared/runtime-guards.js";
-import { writeAuditLog } from "../../audit.js";
 import { sha256Hex } from "../../crypto.js";
 import { readBatchRows } from "../../d1-rows.js";
 import type { AppEnv } from "../../env.js";
@@ -13,6 +12,7 @@ import {
   type AppContext,
   type AppVariables,
 } from "../../http-utils.js";
+import { redactString } from "../../security.js";
 
 interface PromptVersionDbRow {
   readonly id: string;
@@ -173,9 +173,9 @@ export function registerAdminPromptRoutes(
       );
     }
     const sha = await sha256Hex(contentMd);
+    const redactedChangeSummary = redactString(changeSummary);
     let committedVersionId: string | null = null;
     let committedVersionNumber: number | null = null;
-    let committedNow = Date.now();
 
     for (let attempt = 1; attempt <= MAX_PROMPT_VERSION_ATTEMPTS; attempt += 1) {
       const versionId = `pv_${crypto.randomUUID()}`;
@@ -222,6 +222,40 @@ export function registerAdminPromptRoutes(
             .bind(versionId, auth.session.userId, now, slug),
         );
       }
+      stmts.push(
+        auth.db
+          .prepare(
+            `INSERT INTO audit_logs (
+               id, scope, actor_user_id, actor_role, actor_display,
+               action, resource_type, resource_id, summary, diff_json, request_id, created_at
+             )
+             SELECT
+               ?1, ?2, ?3, ?4, ?5,
+               ?6, ?7, ?8,
+               ?9 || pv.version_number || ?10,
+               json_object('versionNumber', pv.version_number, 'changeSummary', ?11),
+               ?12, ?13
+             FROM prompt_versions pv
+             WHERE pv.id = ?14
+             LIMIT 1`,
+          )
+          .bind(
+            `aud_${crypto.randomUUID()}`,
+            "admin",
+            auth.session.userId,
+            "admin",
+            auth.session.displayName,
+            publish ? "prompt.publish" : "prompt.draft",
+            "prompt",
+            slug,
+            `${publish ? "Published" : "Drafted"} v`,
+            ` of ${slug}.`,
+            redactedChangeSummary,
+            requestId,
+            now,
+            versionId,
+          ),
+      );
       try {
         const batchResults = await auth.db.batch(stmts);
         const insertedRow =
@@ -236,7 +270,6 @@ export function registerAdminPromptRoutes(
           committedVersionNumber = fallbackRow?.version_number ?? 1;
         }
         committedVersionId = versionId;
-        committedNow = now;
         break;
       } catch (err: unknown) {
         if (!isUniqueConstraintError(err)) {
@@ -270,19 +303,6 @@ export function registerAdminPromptRoutes(
       );
     }
 
-    await writeAuditLog(auth.db, {
-      scope: "admin",
-      actorUserId: auth.session.userId,
-      actorRole: "admin",
-      actorDisplay: auth.session.displayName,
-      action: publish ? "prompt.publish" : "prompt.draft",
-      resourceType: "prompt",
-      resourceId: slug,
-      summary: `${publish ? "Published" : "Drafted"} v${committedVersionNumber} of ${slug}.`,
-      diff: { versionNumber: committedVersionNumber, changeSummary },
-      requestId,
-      nowMs: committedNow,
-    });
     return jsonResponse(
       requestId,
       okEnvelope({

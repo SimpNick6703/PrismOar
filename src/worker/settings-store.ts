@@ -47,6 +47,28 @@ export async function getAppSetting(
 }
 
 /**
+ * Prepares an upsert statement for app_settings for standalone or db.batch() use.
+ */
+export function buildSetAppSettingStatement(
+  db: D1Database,
+  key: string,
+  value: unknown,
+  actorUserId: string,
+  nowMs = Date.now(),
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT INTO app_settings (key, value_json, updated_by, updated_at)
+       VALUES (?1, ?2, ?3, ?4)
+       ON CONFLICT(key) DO UPDATE SET
+         value_json = excluded.value_json,
+         updated_by = excluded.updated_by,
+         updated_at = excluded.updated_at`,
+    )
+    .bind(key, JSON.stringify(value), actorUserId, nowMs);
+}
+
+/**
  * Writes a runtime setting to app_settings.
  */
 export async function setAppSetting(
@@ -56,17 +78,7 @@ export async function setAppSetting(
   actorUserId: string,
   nowMs = Date.now(),
 ): Promise<void> {
-  await db
-    .prepare(
-      `INSERT INTO app_settings (key, value_json, updated_by, updated_at)
-       VALUES (?1, ?2, ?3, ?4)
-       ON CONFLICT(key) DO UPDATE SET
-         value_json = excluded.value_json,
-         updated_by = excluded.updated_by,
-         updated_at = excluded.updated_at`,
-    )
-    .bind(key, JSON.stringify(value), actorUserId, nowMs)
-    .run();
+  await buildSetAppSettingStatement(db, key, value, actorUserId, nowMs).run();
 }
 
 export interface AppSettingRow {
