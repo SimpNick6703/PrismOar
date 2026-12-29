@@ -5,7 +5,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
-from prism_tools.credits import InMemoryCreditLedger, evaluate_credit_policy, percent_used
+from prism_tools.credits import (
+    InMemoryCreditLedger,
+    evaluate_credit_policy,
+    percent_used,
+    round_inr4,
+)
 from prism_tools.protocols import CreditLedger, CreditPolicy
 
 FIXTURE_PATH = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "schema-cases.json"
@@ -18,6 +23,12 @@ class CreditPolicyCaseFixture(TypedDict):
     nowIso: str
     allowed: bool
     responseCode: NotRequired[str]
+
+
+class CreditRoundingCaseFixture(TypedDict):
+    name: str
+    input: float
+    expected: float
 
 
 def _load_credit_cases() -> list[CreditPolicyCaseFixture]:
@@ -48,6 +59,30 @@ def _load_credit_cases() -> list[CreditPolicyCaseFixture]:
         if "responseCode" in item and isinstance(item["responseCode"], str):
             case["responseCode"] = item["responseCode"]
         cases.append(case)
+    return cases
+
+
+def _load_credit_rounding_cases() -> list[CreditRoundingCaseFixture]:
+    parsed: object = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    assert isinstance(parsed, dict)
+    raw_cases = parsed["creditRoundingCases"]
+    assert isinstance(raw_cases, list)
+    cases: list[CreditRoundingCaseFixture] = []
+    for item in raw_cases:
+        assert isinstance(item, dict)
+        name = item["name"]
+        raw_input = item["input"]
+        expected = item["expected"]
+        assert isinstance(name, str)
+        assert isinstance(raw_input, (int, float)) and not isinstance(raw_input, bool)
+        assert isinstance(expected, (int, float)) and not isinstance(expected, bool)
+        cases.append(
+            {
+                "name": name,
+                "input": float(raw_input),
+                "expected": float(expected),
+            }
+        )
     return cases
 
 
@@ -207,3 +242,19 @@ def test_in_memory_credit_ledger_four_decimal_rounding_parity() -> None:
     r5 = ledger.reserve({"user_id": "u_frac", "estimated_inr": 0.2, "policy": policy})
     assert r5["ok"] is True
     assert abs(ledger.get_percent_used("u_frac", policy)["percent_used"] - 100.0) < 1e-6
+
+
+def test_credit_rounding_matches_shared_fixtures_and_allows_boundary_reserve() -> None:
+    for case in _load_credit_rounding_cases():
+        assert round_inr4(case["input"]) == case["expected"], case["name"]
+
+    ledger = InMemoryCreditLedger()
+    policy: CreditPolicy = {
+        "daily_limit_inr": 0.3,
+        "expires_at_iso": "2026-12-31T23:59:00Z",
+        "now": datetime(2026, 12, 26, 10, 0, tzinfo=UTC),
+    }
+    res = ledger.reserve(
+        {"user_id": "u_round_boundary", "estimated_inr": 0.30005, "policy": policy}
+    )
+    assert res["ok"] is True

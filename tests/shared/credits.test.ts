@@ -3,6 +3,7 @@ import rawFixtures from "../fixtures/schema-cases.json" with { type: "json" };
 import {
   InMemoryCreditLedger,
   evaluateCreditPolicy,
+  roundInr4,
 } from "../../src/worker/credits.js";
 
 interface CreditPolicyCase {
@@ -14,9 +15,18 @@ interface CreditPolicyCase {
   readonly responseCode?: string;
 }
 
-const creditPolicyCases = (
-  rawFixtures as { readonly creditPolicyCases: readonly CreditPolicyCase[] }
-).creditPolicyCases;
+interface CreditRoundingCase {
+  readonly name: string;
+  readonly input: number;
+  readonly expected: number;
+}
+
+const fixtures = rawFixtures as {
+  readonly creditPolicyCases: readonly CreditPolicyCase[];
+  readonly creditRoundingCases: readonly CreditRoundingCase[];
+};
+const creditPolicyCases = fixtures.creditPolicyCases;
+const creditRoundingCases = fixtures.creditRoundingCases;
 
 describe("daily INR credit ledger and fail-closed expiry", () => {
   it("fails closed with 402 when daily limit or expiry is missing, invalid, or expired", () => {
@@ -180,6 +190,21 @@ describe("daily INR credit ledger and fail-closed expiry", () => {
     const r5 = ledger.reserve({ userId: "u_frac", estimatedInr: 0.2, policy });
     expect(r5.ok).toBe(true);
     expect(ledger.getPercentUsed("u_frac", policy).percentUsed).toBeCloseTo(100, 5);
+  });
+
+  it("matches shared fifth-decimal IEEE-754 rounding fixtures and allows 0.30005 against 0.3 limit", () => {
+    for (const tc of creditRoundingCases) {
+      expect(roundInr4(tc.input), tc.name).toBe(tc.expected);
+    }
+
+    const ledger = new InMemoryCreditLedger();
+    const policy = {
+      dailyLimitInr: 0.3,
+      expiresAtIso: "2026-12-31T23:59:00Z",
+      nowMs: Date.parse("2026-12-26T10:00:00Z"),
+    };
+    const res = ledger.reserve({ userId: "u_round_boundary", estimatedInr: 0.30005, policy });
+    expect(res.ok).toBe(true);
   });
 
   it("fails closed without throwing RangeError on out-of-range finite epochs", () => {

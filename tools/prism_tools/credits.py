@@ -27,11 +27,21 @@ def _is_valid_number(value: float) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
 
 
-def _round_inr4(value: float) -> float:
+def round_inr4(value: float) -> float:
+    """Round finite INR values to 4 decimals using IEEE-754 binary float semantics."""
     if not _is_valid_number(value) or abs(value) >= 1e15:
         return float(value)
-    rounded = float(Decimal(str(value)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
+    rounded = float(
+        Decimal.from_float(float(value)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+    )
     return 0.0 if rounded == 0.0 else rounded
+
+
+_round_inr4 = round_inr4
+
+
+def _truncate_to_milliseconds(value: datetime) -> datetime:
+    return value.replace(microsecond=(value.microsecond // 1000) * 1000)
 
 
 def _parse_strict_iso_with_timezone(value: str) -> datetime | None:
@@ -44,7 +54,7 @@ def _parse_strict_iso_with_timezone(value: str) -> datetime | None:
         return None
     if parsed.tzinfo is None:
         return None
-    return parsed
+    return _truncate_to_milliseconds(parsed)
 
 
 def _evaluate_credit_policy_detail(
@@ -61,7 +71,9 @@ def _evaluate_credit_policy_detail(
     expires = _parse_strict_iso_with_timezone(expires_at_iso)
     if expires is None:
         return {"allowed": False, "response_code": "HOSTED_CREDITS_DISABLED"}
-    now_utc = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
+    now_utc = _truncate_to_milliseconds(
+        now if now.tzinfo is not None else now.replace(tzinfo=UTC)
+    )
     if now_utc >= expires:
         return {"allowed": False, "response_code": "HOSTED_CREDITS_EXPIRED"}
     return {"allowed": True}
