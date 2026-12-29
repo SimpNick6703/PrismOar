@@ -222,7 +222,7 @@ function renderEnvironment(cursor: Cursor, envName: string, body: string, depth:
       return makeNode("mtr", cells);
     });
   const table = makeNode("mtable", trNodes);
-  const delims = ENV_DELIMITERS[envName];
+  const delims = ENV_DELIMITERS.get(envName);
   if (delims === undefined) return table;
   const [left, right] = delims;
   const children: MathNode[] = [makeNode("mo", left), table];
@@ -270,7 +270,7 @@ function parseCommand(cursor: Cursor, depth: number): AtomResult {
   }
   if (cmd === "mathbb") {
     const raw = readBracedRaw(cursor).trim();
-    return makeAtom(makeNode("mi", BLACKBOARD_MAP[raw] ?? raw));
+    return makeAtom(makeNode("mi", BLACKBOARD_MAP.get(raw) ?? raw));
   }
   if (cmd === "left" || cmd === "right") {
     skipWhitespace(cursor);
@@ -282,7 +282,7 @@ function parseCommand(cursor: Cursor, depth: number): AtomResult {
     if (nextCh === "\\") {
       cursor.pos += 1;
       const delim = readCommandName(cursor);
-      return makeAtom(makeNode("mo", GREEK_AND_SYMBOLS[delim]?.ch ?? delim));
+      return makeAtom(makeNode("mo", GREEK_AND_SYMBOLS.get(delim)?.ch ?? delim));
     }
     cursor.pos += nextCh.length;
     return makeAtom(makeNode("mo", nextCh));
@@ -295,21 +295,21 @@ function parseCommand(cursor: Cursor, depth: number): AtomResult {
     cursor.pos = match.afterEnd;
     return makeAtom(renderEnvironment(cursor, envName, body, depth + 1));
   }
-  const spaceWidth = SPACING_WIDTHS[cmd];
+  const spaceWidth = SPACING_WIDTHS.get(cmd);
   if (spaceWidth !== undefined) return makeAtom(makeNode("mspace", null, { width: spaceWidth }));
   if (ESCAPED_PUNCTUATION.has(cmd)) return makeAtom(makeNode("mo", cmd));
   if (cmd === "\\") return makeAtom(makeNode("mo", " "));
 
-  const accent = ACCENT_MAP[cmd];
+  const accent = ACCENT_MAP.get(cmd);
   if (accent !== undefined) {
     const base = parseSubExpr(cursor, readBracedRaw(cursor), depth + 1);
     return makeAtom(
       makeNode(cmd === "underline" ? "munder" : "mover", [base, makeNode("mo", accent, { accent: "true" })]),
     );
   }
-  const bigOp = BIG_OPERATORS[cmd];
+  const bigOp = BIG_OPERATORS.get(cmd);
   if (bigOp !== undefined) return makeAtom(makeNode("mo", bigOp, { largeop: "true" }), true);
-  const sym = GREEK_AND_SYMBOLS[cmd];
+  const sym = GREEK_AND_SYMBOLS.get(cmd);
   if (sym !== undefined) return makeAtom(makeNode(sym.tag, sym.ch));
   if (FUNCTION_NAMES.has(cmd)) return makeAtom(makeNode("mi", cmd, { mathvariant: "normal" }));
   return makeAtom(makeNode("mi", `\\${cmd}`));
