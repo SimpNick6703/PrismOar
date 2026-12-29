@@ -157,8 +157,8 @@ export function parseApiErrorDetail(value: unknown): ApiErrorDetail | null {
 }
 
 /**
- * Validates an unknown JSON payload against the `ApiEnvelope<TData>` wire format
- * and validates non-null `data` (and all `success: true` data) with `parseData`.
+ * Validates an unknown JSON payload against the `ApiEnvelope<TData>` wire format,
+ * enforcing mutually exclusive `success`/`data`/`error` branches.
  */
 export function parseApiEnvelope<TData>(
   value: unknown,
@@ -188,42 +188,48 @@ export function parseApiEnvelope<TData>(
   }
 
   const rawError = rec["error"];
-  let error: ApiErrorDetail | null = null;
-  if (rawError !== null) {
-    error = parseApiErrorDetail(rawError);
-    if (error === null) {
-      return null;
-    }
-  }
-
   const rawData = rec["data"];
-  let data: TData | null = null;
-  if (rawData === null) {
-    if (success) {
+
+  if (success) {
+    if (rawError !== null || rawData === null) {
       return null;
     }
-    data = null;
-  } else {
     const parsedData = parseData(rawData);
     if (parsedData === null) {
       return null;
     }
-    data = parsedData;
+    return {
+      success: true,
+      statusCode,
+      responseCode,
+      message,
+      requestId,
+      timestamp,
+      data: parsedData,
+      error: null,
+    };
   }
 
+  if (rawData !== null || rawError === null) {
+    return null;
+  }
+  const error = parseApiErrorDetail(rawError);
+  if (error === null) {
+    return null;
+  }
   return {
-    success,
+    success: false,
     statusCode,
     responseCode,
     message,
     requestId,
     timestamp,
-    data,
+    data: null,
     error,
   };
 }
 
-const parseLearningMode = parseLiteral<LearningModeId>("diagnose", "guided_chat", "quest");
+const parseLearningMode = /*#__PURE__*/ parseLiteral<LearningModeId>("diagnose", "guided_chat", "quest");
 
 function parseGraphNode(value: unknown): GraphNode | null {
   const rec = parseRecord(value);
@@ -267,9 +273,9 @@ function parseBundleFile(value: unknown): BundleFile | null {
   return { path, content };
 }
 
-const parseGraphNodes = parseArray(parseGraphNode);
-const parseGraphEdges = parseArray(parseGraphEdge);
-const parseBundleFiles = parseArray(parseBundleFile);
+const parseGraphNodes = /*#__PURE__*/ parseArray(parseGraphNode);
+const parseGraphEdges = /*#__PURE__*/ parseArray(parseGraphEdge);
+const parseBundleFiles = /*#__PURE__*/ parseArray(parseBundleFile);
 
 /**
  * Structurally parses an unknown JSON value into a `CartridgeBundle` and runs

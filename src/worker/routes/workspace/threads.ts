@@ -1,6 +1,6 @@
 import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope, type ApiEnvelope } from "../../../shared/api-envelope.js";
-import { isValidLearningMode } from "../../../shared/modes/registry.js";
+import { isValidLearningMode } from "../../../shared/modes/mode-ids.js";
 import { asTrimmedString, parseRecord } from "../../../shared/runtime-guards.js";
 import { writeAuditLog } from "../../audit.js";
 import { searchTranscriptFts } from "../../compaction.js";

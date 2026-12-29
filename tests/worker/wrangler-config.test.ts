@@ -4,6 +4,7 @@ import headersRaw from "../../public/_headers?raw";
 
 interface WranglerConfig {
   readonly minify?: boolean;
+  readonly keep_names?: boolean;
   readonly workers_dev?: boolean;
   readonly preview_urls?: boolean;
   readonly assets?: {
@@ -15,10 +16,11 @@ interface WranglerConfig {
 }
 
 describe("wrangler.jsonc and public/_headers configuration", () => {
-  it("enables minification, configures SPA fallback, omits unused ASSETS binding, and keeps API/auth worker-first", () => {
+  it("enables minification, disables keep_names, configures SPA fallback, omits unused ASSETS binding, and keeps API/auth worker-first", () => {
     const parsed = JSON.parse(wranglerRaw) as WranglerConfig;
 
     expect(parsed.minify).toBe(true);
+    expect(parsed.keep_names).toBe(false);
     expect(parsed.workers_dev).toBe(false);
     expect(parsed.preview_urls).toBe(false);
     expect(parsed.assets?.directory).toBe("dist/client");

@@ -79,7 +79,12 @@ describe("format-time (system local timezone)", () => {
       expect(() => utcDateKey(badMs)).not.toThrow();
       expect(utcDateKey(badMs)).toBe("1970-01-01");
     }
-    expect(() => utcDateKey(8_640_000_000_000_000)).not.toThrow();
-    expect(() => utcDateKey(-8_640_000_000_000_000)).not.toThrow();
+    expect(utcDateKey(8_640_000_000_000_000)).toBe("1970-01-01");
+    expect(utcDateKey(-8_640_000_000_000_000)).toBe("1970-01-01");
+    expect(utcDateKey(Date.parse("-000001-12-31T23:59:59.999Z"))).toBe("1970-01-01");
+    expect(utcDateKey(Date.parse("+010000-01-01T00:00:00.000Z"))).toBe("1970-01-01");
+
+    expect(utcDateKey(Date.parse("0000-01-01T00:00:00.000Z"))).toBe("0000-01-01");
+    expect(utcDateKey(Date.parse("9999-12-31T23:59:59.999Z"))).toBe("9999-12-31");
   });
 });

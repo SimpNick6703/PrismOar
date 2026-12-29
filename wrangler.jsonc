@@ -4,6 +4,7 @@
   "main": "src/worker/index.ts",
   "compatibility_date": "2026-12-24",
   "minify": true,
+  "keep_names": false,
   "workers_dev": false,
   "preview_urls": false,
   "routes": [
