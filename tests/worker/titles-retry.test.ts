@@ -2,10 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import { generateThreadTitle, mergeChatUsage, sanitizeTitle } from "../../src/worker/titles.js";
 
 describe("LLM thread title generation", () => {
-  it("strips think blocks, emojis, quotes, and caps at 5 words", () => {
+  it("strips think blocks, emojis, quotes, trailing dashes, and caps at 5 words", () => {
     expect(sanitizeTitle('<think>reasoning here</think> "SQLite FTS5 Search Tuning Guide Now."')).toBe(
       "SQLite FTS5 Search Tuning Guide",
     );
+    expect(sanitizeTitle("Diagnosing elevated 502 spike -")).toBe("Diagnosing elevated 502 spike");
+    expect(sanitizeTitle("Diagnosing elevated 502 spike —")).toBe("Diagnosing elevated 502 spike");
   });
 
   it("uses max_tokens 256 and retries without reasoning_effort when first attempt is empty or 400", async () => {

@@ -100,11 +100,54 @@ export function isMapNodeTarget(target: EventTarget | null): boolean {
   return target.closest("[data-map-node='true']") !== null;
 }
 
+export const MIN_MAP_ZOOM = 0.45;
+export const MAX_MAP_ZOOM = 6;
+
+/**
+ * Computes the uniform SVG `xMidYMid meet` scale factor mapping SVG user
+ * units to rendered CSS pixels inside the map viewport.
+ */
+export function computeMapBaseScale(
+  canvasW: number,
+  canvasH: number,
+  viewportW: number,
+  viewportH: number,
+): number {
+  if (
+    !Number.isFinite(canvasW) ||
+    canvasW <= 0 ||
+    !Number.isFinite(canvasH) ||
+    canvasH <= 0 ||
+    !Number.isFinite(viewportW) ||
+    viewportW <= 0 ||
+    !Number.isFinite(viewportH) ||
+    viewportH <= 0
+  ) {
+    return 1;
+  }
+  const scale = Math.min(viewportW / canvasW, viewportH / canvasH);
+  return scale > 0 ? scale : 1;
+}
+
+/**
+ * Converts a pointer movement delta in CSS pixels into SVG user-space units
+ * so map panning tracks the cursor 1:1 regardless of SVG downscaling.
+ */
+export function screenDeltaToSvgDelta(deltaCssPx: number, baseScale: number): number {
+  if (!Number.isFinite(deltaCssPx)) {
+    return 0;
+  }
+  if (!Number.isFinite(baseScale) || baseScale <= 0) {
+    return deltaCssPx;
+  }
+  return deltaCssPx / baseScale;
+}
+
 /**
  * Clamps map canvas zoom level for wheel zoom interactions.
  */
 export function clampZoom(currentZoom: number, deltaY: number): number {
   const safeZoom = Number.isFinite(currentZoom) ? currentZoom : 1;
-  const factor = deltaY < 0 ? 1.12 : 0.89;
-  return Math.max(0.45, Math.min(2.5, Number((safeZoom * factor).toFixed(2))));
+  const factor = deltaY < 0 ? 1.15 : 0.87;
+  return Math.max(MIN_MAP_ZOOM, Math.min(MAX_MAP_ZOOM, Number((safeZoom * factor).toFixed(2))));
 }

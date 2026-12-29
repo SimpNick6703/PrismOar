@@ -1,7 +1,17 @@
 import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope } from "../../../shared/api-envelope.js";
 import {
+  DEFAULT_PLATFORM_OTLP_FIELDS,
+  DEFAULT_USER_OTLP_FIELDS,
+  DEFAULT_USER_OTLP_PREFERENCES,
+  normalizeOtlpAuthHeader,
+  parseOtlpExportFields,
+  type OtlpExportFields,
+  type UserOtlpPreferences,
+} from "../../../shared/otlp-config.js";
+import {
   asTrimmedString,
+  parseBoolean,
   parseFiniteNumber,
   parseRecord,
   parseString,
@@ -45,6 +55,60 @@ interface UserOtlpTestRow {
 interface EncryptedSecretRow {
   readonly ciphertext: string;
   readonly iv: string;
+}
+
+interface UserOtlpPrefsRow {
+  readonly platform_otlp_opt_out: number;
+  readonly platform_fields_json: string;
+  readonly user_fields_json: string;
+}
+
+function parseUserOtlpPrefsRow(value: unknown): UserOtlpPrefsRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const optOut = parseFiniteNumber(rec["platform_otlp_opt_out"]);
+  const platformFieldsJson = parseString(rec["platform_fields_json"]);
+  const userFieldsJson = parseString(rec["user_fields_json"]);
+  if (optOut === null || platformFieldsJson === null || userFieldsJson === null) {
+    return null;
+  }
+  return {
+    platform_otlp_opt_out: optOut,
+    platform_fields_json: platformFieldsJson,
+    user_fields_json: userFieldsJson,
+  };
+}
+
+function toUserOtlpPreferences(row: UserOtlpPrefsRow | null): UserOtlpPreferences {
+  if (row === null) {
+    return DEFAULT_USER_OTLP_PREFERENCES;
+  }
+  return {
+    platformOptOut: row.platform_otlp_opt_out === 1,
+    platformFields: parseOtlpExportFields(row.platform_fields_json, DEFAULT_PLATFORM_OTLP_FIELDS),
+    userFields: parseOtlpExportFields(row.user_fields_json, DEFAULT_USER_OTLP_FIELDS),
+  };
+}
+
+function parseStrictFieldsInput(
+  raw: unknown,
+  fallback: OtlpExportFields,
+): OtlpExportFields | null {
+  if (raw === undefined) {
+    return fallback;
+  }
+  const rec = parseRecord(raw);
+  if (rec === null) {
+    return null;
+  }
+  const model = rec["model"] === undefined ? fallback.model : parseBoolean(rec["model"]);
+  const tokens = rec["tokens"] === undefined ? fallback.tokens : parseBoolean(rec["tokens"]);
+  const routing = rec["routing"] === undefined ? fallback.routing : parseBoolean(rec["routing"]);
+  const content = rec["content"] === undefined ? fallback.content : parseBoolean(rec["content"]);
+  if (model === null || tokens === null || routing === null || content === null) {
+    return null;
+  }
+  return { model, tokens, routing, content };
 }
 
 function parseUserOtlpRow(value: unknown): UserOtlpRow | null {
@@ -127,22 +191,32 @@ export function registerWorkspaceUserOtlpRoutes(
       return auth.response;
     }
     const secretKey = userSecretKey(auth.session.userId);
-    const row = await auth.db
-      .prepare(
-        `SELECT d.id, d.name, d.enabled, d.endpoint_url, d.auth_header_name,
-                CASE WHEN s.key IS NOT NULL THEN 1 ELSE 0 END AS has_auth,
-                d.updated_at, d.created_at
-         FROM otlp_destinations d
-         JOIN otlp_destination_owners o ON o.destination_id = d.id
-         LEFT JOIN encrypted_secrets s ON s.key = ?2
-         WHERE o.owner_user_id = ?1
-         ORDER BY d.updated_at DESC
-         LIMIT 1`,
-      )
-      .bind(auth.session.userId, secretKey)
-      .first<unknown>();
+    const [destRes, prefsRes] = await auth.db.batch([
+      auth.db
+        .prepare(
+          `SELECT d.id, d.name, d.enabled, d.endpoint_url, d.auth_header_name,
+                  CASE WHEN s.key IS NOT NULL THEN 1 ELSE 0 END AS has_auth,
+                  d.updated_at, d.created_at
+           FROM otlp_destinations d
+           JOIN otlp_destination_owners o ON o.destination_id = d.id
+           LEFT JOIN encrypted_secrets s ON s.key = ?2
+           WHERE o.owner_user_id = ?1
+           ORDER BY d.updated_at DESC
+           LIMIT 1`,
+        )
+        .bind(auth.session.userId, secretKey),
+      auth.db
+        .prepare(
+          `SELECT platform_otlp_opt_out, platform_fields_json, user_fields_json
+           FROM user_otlp_preferences
+           WHERE user_id = ?1
+           LIMIT 1`,
+        )
+        .bind(auth.session.userId),
+    ]);
 
-    const parsed = parseUserOtlpRow(row);
+    const parsed = readBatchRows(destRes, parseUserOtlpRow)[0] ?? null;
+    const prefsRow = readBatchRows(prefsRes, parseUserOtlpPrefsRow)[0] ?? null;
     return jsonResponse(
       requestId,
       okEnvelope({
@@ -161,11 +235,101 @@ export function registerWorkspaceUserOtlpRoutes(
                   createdAt: parsed.created_at,
                 }
               : null,
+          preferences: toUserOtlpPreferences(prefsRow),
         },
         message:
           parsed !== null
             ? "Custom OTLP destination loaded."
             : "No custom OTLP destination configured.",
+      }),
+    );
+  });
+
+  app.put("/api/me/observability/preferences", async (c: AppContext) => {
+    const requestId = c.get("requestId");
+    const auth = await requireSession(c);
+    if (!auth.ok) {
+      return auth.response;
+    }
+    const csrfErr = await requireCsrf(c, auth.session);
+    if (csrfErr !== null) {
+      return csrfErr;
+    }
+    const bounded = await readBoundedJsonRecord(c, 8 * 1024);
+    if (!bounded.ok) {
+      return bounded.response;
+    }
+    const body = bounded.data;
+    if (body === null) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 400,
+          responseCode: "INVALID_OTLP_PREFERENCES",
+          message: "Request body must be a JSON object.",
+          retryable: false,
+        }),
+      );
+    }
+    const existingRow = parseUserOtlpPrefsRow(
+      await auth.db
+        .prepare(
+          `SELECT platform_otlp_opt_out, platform_fields_json, user_fields_json
+           FROM user_otlp_preferences
+           WHERE user_id = ?1
+           LIMIT 1`,
+        )
+        .bind(auth.session.userId)
+        .first<unknown>(),
+    );
+    const existing = toUserOtlpPreferences(existingRow);
+    const platformOptOut =
+      body["platformOptOut"] === undefined
+        ? existing.platformOptOut
+        : parseBoolean(body["platformOptOut"]);
+    const platformFields = parseStrictFieldsInput(body["platformFields"], existing.platformFields);
+    const userFields = parseStrictFieldsInput(body["userFields"], existing.userFields);
+    if (platformOptOut === null || platformFields === null || userFields === null) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 400,
+          responseCode: "INVALID_OTLP_PREFERENCES",
+          message: "OTLP preference flags must be booleans.",
+          retryable: false,
+        }),
+      );
+    }
+
+    const now = Date.now();
+    await auth.db
+      .prepare(
+        `INSERT INTO user_otlp_preferences (
+           user_id, platform_otlp_opt_out, platform_fields_json, user_fields_json, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(user_id) DO UPDATE SET
+           platform_otlp_opt_out = excluded.platform_otlp_opt_out,
+           platform_fields_json = excluded.platform_fields_json,
+           user_fields_json = excluded.user_fields_json,
+           updated_at = excluded.updated_at`,
+      )
+      .bind(
+        auth.session.userId,
+        platformOptOut ? 1 : 0,
+        JSON.stringify(platformFields),
+        JSON.stringify(userFields),
+        now,
+      )
+      .run();
+
+    return jsonResponse(
+      requestId,
+      okEnvelope({
+        requestId,
+        data: { platformOptOut, platformFields, userFields },
+        message: "OTLP export preferences saved.",
       }),
     );
   });
@@ -188,7 +352,12 @@ export function registerWorkspaceUserOtlpRoutes(
     const name = asTrimmedString(body?.["name"]);
     const endpointUrl = asTrimmedString(body?.["endpointUrl"]);
     const authHeaderName = asTrimmedString(body?.["authHeaderName"]) || "Authorization";
-    const authorization = asTrimmedString(body?.["authorization"]);
+    const rawAuthorization = asTrimmedString(body?.["authorization"]);
+    const { value: authorization, normalized: authSchemeNormalized } = normalizeOtlpAuthHeader(
+      endpointUrl,
+      authHeaderName,
+      rawAuthorization,
+    );
     const clearAuth = body?.["clearAuth"] === true;
     const enabled = body?.["enabled"] === false ? 0 : 1;
 
@@ -332,6 +501,7 @@ export function registerWorkspaceUserOtlpRoutes(
           endpointUrl,
           authHeaderName,
           hasAuth: hasAuthRow !== null,
+          authSchemeNormalized,
           updatedAt: now,
           createdAt: now,
         },
@@ -447,7 +617,7 @@ export function registerWorkspaceUserOtlpRoutes(
       requestId,
       startTimeUnixNano: nowNano,
       endTimeUnixNano: nowNano,
-      attributes: { "prismoar.test": true },
+      attributes: { "prismoar.probe": true, "prismoar.test": true },
     });
     const [result] = await exportToDestinations(
       [

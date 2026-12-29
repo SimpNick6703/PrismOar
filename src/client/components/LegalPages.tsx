@@ -52,10 +52,12 @@ export function LegalPages({ kind }: LegalPageProps): ReactElement {
             live only in browser sessionStorage and clear on tab close.
           </li>
           <li>
-            Users may optionally configure one personal HTTPS OTLP observability destination in
-            Settings. When enabled, redacted turn-level metadata spans (no prompt or reply text)
-            are exported to that endpoint; any authorization header is stored write-only with
-            AES-256-GCM encryption in D1.
+            Platform (system) OTLP tracing defaults to full secret-redacted turn traces (model,
+            tokens, routing, system prompt, user input, and assistant reply) until you opt out or
+            uncheck specific fields in Settings. Users may also configure one personal HTTPS OTLP
+            observability destination receiving their own input, assistant reply, and GenAI
+            metadata by default — PrismOar system prompts are never sent to personal destinations.
+            Any authorization header is stored write-only with AES-256-GCM encryption in D1.
           </li>
           <li>
             Bulbul TTS speech synthesis (POST /api/tts) forwards up to 2,000 characters of

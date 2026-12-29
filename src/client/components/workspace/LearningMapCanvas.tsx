@@ -9,13 +9,20 @@ import {
   type ReactElement,
 } from "react";
 import type { LearningMap as LearningMapModel } from "../../../shared/learning-map.js";
-import { clampZoom, isMapNodeTarget } from "../../workspace-state.js";
+import {
+  clampZoom,
+  computeMapBaseScale,
+  isMapNodeTarget,
+  MAX_MAP_ZOOM,
+  MIN_MAP_ZOOM,
+  screenDeltaToSvgDelta,
+} from "../../workspace-state.js";
 import { PanelHeader } from "../PanelHeader.js";
 import { LearningMapSvgContent, statusTagForNode } from "./LearningMapSvgContent.js";
 import { MAP_NODE_HEIGHT, PAN_STEP_PX, type Orientation } from "./parsers.js";
 
-export const MIN_MAP_NODE_TARGET_PX = 24;
-export const MAX_MAP_ZOOM = 2.5;
+export { MAX_MAP_ZOOM };
+export const MIN_MAP_NODE_TARGET_PX = 36;
 
 /**
  * Computes the minimum initial zoom level needed so interactive Learning Map
@@ -94,6 +101,8 @@ export const LearningMapCanvas = memo(function LearningMapCanvas({
   const zoomRef = useRef(zoom);
   const panRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const canvasSizeRef = useRef<{ w: number; h: number }>({ w: canvasW, h: canvasH });
+  const nodeCoordsRef = useRef(nodeCoords);
+  const selectedNodeIdRef = useRef(selectedNodeId);
   const dragRef = useRef<{
     active: boolean;
     startX: number;
@@ -102,11 +111,23 @@ export const LearningMapCanvas = memo(function LearningMapCanvas({
     originY: number;
     currentX: number;
     currentY: number;
-  }>({ active: false, startX: 0, startY: 0, originX: 0, originY: 0, currentX: 0, currentY: 0 });
+    baseScale: number;
+  }>({
+    active: false,
+    startX: 0,
+    startY: 0,
+    originX: 0,
+    originY: 0,
+    currentX: 0,
+    currentY: 0,
+    baseScale: 1,
+  });
 
   zoomRef.current = zoom;
   panRef.current = { x: pan.x, y: pan.y };
   canvasSizeRef.current = { w: canvasW, h: canvasH };
+  nodeCoordsRef.current = nodeCoords;
+  selectedNodeIdRef.current = selectedNodeId;
 
   const formatMapTransform = useCallback(
     (x: number, y: number, scale: number, w: number, h: number): string => {
@@ -142,12 +163,30 @@ export const LearningMapCanvas = memo(function LearningMapCanvas({
 
   const resetLocalView = useCallback((): void => {
     const initialZoom = getInitialZoom();
+    let nextPan = { x: 0, y: 0 };
+    if (initialZoom > 1) {
+      const target = nodeCoordsRef.current.get(selectedNodeIdRef.current);
+      if (target !== undefined) {
+        nextPan = {
+          x: (canvasW / 2 - target.x) * initialZoom,
+          y: (canvasH / 2 - target.y) * initialZoom,
+        };
+      }
+    }
     setZoom(initialZoom);
-    setPan({ x: 0, y: 0 });
+    setPan(nextPan);
     zoomRef.current = initialZoom;
+    panRef.current = nextPan;
+    applyTransform(nextPan.x, nextPan.y, initialZoom);
+  }, [applyTransform, canvasH, canvasW, getInitialZoom]);
+
+  const fitMapToView = useCallback((): void => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    zoomRef.current = 1;
     panRef.current = { x: 0, y: 0 };
-    applyTransform(0, 0, initialZoom);
-  }, [applyTransform, getInitialZoom]);
+    applyTransform(0, 0, 1);
+  }, [applyTransform]);
 
   useEffect(() => {
     resetLocalView();
@@ -169,9 +208,16 @@ export const LearningMapCanvas = memo(function LearningMapCanvas({
   }, []);
 
   function handlePointerDown(e: PointerEvent<HTMLDivElement>): void {
-    if (isMapNodeTarget(e.target)) {
+    if (e.button !== 0 || isMapNodeTarget(e.target)) {
       return;
     }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const baseScale = computeMapBaseScale(
+      canvasSizeRef.current.w,
+      canvasSizeRef.current.h,
+      rect.width,
+      rect.height,
+    );
     dragRef.current = {
       active: true,
       startX: e.clientX,
@@ -180,7 +226,9 @@ export const LearningMapCanvas = memo(function LearningMapCanvas({
       originY: panRef.current.y,
       currentX: panRef.current.x,
       currentY: panRef.current.y,
+      baseScale,
     };
+    e.currentTarget.setAttribute("data-dragging", "true");
     e.currentTarget.setPointerCapture(e.pointerId);
   }
 
@@ -188,8 +236,16 @@ export const LearningMapCanvas = memo(function LearningMapCanvas({
     if (!dragRef.current.active) {
       return;
     }
-    const nextX = dragRef.current.originX + (e.clientX - dragRef.current.startX);
-    const nextY = dragRef.current.originY + (e.clientY - dragRef.current.startY);
+    const dxSvg = screenDeltaToSvgDelta(
+      e.clientX - dragRef.current.startX,
+      dragRef.current.baseScale,
+    );
+    const dySvg = screenDeltaToSvgDelta(
+      e.clientY - dragRef.current.startY,
+      dragRef.current.baseScale,
+    );
+    const nextX = dragRef.current.originX + dxSvg;
+    const nextY = dragRef.current.originY + dySvg;
     dragRef.current.currentX = nextX;
     dragRef.current.currentY = nextY;
     applyTransform(nextX, nextY, zoomRef.current);
@@ -203,6 +259,7 @@ export const LearningMapCanvas = memo(function LearningMapCanvas({
       panRef.current = { x: finalX, y: finalY };
       setPan({ x: finalX, y: finalY });
     }
+    e.currentTarget.removeAttribute("data-dragging");
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
@@ -211,8 +268,21 @@ export const LearningMapCanvas = memo(function LearningMapCanvas({
   }
 
   function panBy(dx: number, dy: number): void {
+    const viewport = panViewportRef.current;
+    const rect = viewport !== null ? viewport.getBoundingClientRect() : null;
+    const baseScale =
+      rect !== null
+        ? computeMapBaseScale(
+            canvasSizeRef.current.w,
+            canvasSizeRef.current.h,
+            rect.width,
+            rect.height,
+          )
+        : 1;
+    const scaledDx = screenDeltaToSvgDelta(dx, baseScale);
+    const scaledDy = screenDeltaToSvgDelta(dy, baseScale);
     setPan((prev) => {
-      const next = { x: prev.x + dx, y: prev.y + dy };
+      const next = { x: prev.x + scaledDx, y: prev.y + scaledDy };
       panRef.current = next;
       return next;
     });
@@ -282,7 +352,9 @@ export const LearningMapCanvas = memo(function LearningMapCanvas({
             type="button"
             className="btn btn-sm"
             aria-label="Zoom out"
-            onClick={() => setZoom((z) => Math.max(0.45, Number((z - 0.15).toFixed(2))))}
+            onClick={() =>
+              setZoom((z) => Math.max(MIN_MAP_ZOOM, Number((z / 1.25).toFixed(2))))
+            }
           >
             -
           </button>
@@ -291,9 +363,14 @@ export const LearningMapCanvas = memo(function LearningMapCanvas({
             type="button"
             className="btn btn-sm"
             aria-label="Zoom in"
-            onClick={() => setZoom((z) => Math.min(2.5, Number((z + 0.15).toFixed(2))))}
+            onClick={() =>
+              setZoom((z) => Math.min(MAX_MAP_ZOOM, Number((z * 1.25).toFixed(2))))
+            }
           >
             +
+          </button>
+          <button type="button" className="btn btn-sm" onClick={fitMapToView}>
+            Fit
           </button>
           <button type="button" className="btn btn-sm" onClick={resetLocalView}>
             Reset

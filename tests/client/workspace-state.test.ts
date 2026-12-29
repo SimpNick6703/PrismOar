@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   clampZoom,
+  computeMapBaseScale,
   formatSubmitError,
   isMapNodeTarget,
+  MAX_MAP_ZOOM,
   resolveModelsRefreshFailure,
   resolveSelectedModel,
   rollbackFailedMessage,
+  screenDeltaToSvgDelta,
   type WorkspaceMessage,
   type WorkspaceModelItem,
 } from "../../src/client/workspace-state.js";
@@ -70,11 +73,19 @@ describe("workspace-state pure helpers", () => {
     expect(isMapNodeTarget({} as EventTarget)).toBe(false);
   });
 
-  it("clamps zoom levels within [0.45, 2.5]", () => {
-    expect(clampZoom(1, -100)).toBe(1.12);
-    expect(clampZoom(1, 100)).toBe(0.89);
-    expect(clampZoom(2.5, -100)).toBe(2.5);
+  it("clamps zoom levels within [0.45, 6] and maps screen drag deltas 1:1 into SVG space", () => {
+    expect(MAX_MAP_ZOOM).toBe(6);
+    expect(clampZoom(1, -100)).toBe(1.15);
+    expect(clampZoom(1, 100)).toBe(0.87);
+    expect(clampZoom(6, -100)).toBe(6);
+    expect(clampZoom(2.5, -100)).toBeGreaterThan(2.5);
     expect(clampZoom(0.45, 100)).toBe(0.45);
-    expect(clampZoom(Number.NaN, -10)).toBe(1.12);
+    expect(clampZoom(Number.NaN, -10)).toBe(1.15);
+
+    const baseScale = computeMapBaseScale(320, 1920, 800, 640);
+    expect(baseScale).toBeCloseTo(1 / 3, 5);
+    expect(screenDeltaToSvgDelta(100, baseScale)).toBeCloseTo(300, 4);
+    expect(computeMapBaseScale(0, 500, 800, 600)).toBe(1);
+    expect(screenDeltaToSvgDelta(50, 0)).toBe(50);
   });
 });
