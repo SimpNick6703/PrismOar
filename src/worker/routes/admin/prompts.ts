@@ -1,8 +1,9 @@
 import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope } from "../../../shared/api-envelope.js";
-import { asTrimmedString } from "../../../shared/runtime-guards.js";
+import { asTrimmedString, parseFiniteNumber, parseRecord } from "../../../shared/runtime-guards.js";
 import { writeAuditLog } from "../../audit.js";
 import { sha256Hex } from "../../crypto.js";
+import { readBatchRows } from "../../d1-rows.js";
 import type { AppEnv } from "../../env.js";
 import {
   jsonResponse,
@@ -22,6 +23,21 @@ interface PromptVersionDbRow {
   readonly status: string;
   readonly created_by: string | null;
   readonly created_at: number;
+}
+
+const MAX_PROMPT_VERSION_ATTEMPTS = 3;
+
+function parseVersionNumberRow(value: unknown): { readonly version_number: number } | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const versionNumber = parseFiniteNumber(rec["version_number"]);
+  if (versionNumber === null) return null;
+  return { version_number: versionNumber };
+}
+
+function isUniqueConstraintError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /UNIQUE constraint failed|SQLITE_CONSTRAINT_UNIQUE/i.test(message);
 }
 
 /**
@@ -156,42 +172,104 @@ export function registerAdminPromptRoutes(
         }),
       );
     }
-    const latest = await auth.db
-      .prepare(`SELECT COALESCE(MAX(version_number), 0) AS max_v FROM prompt_versions WHERE prompt_slug = ?1`)
-      .bind(slug)
-      .first<{ max_v: number }>();
-    const nextVersion = (latest?.max_v ?? 0) + 1;
-    const versionId = `pv_${crypto.randomUUID()}`;
     const sha = await sha256Hex(contentMd);
-    const now = Date.now();
-    const stmts: D1PreparedStatement[] = [];
-    if (publish) {
+    let committedVersionId: string | null = null;
+    let committedVersionNumber: number | null = null;
+    let committedNow = Date.now();
+
+    for (let attempt = 1; attempt <= MAX_PROMPT_VERSION_ATTEMPTS; attempt += 1) {
+      const versionId = `pv_${crypto.randomUUID()}`;
+      const now = Date.now();
+      const stmts: D1PreparedStatement[] = [];
+      if (publish) {
+        stmts.push(
+          auth.db
+            .prepare(
+              `UPDATE prompt_versions
+               SET status = 'archived'
+               WHERE prompt_slug = ?1 AND status = 'published'`,
+            )
+            .bind(slug),
+        );
+      }
+      const insertStmtIndex = stmts.length;
       stmts.push(
         auth.db
           .prepare(
-            `UPDATE prompt_versions
-             SET status = 'archived'
-             WHERE prompt_slug = ?1 AND status = 'published'`,
+            `INSERT INTO prompt_versions (
+               id, prompt_slug, version_number, content_md, content_sha256, change_summary, status, created_by, created_at
+             )
+             SELECT ?1, ?2, COALESCE(MAX(version_number), 0) + 1, ?3, ?4, ?5, ?6, ?7, ?8
+             FROM prompt_versions
+             WHERE prompt_slug = ?2
+             RETURNING version_number`,
           )
-          .bind(slug),
+          .bind(
+            versionId,
+            slug,
+            contentMd,
+            sha,
+            changeSummary,
+            publish ? "published" : "draft",
+            auth.session.userId,
+            now,
+          ),
+      );
+      if (publish) {
+        stmts.push(
+          auth.db
+            .prepare(`UPDATE prompts SET active_version_id = ?1, updated_by = ?2, updated_at = ?3 WHERE slug = ?4`)
+            .bind(versionId, auth.session.userId, now, slug),
+        );
+      }
+      try {
+        const batchResults = await auth.db.batch(stmts);
+        const insertedRow =
+          readBatchRows(batchResults[insertStmtIndex], parseVersionNumberRow)[0] ?? null;
+        if (insertedRow !== null) {
+          committedVersionNumber = insertedRow.version_number;
+        } else {
+          const fallbackRow = await auth.db
+            .prepare(`SELECT version_number FROM prompt_versions WHERE id = ?1 LIMIT 1`)
+            .bind(versionId)
+            .first<{ version_number: number }>();
+          committedVersionNumber = fallbackRow?.version_number ?? 1;
+        }
+        committedVersionId = versionId;
+        committedNow = now;
+        break;
+      } catch (err: unknown) {
+        if (!isUniqueConstraintError(err)) {
+          throw err;
+        }
+        if (attempt === MAX_PROMPT_VERSION_ATTEMPTS) {
+          return jsonResponse<null>(
+            requestId,
+            errorEnvelope({
+              requestId,
+              statusCode: 409,
+              responseCode: "PROMPT_VERSION_CONFLICT",
+              message: "Concurrent prompt version update conflicted. Please retry.",
+              retryable: true,
+            }),
+          );
+        }
+      }
+    }
+
+    if (committedVersionId === null || committedVersionNumber === null) {
+      return jsonResponse<null>(
+        requestId,
+        errorEnvelope({
+          requestId,
+          statusCode: 409,
+          responseCode: "PROMPT_VERSION_CONFLICT",
+          message: "Concurrent prompt version update conflicted. Please retry.",
+          retryable: true,
+        }),
       );
     }
-    stmts.push(
-      auth.db
-        .prepare(
-          `INSERT INTO prompt_versions (id, prompt_slug, version_number, content_md, content_sha256, change_summary, status, created_by, created_at)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
-        )
-        .bind(versionId, slug, nextVersion, contentMd, sha, changeSummary, publish ? "published" : "draft", auth.session.userId, now),
-    );
-    if (publish) {
-      stmts.push(
-        auth.db
-          .prepare(`UPDATE prompts SET active_version_id = ?1, updated_by = ?2, updated_at = ?3 WHERE slug = ?4`)
-          .bind(versionId, auth.session.userId, now, slug),
-      );
-    }
-    await auth.db.batch(stmts);
+
     await writeAuditLog(auth.db, {
       scope: "admin",
       actorUserId: auth.session.userId,
@@ -200,17 +278,17 @@ export function registerAdminPromptRoutes(
       action: publish ? "prompt.publish" : "prompt.draft",
       resourceType: "prompt",
       resourceId: slug,
-      summary: `${publish ? "Published" : "Drafted"} v${nextVersion} of ${slug}.`,
-      diff: { versionNumber: nextVersion, changeSummary },
+      summary: `${publish ? "Published" : "Drafted"} v${committedVersionNumber} of ${slug}.`,
+      diff: { versionNumber: committedVersionNumber, changeSummary },
       requestId,
-      nowMs: now,
+      nowMs: committedNow,
     });
     return jsonResponse(
       requestId,
       okEnvelope({
         requestId,
         statusCode: 201,
-        data: { id: versionId, versionNumber: nextVersion, published: publish },
+        data: { id: committedVersionId, versionNumber: committedVersionNumber, published: publish },
         message: "Prompt version saved.",
       }),
     );

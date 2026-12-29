@@ -222,15 +222,43 @@ export function registerAdminObservabilityRoutes(
         }),
       );
     }
+    const secretKey = `otlp.${id}.authorization`;
+    const row = await auth.db
+      .prepare(`SELECT ciphertext, iv FROM encrypted_secrets WHERE key = ?1`)
+      .bind(secretKey)
+      .first<{ ciphertext: string; iv: string }>();
     let authHeaderValue: string | undefined;
-    if (c.env.CREDENTIAL_ENCRYPTION_KEY !== undefined) {
-      const secretKey = `otlp.${id}.authorization`;
-      const row = await auth.db
-        .prepare(`SELECT ciphertext, iv FROM encrypted_secrets WHERE key = ?1`)
-        .bind(secretKey)
-        .first<{ ciphertext: string; iv: string }>();
-      if (row !== null) {
-        authHeaderValue = await decryptWithAad(row, c.env.CREDENTIAL_ENCRYPTION_KEY, secretKey);
+    if (row !== null) {
+      const encryptionKey = c.env.CREDENTIAL_ENCRYPTION_KEY ?? "";
+      if (encryptionKey.length === 0) {
+        return jsonResponse(
+          requestId,
+          okEnvelope({
+            requestId,
+            data: {
+              destinationId: id,
+              ok: false,
+              error: "CREDENTIAL_ENCRYPTION_KEY is not configured for this destination's stored secret.",
+            },
+            message: "Test span failed.",
+          }),
+        );
+      }
+      try {
+        authHeaderValue = await decryptWithAad(row, encryptionKey, secretKey);
+      } catch {
+        return jsonResponse(
+          requestId,
+          okEnvelope({
+            requestId,
+            data: {
+              destinationId: id,
+              ok: false,
+              error: "Stored OTLP authorization secret could not be decrypted. Re-save destination credentials.",
+            },
+            message: "Test span failed.",
+          }),
+        );
       }
     }
     const nowNano = `${Date.now()}000000`;
