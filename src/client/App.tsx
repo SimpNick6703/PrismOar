@@ -15,6 +15,7 @@ import { isStaticLegalRoute, useAppSession } from "./app/useAppSession.js";
 import { loadWorkspaceViewModule, useWorkspaceLaunch } from "./app/useWorkspaceLaunch.js";
 import { BlueprintLanding } from "./components/BlueprintLanding.js";
 import { CircuitMiniGame } from "./components/CircuitMiniGame.js";
+import { useRouteFocus } from "./focus-management.js";
 import {
   applyRouteDocumentMetadata,
   isUnmodifiedPrimaryClick,
@@ -72,6 +73,7 @@ function initialRoute(): RouteTab {
 export function App(): ReactElement {
   const [route, setRoute] = useState<RouteTab>(initialRoute);
   const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const mainRef = useRef<HTMLElement>(null);
   const routeRef = useRef<RouteTab>(route);
   routeRef.current = route;
   const signedInRef = useRef<boolean>(false);
@@ -136,6 +138,8 @@ export function App(): ReactElement {
     });
   }, [route, session.me]);
 
+  useRouteFocus(route, mainRef);
+
   const handleNavClick = useCallback(
     (event: MouseEvent<HTMLAnchorElement>, next: RouteTab): void => {
       if (!isUnmodifiedPrimaryClick(event)) {
@@ -170,6 +174,7 @@ export function App(): ReactElement {
       />
 
       <main
+        ref={mainRef}
         id="main-content"
         tabIndex={-1}
         className={`main-container${route === "workspace" ? " workspace-wide" : ""}`}

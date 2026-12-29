@@ -82,12 +82,13 @@ export function WorkspaceToolbar({
       window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, []);
+  }, [exportSummaryRef]);
 
   function closeExportMenu(): void {
     if (exportMenuRef.current !== null) {
       exportMenuRef.current.open = false;
     }
+    exportSummaryRef.current?.focus();
   }
 
   return (

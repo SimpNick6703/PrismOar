@@ -157,6 +157,7 @@ export function AuthPopover({
                   className="btn btn-sm"
                   onClick={() => {
                     onOpenChange(false);
+                    restoreFocus();
                     onToggleViewAs("enter");
                   }}
                 >
@@ -166,7 +167,11 @@ export function AuthPopover({
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() => onLogout()}
+                onClick={() => {
+                  onOpenChange(false);
+                  restoreFocus();
+                  onLogout();
+                }}
               >
                 Sign out
               </button>
