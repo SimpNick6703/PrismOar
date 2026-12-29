@@ -1,4 +1,9 @@
 import {
+  parseFiniteNumber,
+  parseRecord,
+  parseString,
+} from "../shared/runtime-guards.js";
+import {
   createChatCompletion,
   type ChatUsage,
   type OpenAiCompatConfig,
@@ -124,20 +129,50 @@ export function buildThreadScopedFtsQuery(threadId: string, rawQuery: string): s
 }
 
 /**
- * Searches archived/full thread messages via SQLite FTS5 BM25 ranking.
+ * Runtime parser for FTS5 transcript search rows returned by D1 queries and db.batch().
  */
-export async function searchTranscriptFts(
+export function parseTranscriptSearchRow(value: unknown): TranscriptSearchHit | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const messageId = parseString(rec["message_id"]);
+  const role = parseString(rec["role"]);
+  const snippet = parseString(rec["snippet"]);
+  const createdAt = parseFiniteNumber(rec["created_at"]);
+  const rank = parseFiniteNumber(rec["rank"]);
+  if (
+    messageId === null ||
+    role === null ||
+    snippet === null ||
+    createdAt === null ||
+    rank === null
+  ) {
+    return null;
+  }
+  return {
+    messageId,
+    role,
+    snippet,
+    createdAt,
+    rank,
+  };
+}
+
+/**
+ * Prepares a bounded thread-scoped FTS5 transcript search statement for standalone or db.batch() use.
+ * Returns null when the sanitized query is empty.
+ */
+export function buildTranscriptFtsStatement(
   db: D1Database,
   threadId: string,
   rawQuery: string,
   limit = 10,
-): Promise<TranscriptSearchHit[]> {
+): D1PreparedStatement | null {
   const scopedQuery = buildThreadScopedFtsQuery(threadId, rawQuery);
   if (scopedQuery.length === 0) {
-    return [];
+    return null;
   }
   const safeLimit = Math.max(1, Math.min(25, Math.floor(limit)));
-  const rows = await db
+  return db
     .prepare(
       `SELECT m.id AS message_id, m.role, snippet(messages_fts, 0, '[', ']', '...', 18) AS snippet,
               m.created_at, bm25(messages_fts, 1.0, 0.0) AS rank
@@ -147,22 +182,31 @@ export async function searchTranscriptFts(
        ORDER BY rank
        LIMIT ?3`,
     )
-    .bind(scopedQuery, threadId, safeLimit)
-    .all<{
-      message_id: string;
-      role: string;
-      snippet: string;
-      created_at: number;
-      rank: number;
-    }>();
+    .bind(scopedQuery, threadId, safeLimit);
+}
 
-  return (rows.results ?? []).map((row) => ({
-    messageId: row.message_id,
-    role: row.role,
-    snippet: row.snippet,
-    createdAt: row.created_at,
-    rank: row.rank,
-  }));
+/**
+ * Searches archived/full thread messages via SQLite FTS5 BM25 ranking.
+ */
+export async function searchTranscriptFts(
+  db: D1Database,
+  threadId: string,
+  rawQuery: string,
+  limit = 10,
+): Promise<TranscriptSearchHit[]> {
+  const stmt = buildTranscriptFtsStatement(db, threadId, rawQuery, limit);
+  if (stmt === null) {
+    return [];
+  }
+  const rows = await stmt.all<unknown>();
+  const hits: TranscriptSearchHit[] = [];
+  for (const rawRow of rows.results ?? []) {
+    const parsed = parseTranscriptSearchRow(rawRow);
+    if (parsed !== null) {
+      hits.push(parsed);
+    }
+  }
+  return hits;
 }
 
 export const COMPACTION_PRECHECK_SQL = `SELECT COUNT(*) AS cnt,

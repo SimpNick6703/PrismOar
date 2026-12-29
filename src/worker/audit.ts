@@ -1,3 +1,8 @@
+import {
+  parseFiniteNumber,
+  parseRecord,
+  parseString,
+} from "../shared/runtime-guards.js";
 import { redactObject } from "./security.js";
 
 export interface AuditLogInput {
@@ -12,6 +17,12 @@ export interface AuditLogInput {
   readonly diff?: Readonly<Record<string, unknown>> | undefined;
   readonly requestId?: string | undefined;
   readonly nowMs?: number | undefined;
+}
+
+export interface AuditLogQueryOptions {
+  readonly scope: "admin" | "user";
+  readonly actorUserId?: string | undefined;
+  readonly limit?: number | undefined;
 }
 
 export interface AuditLogEntry {
@@ -29,34 +40,67 @@ export interface AuditLogEntry {
   readonly createdAt: number;
 }
 
-/**
- * Appends a redacted record to the immutable audit_logs table.
- */
-export async function writeAuditLog(db: D1Database, input: AuditLogInput): Promise<void> {
+function buildAuditLogBindings(input: AuditLogInput): readonly unknown[] {
   const id = `aud_${crypto.randomUUID()}`;
   const diffJson = input.diff !== undefined ? JSON.stringify(redactObject(input.diff)) : null;
-  await db
+  return [
+    id,
+    input.scope,
+    input.actorUserId,
+    input.actorRole,
+    input.actorDisplay,
+    input.action,
+    input.resourceType,
+    input.resourceId ?? null,
+    input.summary,
+    diffJson,
+    input.requestId ?? null,
+    input.nowMs ?? Date.now(),
+  ];
+}
+
+/**
+ * Prepares an unconditional INSERT INTO audit_logs statement for use in db.batch().
+ */
+export function buildAuditLogStatement(
+  db: D1Database,
+  input: AuditLogInput,
+): D1PreparedStatement {
+  return db
     .prepare(
       `INSERT INTO audit_logs (
         id, scope, actor_user_id, actor_role, actor_display,
         action, resource_type, resource_id, summary, diff_json, request_id, created_at
       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`,
     )
-    .bind(
-      id,
-      input.scope,
-      input.actorUserId,
-      input.actorRole,
-      input.actorDisplay,
-      input.action,
-      input.resourceType,
-      input.resourceId ?? null,
-      input.summary,
-      diffJson,
-      input.requestId ?? null,
-      input.nowMs ?? Date.now(),
+    .bind(...buildAuditLogBindings(input));
+}
+
+/**
+ * Prepares a conditional INSERT INTO audit_logs statement that inserts only when
+ * the immediately preceding DML statement in the same db.batch() modified at least one row.
+ */
+export function buildConditionalAuditLogStatement(
+  db: D1Database,
+  input: AuditLogInput,
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT INTO audit_logs (
+        id, scope, actor_user_id, actor_role, actor_display,
+        action, resource_type, resource_id, summary, diff_json, request_id, created_at
+      )
+      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
+      WHERE changes() > 0`,
     )
-    .run();
+    .bind(...buildAuditLogBindings(input));
+}
+
+/**
+ * Appends a redacted record to the immutable audit_logs table.
+ */
+export async function writeAuditLog(db: D1Database, input: AuditLogInput): Promise<void> {
+  await buildAuditLogStatement(db, input).run();
 }
 
 function parseDiffJson(raw: string | null): Record<string, unknown> | null {
@@ -73,64 +117,110 @@ function parseDiffJson(raw: string | null): Record<string, unknown> | null {
   }
 }
 
+function parseNullableStringField(value: unknown): string | null | undefined {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  const str = parseString(value);
+  return str === null ? undefined : str;
+}
+
+/**
+ * Runtime parser for audit_logs rows returned by D1 queries and db.batch().
+ */
+export function parseAuditLogRow(value: unknown): AuditLogEntry | null {
+  const rec = parseRecord(value);
+  if (rec === null) return null;
+  const id = parseString(rec["id"]);
+  const scopeRaw = parseString(rec["scope"]);
+  const actorUserId = parseString(rec["actor_user_id"]);
+  const actorRole = parseString(rec["actor_role"]);
+  const actorDisplay = parseString(rec["actor_display"]);
+  const action = parseString(rec["action"]);
+  const resourceType = parseString(rec["resource_type"]);
+  const resourceId = parseNullableStringField(rec["resource_id"]);
+  const summary = parseString(rec["summary"]);
+  const diffJson = parseNullableStringField(rec["diff_json"]);
+  const requestId = parseNullableStringField(rec["request_id"]);
+  const createdAt = parseFiniteNumber(rec["created_at"]);
+  if (
+    id === null ||
+    (scopeRaw !== "admin" && scopeRaw !== "user") ||
+    actorUserId === null ||
+    actorRole === null ||
+    actorDisplay === null ||
+    action === null ||
+    resourceType === null ||
+    resourceId === undefined ||
+    summary === null ||
+    diffJson === undefined ||
+    requestId === undefined ||
+    createdAt === null
+  ) {
+    return null;
+  }
+  return {
+    id,
+    scope: scopeRaw,
+    actorUserId,
+    actorRole,
+    actorDisplay,
+    action,
+    resourceType,
+    resourceId,
+    summary,
+    diff: parseDiffJson(diffJson),
+    requestId,
+    createdAt,
+  };
+}
+
+/**
+ * Builds a bounded, role-scoped SELECT statement over audit_logs for standalone or db.batch() use.
+ */
+export function buildAuditLogQueryStatement(
+  db: D1Database,
+  options: AuditLogQueryOptions,
+): D1PreparedStatement {
+  const safeLimit = Math.max(1, Math.min(100, Math.floor(options.limit ?? 50)));
+  if (options.scope === "admin") {
+    return db
+      .prepare(
+        `SELECT id, scope, actor_user_id, actor_role, actor_display,
+                action, resource_type, resource_id, summary, diff_json, request_id, created_at
+         FROM audit_logs
+         WHERE scope = 'admin'
+         ORDER BY created_at DESC
+         LIMIT ?1`,
+      )
+      .bind(safeLimit);
+  }
+  return db
+    .prepare(
+      `SELECT id, scope, actor_user_id, actor_role, actor_display,
+              action, resource_type, resource_id, summary, diff_json, request_id, created_at
+       FROM audit_logs
+       WHERE scope = 'user' AND actor_user_id = ?1
+       ORDER BY created_at DESC
+       LIMIT ?2`,
+    )
+    .bind(options.actorUserId ?? "", safeLimit);
+}
+
 /**
  * Queries audit_logs strictly scoped by role (all admin logs vs own user logs).
  */
 export async function queryAuditLogs(
   db: D1Database,
-  options: { readonly scope: "admin" | "user"; readonly actorUserId?: string | undefined; readonly limit?: number | undefined },
+  options: AuditLogQueryOptions,
 ): Promise<AuditLogEntry[]> {
-  const safeLimit = Math.max(1, Math.min(100, Math.floor(options.limit ?? 50)));
-  const stmt =
-    options.scope === "admin"
-      ? db
-          .prepare(
-            `SELECT id, scope, actor_user_id, actor_role, actor_display,
-                    action, resource_type, resource_id, summary, diff_json, request_id, created_at
-             FROM audit_logs
-             WHERE scope = 'admin'
-             ORDER BY created_at DESC
-             LIMIT ?1`,
-          )
-          .bind(safeLimit)
-      : db
-          .prepare(
-            `SELECT id, scope, actor_user_id, actor_role, actor_display,
-                    action, resource_type, resource_id, summary, diff_json, request_id, created_at
-             FROM audit_logs
-             WHERE scope = 'user' AND actor_user_id = ?1
-             ORDER BY created_at DESC
-             LIMIT ?2`,
-          )
-          .bind(options.actorUserId ?? "", safeLimit);
-
-  const res = await stmt.all<{
-    id: string;
-    scope: "admin" | "user";
-    actor_user_id: string;
-    actor_role: string;
-    actor_display: string;
-    action: string;
-    resource_type: string;
-    resource_id: string | null;
-    summary: string;
-    diff_json: string | null;
-    request_id: string | null;
-    created_at: number;
-  }>();
-
-  return (res.results ?? []).map((row) => ({
-    id: row.id,
-    scope: row.scope,
-    actorUserId: row.actor_user_id,
-    actorRole: row.actor_role,
-    actorDisplay: row.actor_display,
-    action: row.action,
-    resourceType: row.resource_type,
-    resourceId: row.resource_id,
-    summary: row.summary,
-    diff: parseDiffJson(row.diff_json),
-    requestId: row.request_id,
-    createdAt: row.created_at,
-  }));
+  const res = await buildAuditLogQueryStatement(db, options).all<unknown>();
+  const entries: AuditLogEntry[] = [];
+  for (const rawRow of res.results ?? []) {
+    const parsed = parseAuditLogRow(rawRow);
+    if (parsed !== null) {
+      entries.push(parsed);
+    }
+  }
+  return entries;
 }

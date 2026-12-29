@@ -1,7 +1,10 @@
 import type { Hono } from "hono";
 import { errorEnvelope, okEnvelope } from "../../../shared/api-envelope.js";
 import { asTrimmedString } from "../../../shared/runtime-guards.js";
-import { writeAuditLog } from "../../audit.js";
+import {
+  buildAuditLogStatement,
+  buildConditionalAuditLogStatement,
+} from "../../audit.js";
 import { decryptWithAad, encryptWithAad } from "../../crypto.js";
 import type { AppEnv } from "../../env.js";
 import {
@@ -149,6 +152,19 @@ export function registerAdminObservabilityRoutes(
       )
       .bind(id, name, enabled, endpointUrl, authHeaderName, auth.session.userId, now, now);
 
+    const auditStmt = buildAuditLogStatement(auth.db, {
+      scope: "admin",
+      actorUserId: auth.session.userId,
+      actorRole: "admin",
+      actorDisplay: auth.session.displayName,
+      action: "otlp.create",
+      resourceType: "otlp_destination",
+      resourceId: id,
+      summary: `Created OTLP destination ${name}.`,
+      requestId,
+      nowMs: now,
+    });
+
     let hasAuth = false;
     if (authorization.length > 0 && encryptionKey.length > 0) {
       const secretKey = `otlp.${id}.authorization`;
@@ -167,23 +183,11 @@ export function registerAdminObservabilityRoutes(
           auth.session.userId,
           now,
         );
-      await auth.db.batch([insertDestinationStmt, insertSecretStmt]);
+      await auth.db.batch([insertDestinationStmt, insertSecretStmt, auditStmt]);
       hasAuth = true;
     } else {
-      await insertDestinationStmt.run();
+      await auth.db.batch([insertDestinationStmt, auditStmt]);
     }
-    await writeAuditLog(auth.db, {
-      scope: "admin",
-      actorUserId: auth.session.userId,
-      actorRole: "admin",
-      actorDisplay: auth.session.displayName,
-      action: "otlp.create",
-      resourceType: "otlp_destination",
-      resourceId: id,
-      summary: `Created OTLP destination ${name}.`,
-      requestId,
-      nowMs: now,
-    });
     return jsonResponse(
       requestId,
       okEnvelope({
@@ -299,6 +303,17 @@ export function registerAdminObservabilityRoutes(
     const id = c.req.param("id") ?? "";
     const [deleteDestRes] = await auth.db.batch([
       auth.db.prepare(`DELETE FROM otlp_destinations WHERE id = ?1`).bind(id),
+      buildConditionalAuditLogStatement(auth.db, {
+        scope: "admin",
+        actorUserId: auth.session.userId,
+        actorRole: "admin",
+        actorDisplay: auth.session.displayName,
+        action: "otlp.delete",
+        resourceType: "otlp_destination",
+        resourceId: id,
+        summary: `Deleted OTLP destination ${id}.`,
+        requestId,
+      }),
       auth.db.prepare(`DELETE FROM encrypted_secrets WHERE key = ?1`).bind(`otlp.${id}.authorization`),
     ]);
     if ((deleteDestRes?.meta.changes ?? 0) === 0) {
@@ -313,17 +328,6 @@ export function registerAdminObservabilityRoutes(
         }),
       );
     }
-    await writeAuditLog(auth.db, {
-      scope: "admin",
-      actorUserId: auth.session.userId,
-      actorRole: "admin",
-      actorDisplay: auth.session.displayName,
-      action: "otlp.delete",
-      resourceType: "otlp_destination",
-      resourceId: id,
-      summary: `Deleted OTLP destination ${id}.`,
-      requestId,
-    });
     return jsonResponse(
       requestId,
       okEnvelope({
