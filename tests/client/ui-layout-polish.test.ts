@@ -424,7 +424,7 @@ describe("mobile CSS stacking order, Export menu anchoring, and 24px target floo
     expect(exportPanelRule).toMatch(/max-width\s*:\s*none/);
   });
 
-  it("enforces --target-min (24px desktop, 28px mobile) across footer links and workspace header controls", () => {
+  it("enforces --target-min (24px desktop, 28px mobile) across footer links, workspace header controls, and settings inputs", () => {
     const rootRule = extractCssRuleBody(stylesCss, ":root");
     expect(rootRule).toMatch(/--target-min\s*:\s*24px/);
 
@@ -442,5 +442,21 @@ describe("mobile CSS stacking order, Export menu anchoring, and 24px target floo
       expect(rule, `${selector} min-height`).toMatch(/min-height\s*:\s*var\(--target-min\)/);
       expect(rule, `${selector} min-width`).toMatch(/min-width\s*:\s*var\(--target-min\)/);
     }
+
+    const checkRowRule = extractCssRuleBody(stylesCss, ".check-row");
+    expect(checkRowRule, ".check-row min-height").toMatch(/min-height\s*:\s*var\(--target-min\)/);
+
+    const checkRowCheckboxRule = extractCssRuleBody(stylesCss, '.check-row input[type="checkbox"]');
+    expect(checkRowCheckboxRule, '.check-row input[type="checkbox"] min-height').toMatch(
+      /min-height\s*:\s*var\(--target-min\)/,
+    );
+    expect(checkRowCheckboxRule, '.check-row input[type="checkbox"] min-width').toMatch(
+      /min-width\s*:\s*var\(--target-min\)/,
+    );
+
+    const rangeRule = extractCssRuleBody(stylesCss, 'input[type="range"]');
+    expect(rangeRule, 'input[type="range"] min-height').toMatch(
+      /min-height\s*:\s*var\(--target-min\)/,
+    );
   });
 });
