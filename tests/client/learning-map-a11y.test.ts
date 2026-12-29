@@ -257,7 +257,31 @@ describe("LearningMap accessible node hit targets", () => {
       MIN_MAP_NODE_TARGET_PX,
     );
 
-    // Extremely wide graph caps at MAX_MAP_ZOOM.
+    // Tall 10-node single-lane TD chain stays centered without empty horizontal margin.
+    const chain = {
+      nodes: Array.from({ length: 10 }, (_, idx) => ({
+        id: `n${idx}`,
+        label: `Step ${idx + 1}`,
+        kind: idx === 0 ? ("start" as const) : idx === 9 ? ("goal" as const) : ("checkpoint" as const),
+        status: idx === 0 ? ("covered" as const) : ("upcoming" as const),
+        depth: idx,
+        lane: 0,
+      })),
+      edges: Array.from({ length: 9 }, (_, idx) => ({
+        id: `e${idx}`,
+        src: `n${idx}`,
+        dst: `n${idx + 1}`,
+        style: "solid" as const,
+      })),
+    };
+    const chainLayout = computeMapLayout(chain, "TD");
+    expect(chainLayout.canvasW).toBeLessThanOrEqual(340);
+    for (const pos of chainLayout.nodeCoords.values()) {
+      expect(pos.x).toBeCloseTo(chainLayout.canvasW / 2, 2);
+    }
+
+    // Extremely wide graph caps at MAX_MAP_ZOOM (6).
+    expect(MAX_MAP_ZOOM).toBe(6);
     expect(computeMinInitialZoom(4000, 300, 360, 220)).toBe(MAX_MAP_ZOOM);
 
     // Non-positive or invalid dimensions safely fall back to 1.
