@@ -412,3 +412,37 @@ export function useListRemovalFocus({
 
   return { recordRemoval, clearPendingRemoval };
 }
+
+/**
+ * Pure resolver determining whether keyboard focus should move to the main
+ * landmark after a route render. Returns `false` on initial mount
+ * (`previousRoute === null`) and when the route is unchanged so the skip link
+ * remains first in Tab order on initial page load (WCAG 2.2 SC 2.4.3).
+ */
+export function shouldMoveFocusOnRouteChange(
+  previousRoute: string | null,
+  nextRoute: string,
+): boolean {
+  return previousRoute !== null && previousRoute !== nextRoute;
+}
+
+/**
+ * Moves keyboard focus to `<main id="main-content" tabIndex={-1}>` when the
+ * active client-side route changes after initial mount. Skips initial page
+ * load so browser focus stays at document start and the skip link remains
+ * first in Tab order (WCAG 2.2 SC 2.4.3).
+ */
+export function useRouteFocus(
+  route: string,
+  mainRef: RefObject<HTMLElement | null>,
+): void {
+  const previousRouteRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const previousRoute = previousRouteRef.current;
+    previousRouteRef.current = route;
+    if (shouldMoveFocusOnRouteChange(previousRoute, route)) {
+      mainRef.current?.focus();
+    }
+  }, [route, mainRef]);
+}
