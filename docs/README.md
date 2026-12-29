@@ -2,7 +2,7 @@
 
 **Project:** PrismOar (`prismoar.simpnick6703.dpdns.org`)  
 **Status:** Draft  
-**Last Updated:** 2026-12-26  
+**Last Updated:** 2026-12-30  
 
 ---
 
@@ -29,7 +29,7 @@
 | **Prompts Management** | Stored in D1 with CRUD API; **Markdown + XML-like role tags**; versioned history; **GitHub-style split diff viewer** with **hide-unchanged-lines** toggle |
 | **API Contract & Debugging** | Standard envelope (`success`, `statusCode`, `responseCode`, `message`, `requestId`, `timestamp`, `data`, `error`) + D1 `request_logs` keyed by `requestId` |
 | **API Auth** | `__Host-session` + CSRF for browser SPA; `API_AUTH_SECRET` (CF Worker secret, in `.env.example`) for authenticated programmatic API access |
-| **Observability** | Hot-pluggable **multi-destination OTLP/HTTP JSON** (`otlp_destinations`: Langfuse, Grafana, Honeycomb, Axiom, etc.); write-only AES-256-GCM encrypted `Authorization` in D1 (update/clear only, never viewable) |
+| **Observability** | Hot-pluggable **multi-destination OTLP/HTTP JSON** (`otlp_destinations` for Admin platform collectors + up to `1` user-owned custom destination via `otlp_destination_owners` in Settings); write-only AES-256-GCM encrypted auth header in D1 (update/clear only, never viewable) |
 | **Audit Logs** | Append-only redacted `audit_logs` (admins see all admins' CUD actions; users see own behavior/account changes gated by modular `audit.user_log_enabled` toggle) |
 | **WAL Postgres Sync** | `postgres_sync.mode` (`disabled \| http \| hyperdrive`) in Admin Console `app_settings`; D1 `wal_outbox` + **5-minute Cron (`*/5 * * * *`)** + manual Admin sync + hourly conditional flush (only synced rows `> d1_flush_after_days` when enabled) |
 | **Goal / Starters / Titles** | *Learn a New Skill*; 3 dev/system-designer starters, 3–5 personalized suggestions; `sarvam-105b` low-effort one-shot title (`<= 5` words, no emojis) |

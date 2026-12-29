@@ -1,7 +1,7 @@
 # PrismOar — Technical Architecture
 
 **Status:** Draft  
-**Last Updated:** 2026-12-26  
+**Last Updated:** 2026-12-30  
 **Companion Docs:** [MODULARITY.md](MODULARITY.md) · [STATE_MACHINES.md](STATE_MACHINES.md) · [DESIGN.md](DESIGN.md) · [FEATURES.md](FEATURES.md) · [ADRs](adr/README.md) · [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)
 
 ---
@@ -402,7 +402,7 @@ CREATE TABLE IF NOT EXISTS wal_sync_state (
 INSERT OR IGNORE INTO wal_sync_state (id, last_synced_seq) VALUES (1, 0);
 ```
 
-*(Plus `graph_nodes` and `graph_edges` indexed on `(graph_id, src)` / `(graph_id, dst)` for bounded `WITH RECURSIVE` queries, and `migrations/0002_seed_config.sql` seeding initial Markdown + XML-tagged prompts and default `app_settings` rows including `credits.daily_limit_inr`, `credits.expires_at`, `postgres_sync.mode`, `observability.max_active_destinations`, and `audit.user_log_enabled`.)*
+*(Plus `graph_nodes` and `graph_edges` indexed on `(graph_id, src)` / `(graph_id, dst)` for bounded `WITH RECURSIVE` queries, `migrations/0002_seed_config.sql` seeding initial Markdown + XML-tagged prompts and default `app_settings` rows, and `migrations/0007_user_otlp_destinations.sql` adding the idempotent `otlp_destination_owners(destination_id, owner_user_id, created_at)` mapping table with `idx_otlp_destination_owners_user` to separate user-owned custom OTLP destinations from platform destinations without `ALTER TABLE`.)*
 
 ---
 
@@ -481,8 +481,8 @@ sequenceDiagram
 
 * **Hot-Pluggable Destinations (`otlp_destinations`):** Modeled on vendor-neutral OTLP/HTTP JSON export (works with Langfuse, Grafana Cloud, Honeycomb, Axiom, Jaeger, or any OpenTelemetry Collector — zero vendor lock-in). Each destination stores `endpoint_url` (validated via `assertSafeHttpsUrl`), `auth_header_name` (default `Authorization`), optional non-secret custom headers (`headers_json`, deny-listing `authorization`, `proxy-authorization`, `cookie`, `host`, `content-length`, `transfer-encoding`, and `auth_header_name`), and optional non-secret OTel resource attributes/metadata (`resource_attrs_json`, merged with `service.name = "prismoar"`).
 * **Write-Only Encrypted Auth:** Each destination's secret header value (e.g., `Basic <base64(public:secret)>` for Langfuse or `Bearer <token>` for other collectors) is saved **exclusively** in D1 `encrypted_secrets` under `otlp.<id>.authorization` (AES-256-GCM, `AAD="secret:otlp.<id>.authorization"`). Read endpoints return strictly `hasAuth: true | false` — **zero characters** of the saved value can ever be viewed, only replaced or cleared.
-* **Bounded Multi-Destination Fan-Out:** Caps enabled destinations at `observability.max_active_destinations` (default `3`, max `5` in `app_settings`) to protect Workers Free's 50-subrequest budget. Sends one batched `POST` per enabled destination via `Promise.allSettled` inside `ctx.waitUntil(...)` with a `3,000 ms` `AbortController` timeout and `redirect: "manual"`, so a slow or failing collector never blocks responses or drops spans for other destinations. If no destinations are enabled, `OtlpMultiExporter` acts as a silent no-op.
-* **Test Probe:** `POST /api/admin/observability/destinations/:id/test` sends one synthetic probe span (`prismoar.probe = true`) and returns HTTP status code and latency only (never echoing credentials or raw upstream secret errors).
+* **Bounded Multi-Destination Fan-Out:** Caps enabled platform destinations at `observability.max_active_destinations` (default `3`, max `5` in `app_settings`) plus at most `1` owner-scoped custom destination per signed-in user (`otlp_destination_owners`, configured via `GET/PUT/DELETE /api/me/observability/destination` with secret stored at `otlp.user.<userId>.authorization`). `src/worker/observability/emit-turn-trace.ts` batches the destination lookup into turn preparation (zero extra D1 round-trip) and sends one batched redacted turn-metadata `POST` (zero prompt/reply text) per enabled destination via `Promise.allSettled` inside `ctx.waitUntil(...)` with a `3,000 ms` `AbortController` timeout and `redirect: "manual"`, so a slow or failing collector never blocks responses or drops spans for other destinations. If no destinations are enabled, `OtlpMultiExporter` acts as a silent no-op.
+* **Test Probe:** `POST /api/admin/observability/destinations/:id/test` (and `POST /api/me/observability/destination/test`, rate-limited at 5/min) sends one synthetic probe span (`prismoar.probe = true`) and returns HTTP status code and latency only (never echoing credentials or raw upstream secret errors).
 * **Transport:** Lightweight native `fetch` sending OTLP/JSON (`Content-Type: application/json`), avoiding heavy OpenTelemetry Node SDKs in the Worker bundle. *(Verify `http/json` acceptance during Slice 0 spike; fallback to minimal protobuf encoder only if required.)*
 * **Correlation:** Sets W3C `traceId` matching `request_logs.trace_id`, explicit `parentSpanId` nesting across sub-steps (moderation, compaction, Prism, chat, title), and propagates trace headers (`traceparent`, plus optional gateway-specific `cf-aig-otel-trace-id` / `cf-aig-otel-parent-span-id` when routing through a serverless AI gateway) so multi-step turns appear under **one parent trace** in every connected collector. Attribute `prismoar.request_id` = `requestId`. Redacts secrets/API keys/cookies strictly before export.
 * **Serverless OpenAI-Compatible Provider Interop Guards:**
@@ -564,7 +564,7 @@ Workers Free enforces a **50-subrequest limit per invocation** (and 128 MB isola
 
 | Operation | Subrequest Budget (Worst Case) | Guardrail |
 | :--- | :---: | :--- |
-| **`POST /api/threads/:id/turn`** | `<= 14` (typical `4–8`) | 1 moderation + 0–1 compaction + 1 Prism + 1 chat (+ max 1 bounded `search_compacted_transcript` hop) + up to `3` batched OTLP `waitUntil` POSTs (default cap) + max 1 transient retry. |
+| **`POST /api/threads/:id/turn`** | `<= 15` (typical `4–9`) | 1 moderation + 0–1 compaction + 1 Prism + 1 chat (+ max 1 bounded `search_compacted_transcript` hop) + up to `3` platform + `1` user batched OTLP `waitUntil` POSTs + max 1 transient retry. |
 | **`POST /api/threads` (+ title)** | `<= 5` | 1 moderation + 1 `sarvam-105b` title + 1 batched OTLP. |
 | **5-Minute Cron (`*/5 * * * *`) WAL Sync** | `<= 5` | **One batched HTTP request** per Cron run (never 1 call per row). |
 | **Hourly Cron (`24h Git` expiry)** | `<= 2` (D1 only) | Marks up to **`<= 20` expired `exported_repos` rows** as `status = 'expired'` in D1 per run (`src/worker/maintenance.ts`) without deleting Cloudflare Artifacts repositories; remaining expired rows drain next hour. |
@@ -579,11 +579,12 @@ All checks execute client-side for UX **and** server-side before parsing, forwar
 | Surface | Whitelisted Types / Validation | Max Size / Count |
 | :--- | :--- | :--- |
 | **Stored / Exported Text & Docs (Slice 1)** | `.md`, `.json`, `.txt`, `.log`, `.diff` (valid UTF-8, **no** null bytes or binary magic headers even if renamed) | `256 KB`/file, `5 MB`/bundle or repo, `100` nodes, `300` edges, `500` lines/diff, `2,000` lines/export *(defaults; configurable in `app_settings`)* |
-| **Chat Message Input** | UTF-8 plain text / Markdown | `32 KB`/turn |
+| **Chat Message Input & Turn Body** | UTF-8 plain text / Markdown (`message`) + optional `attachmentContext` chip | `32 KB`/turn message · `64,000` chars `attachmentContext` · `128 KB` turn JSON body |
+| **Model Output Budget (`max_tokens`)** | Model-aware defaults in `src/shared/reasoning.ts` (retry once without `reasoning_effort` on HTTP `400` mentioning `"reasoning"`) | `16,384` for `glm-5.3` (clamped `<= contextLength / 2`) · `4,096` default |
 | **TTS Input (`Bulbul`)** | UTF-8 text | `2,000` chars |
 | **Prompt Version (`prompts`)** | UTF-8 Markdown + XML role tags | `64 KB`/version |
 | **JSON Import (`import-json`)** | `.json` (strict schema + nested path/extension checks) | `5 MB` HTTP body |
-| **Doc Intelligence Upload (transient only)** | `.pdf` (`%PDF-`), `.png` (`89 50 4E 47 0D 0A 1A 0A`), `.jpg`/`.jpeg` (`FF D8 FF`) — **magic bytes mandatory**, raw binary discarded immediately after extraction; 23 BCP-47 languages (`en-IN` + 22 scheduled Indian languages) | `21 MiB` streaming multipart cap · `20 MB`/file Sarvam multipart · `10 MB`/file Azure raw binary upload · `1` file/job · `64K` extracted chars |
+| **Doc Intelligence Upload (transient only)** | `.pdf` (`%PDF-`), `.png` (`89 50 4E 47 0D 0A 1A 0A`), `.jpg`/`.jpeg` (`FF D8 FF`) — **magic bytes mandatory**, raw binary discarded immediately after extraction; PDFs `>20` pages trimmed client-side to pages `1–20` via lazy-loaded `src/client/components/workspace/pdf-trim.ts` (`pdf-lib`); upstream page-limit HTTP `400`/`422` maps to `PAGE_LIMIT_EXCEEDED`; 23 BCP-47 languages (`en-IN` + 22 scheduled Indian languages) | `21 MiB` streaming multipart cap · `20 MB`/file Sarvam multipart (`20`-page request cap) · `10 MB`/file Azure raw binary upload · `1` file/job · `64K` extracted chars |
 | **Audio Upload (Slice 2 `Saaras`, transient only)** | `.wav`/`.webm`/`.ogg`/`.mp3` (magic bytes checked, discarded after STT) | `5 MB`, `<= 30s` |
 
 **Explicitly blocked everywhere:** `.svg` (XSS vector), `.html`/`.htm`, `.js`/`.ts`/`.py`/`.rs`/`.yaml`/`.yml`/`.toml`, `.sh`/`.bat`/`.ps1`/`.exe`, `.zip`/`.tar`/`.gz`, and Office XML formats (`.docx`/`.xlsx`/`.pptx`) unless an XML-hardened parser is added later.
