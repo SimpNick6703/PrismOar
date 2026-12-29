@@ -30,6 +30,52 @@ import { getAppSetting } from "./settings-store.js";
 
 export { buildCspHeader };
 
+export const VALID_SPA_ROUTES: ReadonlySet<string> = new Set([
+  "/",
+  "/workspace",
+  "/diff",
+  "/settings",
+  "/admin",
+  "/privacy",
+  "/terms",
+]);
+
+const NOT_FOUND_HTML = [
+  "<!doctype html>",
+  '<html lang="en">',
+  "<head>",
+  '<meta charset="UTF-8" />',
+  '<meta name="viewport" content="width=device-width, initial-scale=1.0" />',
+  '<meta name="robots" content="noindex, nofollow" />',
+  "<title>Page Not Found - PrismOar</title>",
+  "</head>",
+  "<body>",
+  "<main>",
+  "<h1>404 - Page Not Found</h1>",
+  '<p>The requested page does not exist. Return to <a href="/">PrismOar</a>.</p>',
+  "</main>",
+  "</body>",
+  "</html>",
+].join("");
+
+/**
+ * Returns the canonical non-trailing-slash path for non-root, non-API/auth
+ * trailing-slash requests, or null when no redirect should occur.
+ * Leading duplicate slashes are collapsed to prevent protocol-relative redirects.
+ */
+export function normalizeTrailingSlashPath(pathname: string): string | null {
+  if (
+    pathname.length <= 1 ||
+    !pathname.endsWith("/") ||
+    pathname.startsWith("/api/") ||
+    pathname.startsWith("/auth/")
+  ) {
+    return null;
+  }
+  const trimmed = pathname.replace(/^\/+/, "").replace(/\/+$/, "");
+  return trimmed.length === 0 ? "/" : `/${trimmed}`;
+}
+
 interface HealthPayload {
   readonly status: "ok";
 }
@@ -109,6 +155,22 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
 
     if (c.req.method.toUpperCase() === "OPTIONS") {
       return handleCorsPreflight(requestId, origin, c.env);
+    }
+
+    const reqMethod = c.req.method.toUpperCase();
+    if (reqMethod === "GET" || reqMethod === "HEAD") {
+      const normalizedPath = normalizeTrailingSlashPath(c.req.path);
+      if (normalizedPath !== null) {
+        const parsedUrl = new URL(c.req.url);
+        const location = `${normalizedPath}${parsedUrl.search}`;
+        const redirectRes = new Response(null, {
+          status: 301,
+          headers: { Location: location },
+        });
+        applySecurityHeaders(redirectRes.headers, requestId);
+        applyCorsHeaders(redirectRes.headers, origin, c.env);
+        return redirectRes;
+      }
     }
 
     await next();
@@ -210,18 +272,50 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
   registerWorkspaceRoutes(app);
   registerAdminRoutes(app);
 
-  app.notFound((c: AppContext) => {
+  app.notFound(async (c: AppContext) => {
     const requestId = c.get("requestId") ?? resolveRequestId(null);
-    return jsonResponse<null>(
-      requestId,
-      errorEnvelope({
+    const path = c.req.path;
+
+    if (path.startsWith("/api/") || path.startsWith("/auth/")) {
+      return jsonResponse<null>(
         requestId,
-        statusCode: 404,
-        responseCode: "NOT_FOUND",
-        message: "Route not found.",
-        retryable: false,
-      }),
-    );
+        errorEnvelope({
+          requestId,
+          statusCode: 404,
+          responseCode: "NOT_FOUND",
+          message: "Route not found.",
+          retryable: false,
+        }),
+      );
+    }
+
+    const method = c.req.method.toUpperCase();
+    if (
+      (method === "GET" || method === "HEAD") &&
+      VALID_SPA_ROUTES.has(path) &&
+      c.env.ASSETS !== undefined
+    ) {
+      const indexUrl = new URL("/", c.req.url);
+      const assetResponse = await c.env.ASSETS.fetch(
+        new Request(indexUrl, {
+          method,
+          headers: c.req.raw.headers,
+        }),
+      );
+      return new Response(method === "HEAD" ? null : assetResponse.body, {
+        status: assetResponse.status,
+        statusText: assetResponse.statusText,
+        headers: new Headers(assetResponse.headers),
+      });
+    }
+
+    return new Response(method === "HEAD" ? null : NOT_FOUND_HTML, {
+      status: 404,
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "X-Robots-Tag": "noindex",
+      },
+    });
   });
 
   app.onError((_err: Error, c: AppContext) => {

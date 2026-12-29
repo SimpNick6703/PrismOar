@@ -16,6 +16,7 @@ import { loadWorkspaceViewModule, useWorkspaceLaunch } from "./app/useWorkspaceL
 import { BlueprintLanding } from "./components/BlueprintLanding.js";
 import { CircuitMiniGame } from "./components/CircuitMiniGame.js";
 import {
+  applyRouteDocumentMetadata,
   isUnmodifiedPrimaryClick,
   pathToRoute,
   routeToPath,
@@ -129,7 +130,10 @@ export function App(): ReactElement {
   }, [theme]);
 
   useEffect(() => {
-    document.title = getDocumentTitle(route, session.me);
+    applyRouteDocumentMetadata<HTMLElement>(document, {
+      title: getDocumentTitle(route, session.me),
+      route,
+    });
   }, [route, session.me]);
 
   const handleNavClick = useCallback(

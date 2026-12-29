@@ -8,6 +8,7 @@
  * ```
  */
 export interface AppEnv {
+  readonly ASSETS?: Fetcher;
   readonly DB?: D1Database;
   readonly ARTIFACTS?: Artifacts;
   readonly APP_ORIGIN?: string;
