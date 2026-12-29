@@ -1,10 +1,10 @@
 /// <reference types="node" />
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ApiEnvelope } from "../../src/shared/api-envelope.js";
 import { CSRF_COOKIE, SESSION_COOKIE } from "../../src/worker/auth.js";
-import { sha256Hex } from "../../src/worker/crypto.js";
+import { encryptWithAad, sha256Hex } from "../../src/worker/crypto.js";
 import type { AppEnv } from "../../src/worker/env.js";
 import worker from "../../src/worker/index.js";
 import { createSqliteD1Harness, type SqliteD1Harness } from "./helpers/sqlite-d1.js";
@@ -1034,6 +1034,227 @@ describe("D13: collapse 4 workspace routes to 1 post-session D1 round-trip", () 
         .get() as { title: string; expires_at: number };
       expect(stillExpired.title).toBe("Expired Thread");
       expect(stillExpired.expires_at).toBeLessThan(now);
+    } finally {
+      harness.close();
+    }
+  });
+});
+
+describe("batched admin D1 reads", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("GET /api/admin/prompts/:slug uses 1 post-session read round-trip, returns 404 PROMPT_NOT_FOUND, and handles empty versions", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      const counting = wrapCountingD1(harness.db);
+      const auth = await seedUser(harness, {
+        userId: "usr_admin_prompt_detail",
+        identities: [{ provider: "github", providerUserId: "gh_pd" }],
+        admins: [{ provider: "github", providerUserId: "gh_pd" }],
+      });
+      const now = Date.now();
+      harness.sqlite
+        .prepare(
+          `INSERT INTO prompts (slug, title, description, active_version_id, allowed_vars_json, updated_by, updated_at)
+           VALUES ('system.with_versions', 'With Versions', 'Prompt desc', 'pv_1', '["topic"]', ?, ?),
+                  ('system.empty_versions', 'Empty Versions', NULL, NULL, '[]', ?, ?)`,
+        )
+        .run(auth.userId, now, auth.userId, now);
+      harness.sqlite
+        .prepare(
+          `INSERT INTO prompt_versions (id, prompt_slug, version_number, content_md, content_sha256, change_summary, status, created_by, created_at)
+           VALUES ('pv_1', 'system.with_versions', 1, 'Prompt v1', 'sha1', 'Initial', 'published', ?, ?)`,
+        )
+        .run(auth.userId, now);
+
+      const env: AppEnv = {
+        DB: counting.db,
+        APP_ORIGIN: ORIGIN,
+        ENVIRONMENT: "production",
+      };
+
+      // Prompt with versions -> 1 post-session batched read round-trip.
+      counting.reset();
+      const okRes = await worker.fetch(
+        makeRequest(auth, "GET", "/api/admin/prompts/system.with_versions"),
+        env,
+      );
+      expect(okRes.status).toBe(200);
+      expect(counting.counts.postSessionBatches).toBe(1);
+      expect(counting.counts.postSessionStandaloneReads).toBe(0);
+      expect(counting.totalPostSessionRoundTrips()).toBe(1);
+      const okBody = (await okRes.json()) as ApiEnvelope<{
+        prompt: { slug: string; title: string };
+        versions: Array<{ id: string; version_number: number }>;
+      }>;
+      expect(okBody.data?.prompt.slug).toBe("system.with_versions");
+      expect(okBody.data?.versions).toHaveLength(1);
+      expect(okBody.data?.versions[0]?.id).toBe("pv_1");
+
+      // Prompt with zero versions -> 1 post-session batched read round-trip and empty versions array.
+      counting.reset();
+      const emptyRes = await worker.fetch(
+        makeRequest(auth, "GET", "/api/admin/prompts/system.empty_versions"),
+        env,
+      );
+      expect(emptyRes.status).toBe(200);
+      expect(counting.counts.postSessionBatches).toBe(1);
+      expect(counting.counts.postSessionStandaloneReads).toBe(0);
+      expect(counting.totalPostSessionRoundTrips()).toBe(1);
+      const emptyBody = (await emptyRes.json()) as ApiEnvelope<{
+        prompt: { slug: string; description: string | null };
+        versions: unknown[];
+      }>;
+      expect(emptyBody.data?.prompt.slug).toBe("system.empty_versions");
+      expect(emptyBody.data?.prompt.description).toBeNull();
+      expect(emptyBody.data?.versions).toEqual([]);
+
+      // Missing prompt -> 1 post-session batched read round-trip and 404 PROMPT_NOT_FOUND.
+      counting.reset();
+      const missingRes = await worker.fetch(
+        makeRequest(auth, "GET", "/api/admin/prompts/system.does_not_exist"),
+        env,
+      );
+      expect(missingRes.status).toBe(404);
+      expect(counting.counts.postSessionBatches).toBe(1);
+      expect(counting.counts.postSessionStandaloneReads).toBe(0);
+      expect(counting.totalPostSessionRoundTrips()).toBe(1);
+      const missingBody = (await missingRes.json()) as ApiEnvelope<null>;
+      expect(missingBody.responseCode).toBe("PROMPT_NOT_FOUND");
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("POST /api/admin/observability/destinations/:id/test always batches destination and secret reads, enforces 404 first, and guards missing encryption key", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      const counting = wrapCountingD1(harness.db);
+      const auth = await seedUser(harness, {
+        userId: "usr_admin_otlp_test",
+        identities: [{ provider: "github", providerUserId: "gh_otlp" }],
+        admins: [{ provider: "github", providerUserId: "gh_otlp" }],
+      });
+      const now = Date.now();
+      const encryptedSecret = await encryptWithAad(
+        "Bearer otlp-secret-header",
+        TEST_ENCRYPTION_KEY,
+        "otlp.otlp_with_auth.authorization",
+      );
+
+      harness.sqlite
+        .prepare(
+          `INSERT INTO otlp_destinations (id, name, enabled, endpoint_url, auth_header_name, headers_json, resource_attrs_json, updated_by, updated_at, created_at)
+           VALUES ('otlp_with_auth', 'With Auth', 1, 'https://otlp.example.com/v1/traces', 'Authorization', '{}', '{}', ?, ?, ?),
+                  ('otlp_no_auth', 'No Auth', 1, 'https://otlp.example.com/v1/traces', 'Authorization', '{}', '{}', ?, ?, ?)`,
+        )
+        .run(auth.userId, now, now, auth.userId, now, now);
+      harness.sqlite
+        .prepare(
+          `INSERT INTO encrypted_secrets (key, ciphertext, iv, key_version, last4, updated_by, updated_at)
+           VALUES ('otlp.otlp_with_auth.authorization', ?, ?, 'v1', 'ader', ?, ?),
+                  ('otlp.otlp_missing.authorization', ?, ?, 'v1', 'ader', ?, ?)`,
+        )
+        .run(
+          encryptedSecret.ciphertext,
+          encryptedSecret.iv,
+          auth.userId,
+          now,
+          encryptedSecret.ciphertext,
+          encryptedSecret.iv,
+          auth.userId,
+          now,
+        );
+
+      const envWithKey: AppEnv = {
+        DB: counting.db,
+        APP_ORIGIN: ORIGIN,
+        ENVIRONMENT: "production",
+        CREDENTIAL_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
+      };
+      const envWithoutKey: AppEnv = {
+        DB: counting.db,
+        APP_ORIGIN: ORIGIN,
+        ENVIRONMENT: "production",
+      };
+
+      // 1. With CREDENTIAL_ENCRYPTION_KEY and stored secret -> 1 post-session batch read, decrypted header sent.
+      const fetchWithAuthSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(async (_url, init) => {
+          const headers = new Headers(init?.headers);
+          expect(headers.get("Authorization")).toBe("Bearer otlp-secret-header");
+          return new Response("", { status: 200 });
+        });
+
+      counting.reset();
+      const okAuthRes = await worker.fetch(
+        makeRequest(auth, "POST", "/api/admin/observability/destinations/otlp_with_auth/test"),
+        envWithKey,
+      );
+      expect(okAuthRes.status).toBe(200);
+      expect(counting.counts.postSessionBatches).toBe(1);
+      expect(counting.counts.postSessionStandaloneReads).toBe(0);
+      expect(counting.totalPostSessionRoundTrips()).toBe(1);
+      expect(fetchWithAuthSpy).toHaveBeenCalledTimes(1);
+      const okAuthBody = (await okAuthRes.json()) as ApiEnvelope<{ ok: boolean; destinationId: string }>;
+      expect(okAuthBody.data?.ok).toBe(true);
+      vi.restoreAllMocks();
+
+      // 2. Without CREDENTIAL_ENCRYPTION_KEY and stored secret -> 1 post-session batch read, returns missing-key error without calling fetch.
+      const fetchBlockedSpy = vi.spyOn(globalThis, "fetch");
+      counting.reset();
+      const missingKeyRes = await worker.fetch(
+        makeRequest(auth, "POST", "/api/admin/observability/destinations/otlp_with_auth/test"),
+        envWithoutKey,
+      );
+      expect(missingKeyRes.status).toBe(200);
+      expect(counting.counts.postSessionBatches).toBe(1);
+      expect(counting.counts.postSessionStandaloneReads).toBe(0);
+      expect(counting.totalPostSessionRoundTrips()).toBe(1);
+      expect(fetchBlockedSpy).not.toHaveBeenCalled();
+      const missingKeyBody = (await missingKeyRes.json()) as ApiEnvelope<{
+        ok: boolean;
+        error?: string;
+      }>;
+      expect(missingKeyBody.data?.ok).toBe(false);
+      expect(missingKeyBody.data?.error).toContain("CREDENTIAL_ENCRYPTION_KEY is not configured");
+      vi.restoreAllMocks();
+
+      // 3. Without CREDENTIAL_ENCRYPTION_KEY and destination without secret -> 1 post-session batch read, delivers span.
+      const fetchNoAuthSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(async (_url, init) => {
+          const headers = new Headers(init?.headers);
+          expect(headers.get("Authorization")).toBeNull();
+          return new Response("", { status: 200 });
+        });
+      counting.reset();
+      const okNoAuthRes = await worker.fetch(
+        makeRequest(auth, "POST", "/api/admin/observability/destinations/otlp_no_auth/test"),
+        envWithoutKey,
+      );
+      expect(okNoAuthRes.status).toBe(200);
+      expect(counting.counts.postSessionBatches).toBe(1);
+      expect(counting.counts.postSessionStandaloneReads).toBe(0);
+      expect(counting.totalPostSessionRoundTrips()).toBe(1);
+      expect(fetchNoAuthSpy).toHaveBeenCalledTimes(1);
+      vi.restoreAllMocks();
+
+      // 4. Missing destination (even with an orphaned secret and unset encryption key) -> 1 post-session batch read, 404 DESTINATION_NOT_FOUND first.
+      counting.reset();
+      const missingDestRes = await worker.fetch(
+        makeRequest(auth, "POST", "/api/admin/observability/destinations/otlp_missing/test"),
+        envWithoutKey,
+      );
+      expect(missingDestRes.status).toBe(404);
+      expect(counting.counts.postSessionBatches).toBe(1);
+      expect(counting.counts.postSessionStandaloneReads).toBe(0);
+      expect(counting.totalPostSessionRoundTrips()).toBe(1);
+      const missingDestBody = (await missingDestRes.json()) as ApiEnvelope<null>;
+      expect(missingDestBody.responseCode).toBe("DESTINATION_NOT_FOUND");
     } finally {
       harness.close();
     }

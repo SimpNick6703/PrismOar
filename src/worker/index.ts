@@ -4,9 +4,11 @@ import {
   okEnvelope,
   resolveRequestId,
 } from "../shared/api-envelope.js";
+import { parseRecord, parseString } from "../shared/runtime-guards.js";
 import { DisabledArchiveSink, PostgresHttpSink } from "./archive/archive-sink.js";
 import { applyCorsHeaders, handleCorsPreflight } from "./cors.js";
 import { decryptWithAad } from "./crypto.js";
+import { readBatchRows } from "./d1-rows.js";
 import type { AppEnv } from "./env.js";
 import {
   applySecurityHeaders,
@@ -26,7 +28,12 @@ import {
 import { registerAdminRoutes } from "./routes/admin.js";
 import { registerAuthRoutes } from "./routes/auth-routes.js";
 import { registerWorkspaceRoutes } from "./routes/workspace.js";
-import { getAppSetting } from "./settings-store.js";
+import {
+  buildGetAppSettingsStatement,
+  getAppSettings,
+  parseAppSettingRow,
+  parseAppSettingsRows,
+} from "./settings-store.js";
 
 export { buildCspHeader };
 
@@ -339,23 +346,39 @@ function createApp(): Hono<{ Bindings: AppEnv; Variables: AppVariables }> {
 
 const app = createApp();
 
+interface EncryptedSecretRow {
+  readonly ciphertext: string;
+  readonly iv: string;
+}
+
+function parseEncryptedSecretRow(value: unknown): EncryptedSecretRow | null {
+  const rec = parseRecord(value);
+  if (rec === null) {
+    return null;
+  }
+  const ciphertext = parseString(rec["ciphertext"]);
+  const iv = parseString(rec["iv"]);
+  if (ciphertext === null || iv === null) {
+    return null;
+  }
+  return { ciphertext, iv };
+}
+
 async function resolvePostgresSyncAuthToken(
-  db: D1Database,
+  secretRow: EncryptedSecretRow | null,
   env: AppEnv,
 ): Promise<string | undefined> {
-  if (env.CREDENTIAL_ENCRYPTION_KEY !== undefined && env.CREDENTIAL_ENCRYPTION_KEY.length > 0) {
+  if (
+    secretRow !== null &&
+    env.CREDENTIAL_ENCRYPTION_KEY !== undefined &&
+    env.CREDENTIAL_ENCRYPTION_KEY.length > 0
+  ) {
     try {
-      const row = await db
-        .prepare(`SELECT ciphertext, iv FROM encrypted_secrets WHERE key = ?1`)
-        .bind("postgres_sync.auth_token")
-        .first<{ ciphertext: string; iv: string }>();
-      if (row !== null) {
-        const decrypted = (
-          await decryptWithAad(row, env.CREDENTIAL_ENCRYPTION_KEY, "postgres_sync.auth_token")
-        ).trim();
-        if (decrypted.length > 0) {
-          return decrypted;
-        }
+      const decrypted = (
+        await decryptWithAad(secretRow, env.CREDENTIAL_ENCRYPTION_KEY, "postgres_sync.auth_token")
+      ).trim();
+      if (decrypted.length > 0) {
+        return decrypted;
       }
     } catch {
       // Fall back cleanly to environment binding without exposing secret details.
@@ -408,19 +431,48 @@ const worker = {
     const nowMs = Date.now();
     const runTask = async (): Promise<void> => {
       if (controller.cron === "0 * * * *") {
-        const mode = await getAppSetting(db, "postgres_sync.mode");
-        const flushDaysRaw = await getAppSetting(db, "postgres_sync.flush_after_days");
+        const settings = await getAppSettings(db, [
+          "postgres_sync.mode",
+          "postgres_sync.flush_after_days",
+        ]);
+        const mode = settings.get("postgres_sync.mode");
+        const flushDaysRaw = settings.get("postgres_sync.flush_after_days");
         const flushDays = typeof flushDaysRaw === "number" ? flushDaysRaw : 30;
         const resolvedSyncMode = typeof mode === "string" ? mode : "disabled";
-        await flushAgedSyncedRows(db, flushDays, nowMs, resolvedSyncMode);
-        await expireExportedRepos(db, 20, nowMs);
+        await Promise.all([
+          flushAgedSyncedRows(db, flushDays, nowMs, resolvedSyncMode),
+          expireExportedRepos(db, 20, nowMs),
+        ]);
         return;
       }
 
-      const mode = await getAppSetting(db, "postgres_sync.mode");
-      const endpointRaw = await getAppSetting(db, "postgres_sync.http_endpoint");
+      const hasEncryptionKey =
+        env.CREDENTIAL_ENCRYPTION_KEY !== undefined && env.CREDENTIAL_ENCRYPTION_KEY.length > 0;
+      let settings: ReadonlyMap<string, unknown>;
+      let secretRow: EncryptedSecretRow | null = null;
+      if (hasEncryptionKey) {
+        const [settingsRes, secretRes] = await db.batch([
+          buildGetAppSettingsStatement(db, [
+            "postgres_sync.mode",
+            "postgres_sync.http_endpoint",
+          ]),
+          db
+            .prepare(`SELECT ciphertext, iv FROM encrypted_secrets WHERE key = ?1 LIMIT 1`)
+            .bind("postgres_sync.auth_token"),
+        ]);
+        settings = parseAppSettingsRows(readBatchRows(settingsRes, parseAppSettingRow));
+        secretRow = readBatchRows(secretRes, parseEncryptedSecretRow)[0] ?? null;
+      } else {
+        settings = await getAppSettings(db, [
+          "postgres_sync.mode",
+          "postgres_sync.http_endpoint",
+        ]);
+      }
+
+      const mode = settings.get("postgres_sync.mode");
+      const endpointRaw = settings.get("postgres_sync.http_endpoint");
       const authToken =
-        mode === "http" ? await resolvePostgresSyncAuthToken(db, env) : undefined;
+        mode === "http" ? await resolvePostgresSyncAuthToken(secretRow, env) : undefined;
       const sink =
         mode === "http"
           ? new PostgresHttpSink({

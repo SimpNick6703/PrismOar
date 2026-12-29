@@ -43,6 +43,28 @@ function createScheduledMockDb(state: MockScheduledDbState): D1Database {
     params: readonly unknown[],
   ): Promise<{ results: unknown[]; meta: { changes: number } }> => {
     const normalized = sql.replace(/\s+/g, " ").trim();
+    if (normalized.startsWith("SELECT key, value_json FROM app_settings WHERE key IN (")) {
+      const hasLimitParam = /\bLIMIT\s+\?\d*\b/i.test(normalized);
+      const keyParams = hasLimitParam ? params.slice(0, -1) : params;
+      const limit = hasLimitParam
+        ? Number(params[params.length - 1] ?? keyParams.length)
+        : keyParams.length;
+      const results: Array<{ key: string; value_json: string }> = [];
+      for (const rawKey of keyParams) {
+        if (results.length >= limit) {
+          break;
+        }
+        const key = String(rawKey ?? "");
+        const valueJson = state.settings.get(key);
+        if (valueJson !== undefined) {
+          results.push({ key, value_json: valueJson });
+        }
+      }
+      return {
+        results,
+        meta: { changes: 0 },
+      };
+    }
     if (normalized.startsWith("SELECT value_json FROM app_settings WHERE key =")) {
       const key = String(params[0] ?? "");
       const valueJson = state.settings.get(key);
@@ -603,6 +625,25 @@ function createMaintenanceMockDb(options: {
             return null;
           },
           async all<T>() {
+            if (sql.includes("FROM app_settings") && sql.includes("WHERE key IN")) {
+              const hasLimitParam = /\bLIMIT\s+\?\d*\b/i.test(sql);
+              const keyParams = hasLimitParam ? params.slice(0, -1) : params;
+              const limit = hasLimitParam
+                ? Number(params[params.length - 1] ?? keyParams.length)
+                : keyParams.length;
+              const results: Array<{ key: string; value_json: string }> = [];
+              for (const rawKey of keyParams) {
+                if (results.length >= limit) {
+                  break;
+                }
+                const key = String(rawKey ?? "");
+                const valueJson = options.settings?.[key];
+                if (valueJson !== undefined) {
+                  results.push({ key, value_json: valueJson });
+                }
+              }
+              return { results: results as unknown as T[] };
+            }
             if (sql.includes("FROM exported_repos")) {
               return {
                 results: (options.expiredRepos ?? []).map((repo_name) => ({
@@ -757,5 +798,292 @@ describe("scheduled cron dispatch isolation", () => {
     expect(allSql).not.toContain("DELETE FROM sessions");
     expect(mock.prepared.some((q) => q.params[0] === "postgres_sync.mode")).toBe(true);
     expect(mock.prepared.some((q) => q.params[0] === "postgres_sync.http_endpoint")).toBe(false);
+  });
+});
+
+interface CronRpcEntry {
+  readonly kind: "standalone" | "batch";
+  readonly sqls: readonly string[];
+}
+
+function wrapCronCountingD1(innerDb: D1Database): {
+  readonly db: D1Database;
+  readonly rpcs: CronRpcEntry[];
+  countConfigOrSecretRoundTrips(): number;
+} {
+  const rpcs: CronRpcEntry[] = [];
+  const rawByWrapped = new WeakMap<D1PreparedStatement, { readonly raw: D1PreparedStatement; readonly sql: string }>();
+
+  const wrapStmt = (raw: D1PreparedStatement, sql: string): D1PreparedStatement => {
+    const wrapped: D1PreparedStatement = {
+      bind(...values: unknown[]): D1PreparedStatement {
+        return wrapStmt(raw.bind(...values), sql);
+      },
+      async first<T = unknown>(colName?: string): Promise<T | null> {
+        rpcs.push({ kind: "standalone", sqls: [sql] });
+        if (colName !== undefined) {
+          return raw.first<T>(colName);
+        }
+        return raw.first<T>();
+      },
+      async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+        rpcs.push({ kind: "standalone", sqls: [sql] });
+        return raw.run<T>();
+      },
+      async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+        rpcs.push({ kind: "standalone", sqls: [sql] });
+        return raw.all<T>();
+      },
+      async raw<T = unknown[]>(options?: { columnNames?: boolean }): Promise<T[] | [string[], ...T[]]> {
+        rpcs.push({ kind: "standalone", sqls: [sql] });
+        if (options?.columnNames === true) {
+          return raw.raw<T>({ columnNames: true });
+        }
+        return raw.raw<T>({ columnNames: false });
+      },
+    } as D1PreparedStatement;
+    rawByWrapped.set(wrapped, { raw, sql });
+    return wrapped;
+  };
+
+  const db: D1Database = {
+    prepare(query: string): D1PreparedStatement {
+      return wrapStmt(innerDb.prepare(query), query);
+    },
+    async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+      const sqls: string[] = [];
+      const unwrapped: D1PreparedStatement[] = [];
+      for (const stmt of statements) {
+        const meta = rawByWrapped.get(stmt);
+        sqls.push(meta?.sql ?? "");
+        unwrapped.push(meta?.raw ?? stmt);
+      }
+      rpcs.push({ kind: "batch", sqls });
+      return innerDb.batch<T>(unwrapped);
+    },
+    exec(query: string): Promise<D1ExecResult> {
+      return innerDb.exec(query);
+    },
+    withSession(constraintOrBookmark?: D1SessionBookmark | D1SessionConstraint): D1DatabaseSession {
+      return innerDb.withSession(constraintOrBookmark);
+    },
+    dump(): Promise<ArrayBuffer> {
+      return innerDb.dump();
+    },
+  };
+
+  const isConfigOrSecretSql = (sql: string): boolean =>
+    sql.includes("FROM app_settings") || sql.includes("FROM encrypted_secrets");
+
+  return {
+    db,
+    rpcs,
+    countConfigOrSecretRoundTrips(): number {
+      return rpcs.filter((entry) => entry.sqls.some(isConfigOrSecretSql)).length;
+    },
+  };
+}
+
+describe("scheduled cron D1 round-trip batching", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const makeScheduledContext = (cron: string) => {
+    const pending: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil(promise: Promise<unknown>): void {
+        pending.push(promise);
+      },
+      passThroughOnException(): void {},
+    } as unknown as ExecutionContext;
+    const controller = {
+      cron,
+      scheduledTime: Date.now(),
+      noRetry(): void {},
+    } as unknown as ScheduledController;
+    return { ctx, controller, drain: () => Promise.all(pending) };
+  };
+
+  it("hourly cron (0 * * * *) uses 1 config round-trip and runs flushAgedSyncedRows and expireExportedRepos via Promise.all", async () => {
+    const harness = createSqliteD1Harness();
+    try {
+      const now = Date.now();
+      harness.sqlite
+        .prepare(
+          `INSERT INTO app_settings (key, value_json, updated_by, updated_at)
+           VALUES ('postgres_sync.mode', '"disabled"', 'admin_1', ?),
+                  ('postgres_sync.flush_after_days', '30', 'admin_1', ?)`,
+        )
+        .run(now, now);
+      harness.sqlite
+        .prepare(
+          `INSERT INTO users (id, display_name, created_at, updated_at)
+           VALUES ('usr_hourly', 'Hourly User', ?, ?)`,
+        )
+        .run(now, now);
+      harness.sqlite
+        .prepare(
+          `INSERT INTO threads (id, user_id, title, title_source, mode, last_activity_at, expires_at, created_at)
+           VALUES ('thr_hourly_exp', 'usr_hourly', 'Expired', 'manual', 'guided_chat', ?, ?, ?),
+                  ('thr_hourly_live', 'usr_hourly', 'Live', 'manual', 'guided_chat', ?, ?, ?)`,
+        )
+        .run(now - 100_000, now - 10_000, now - 100_000, now, now + 86_400_000, now);
+      harness.sqlite
+        .prepare(
+          `INSERT INTO exported_repos (repo_name, user_id, thread_id, branch, content_sha256, status, created_at, expires_at)
+           VALUES ('repo_hourly_exp', 'usr_hourly', 'thr_hourly_live', 'main', 'sha_1', 'active', ?, ?)`,
+        )
+        .run(now - 100_000, now - 10_000);
+
+      const counting = wrapCronCountingD1(harness.db);
+      const { ctx, controller, drain } = makeScheduledContext("0 * * * *");
+      await worker.scheduled(controller, { DB: counting.db }, ctx);
+      await drain();
+
+      expect(counting.countConfigOrSecretRoundTrips()).toBe(1);
+      const remainingThreads = harness.sqlite
+        .prepare(`SELECT id FROM threads ORDER BY id ASC`)
+        .all() as Array<{ id: string }>;
+      expect(remainingThreads).toEqual([{ id: "thr_hourly_live" }]);
+      const repoRow = harness.sqlite
+        .prepare(`SELECT status FROM exported_repos WHERE repo_name = 'repo_hourly_exp'`)
+        .get() as { status: string };
+      expect(repoRow.status).toBe("expired");
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("5-minute cron (*/5 * * * *) uses 1 config/secret round-trip in disabled mode (with and without encryption key)", async () => {
+    for (const encryptionKey of [TEST_ENC_KEY, "", undefined]) {
+      const harness = createSqliteD1Harness();
+      try {
+        const now = Date.now();
+        harness.sqlite
+          .prepare(
+            `INSERT INTO app_settings (key, value_json, updated_by, updated_at)
+             VALUES ('postgres_sync.mode', '"disabled"', 'admin_1', ?),
+                    ('postgres_sync.http_endpoint', '"https://archive.example.com/wal"', 'admin_1', ?)`,
+          )
+          .run(now, now);
+
+        const counting = wrapCronCountingD1(harness.db);
+        const { ctx, controller, drain } = makeScheduledContext("*/5 * * * *");
+        const env =
+          encryptionKey !== undefined
+            ? { DB: counting.db, CREDENTIAL_ENCRYPTION_KEY: encryptionKey }
+            : { DB: counting.db };
+        await worker.scheduled(controller, env, ctx);
+        await drain();
+
+        expect(counting.countConfigOrSecretRoundTrips()).toBe(1);
+      } finally {
+        harness.close();
+      }
+    }
+  });
+
+  it("5-minute cron (*/5 * * * *) uses 1 batched config/secret round-trip in http mode with encrypted secret decryption and env-var fallback", async () => {
+    const encrypted = await encryptWithAad(
+      "batched-wal-token",
+      TEST_ENC_KEY,
+      "postgres_sync.auth_token",
+    );
+
+    // Case 1: Encrypted secret present in D1 -> 1 batched round-trip and decrypted token used.
+    const harness1 = createSqliteD1Harness();
+    try {
+      const now = Date.now();
+      harness1.sqlite
+        .prepare(
+          `INSERT INTO app_settings (key, value_json, updated_by, updated_at)
+           VALUES ('postgres_sync.mode', '"http"', 'admin_1', ?),
+                  ('postgres_sync.http_endpoint', '"https://archive.example.com/wal"', 'admin_1', ?)`,
+        )
+        .run(now, now);
+      harness1.sqlite
+        .prepare(
+          `INSERT INTO encrypted_secrets (key, ciphertext, iv, key_version, last4, updated_by, updated_at)
+           VALUES ('postgres_sync.auth_token', ?, ?, 'v1', 'oken', 'admin_1', ?)`,
+        )
+        .run(encrypted.ciphertext, encrypted.iv, now);
+      harness1.sqlite
+        .prepare(
+          `INSERT INTO wal_outbox (table_name, row_pk, op, payload_json, created_at)
+           VALUES ('audit_logs', 'aud_1', 'UPSERT', '{}', ?)`,
+        )
+        .run(now);
+
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+        const headers = new Headers(init?.headers);
+        expect(headers.get("Authorization")).toBe("Bearer batched-wal-token");
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      });
+
+      const counting = wrapCronCountingD1(harness1.db);
+      const { ctx, controller, drain } = makeScheduledContext("*/5 * * * *");
+      await worker.scheduled(
+        controller,
+        { DB: counting.db, CREDENTIAL_ENCRYPTION_KEY: TEST_ENC_KEY },
+        ctx,
+      );
+      await drain();
+
+      expect(counting.countConfigOrSecretRoundTrips()).toBe(1);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      harness1.close();
+      vi.restoreAllMocks();
+    }
+
+    // Case 2: Decryption fails -> 1 batched round-trip and falls back to env.POSTGRES_SYNC_AUTH_TOKEN.
+    const harness2 = createSqliteD1Harness();
+    try {
+      const now = Date.now();
+      harness2.sqlite
+        .prepare(
+          `INSERT INTO app_settings (key, value_json, updated_by, updated_at)
+           VALUES ('postgres_sync.mode', '"http"', 'admin_1', ?),
+                  ('postgres_sync.http_endpoint', '"https://archive.example.com/wal"', 'admin_1', ?)`,
+        )
+        .run(now, now);
+      harness2.sqlite
+        .prepare(
+          `INSERT INTO encrypted_secrets (key, ciphertext, iv, key_version, last4, updated_by, updated_at)
+           VALUES ('postgres_sync.auth_token', 'corrupted-ciphertext', 'corrupted-iv', 'v1', 'xxxx', 'admin_1', ?)`,
+        )
+        .run(now);
+      harness2.sqlite
+        .prepare(
+          `INSERT INTO wal_outbox (table_name, row_pk, op, payload_json, created_at)
+           VALUES ('audit_logs', 'aud_2', 'UPSERT', '{}', ?)`,
+        )
+        .run(now);
+
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+        const headers = new Headers(init?.headers);
+        expect(headers.get("Authorization")).toBe("Bearer env-fallback-token");
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      });
+
+      const counting = wrapCronCountingD1(harness2.db);
+      const { ctx, controller, drain } = makeScheduledContext("*/5 * * * *");
+      await worker.scheduled(
+        controller,
+        {
+          DB: counting.db,
+          CREDENTIAL_ENCRYPTION_KEY: TEST_ENC_KEY,
+          POSTGRES_SYNC_AUTH_TOKEN: "env-fallback-token",
+        },
+        ctx,
+      );
+      await drain();
+
+      expect(counting.countConfigOrSecretRoundTrips()).toBe(1);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      harness2.close();
+    }
   });
 });
