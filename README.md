@@ -12,9 +12,9 @@ PrismOar brings structure to learning:
 
 - **Conversation + Decision Graph:** Chat normally alongside an interactive, low-glare blueprint graph where each route and mode (`diagnose`, `guided_chat`, `quest`) maps checkpoints, parallel branches, and detours.
 - **Calibrated System-1 Routing:** Uses Sarvam Prism decision scoring (`noul`, `choice`, `score`) to surface calibrated branch probabilities instead of slow, uncalibrated routing prose.
-- **Model-Agnostic & Modular:** Swap models dynamically from any OpenAI-compatible `/models` endpoint, sign in with active Discord and GitHub OAuth2 providers on `/auth/providers`, configure document intelligence adapters (Sarvam and optional BYOK Azure Foundry), and manage prompts and settings through modular interfaces.
+- **Model-Agnostic & Modular:** Swap models dynamically from any OpenAI-compatible `/models` endpoint (with per-model `Reasoning Effort` controls and safe `max_tokens` budgets), sign in with active Discord and GitHub OAuth2 providers on `/auth/providers`, configure document intelligence adapters (Sarvam with automatic client-side first-20-page PDF trimming and optional BYOK Azure Foundry), and manage prompts and settings through modular interfaces.
 - **On-Demand Git Snapshots:** Keep fast working state in Cloudflare D1 (30-day sliding active window + JSON export/import) and explicitly export clean, text-and-document-only checkpoints to Cloudflare Artifacts whenever you want branches, diffs, or a `git clone`-able snapshot (24-hour TTL).
-- **Edge-First & Observable:** Deployed on Cloudflare Workers (TypeScript + D1 + Artifacts + static Assets + cron triggers) with multi-destination OTLP observability (for example, Langfuse, Grafana Cloud, Honeycomb, or Axiom), `requestId` debug logs, input moderation, and a local Python/SQLite parity mirror in `tools/`.
+- **Edge-First & Observable:** Deployed on Cloudflare Workers (TypeScript + D1 + Artifacts + static Assets + cron triggers) with multi-destination OTLP observability (platform collectors plus up to 1 optional user-owned custom OTLP destination per signed-in account, e.g. Langfuse, Grafana Cloud, Honeycomb, or Axiom), `requestId` debug logs, input moderation, and a local Python/SQLite parity mirror in `tools/`.
 
 ## Current Stack
 

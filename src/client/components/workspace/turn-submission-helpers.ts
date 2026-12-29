@@ -1,6 +1,7 @@
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import type { CartridgeBundle } from "../../../shared/cartridge-schema.js";
 import type { LearningMap as LearningMapModel } from "../../../shared/learning-map.js";
+import type { ReasoningEffort } from "../../../shared/reasoning.js";
 import type { apiFetch } from "../../api.js";
 import type { WorkspaceMessage, WorkspaceModelItem } from "../../workspace-state.js";
 import type { ThreadSummary, TurnResponseData } from "./parsers.js";
@@ -31,6 +32,9 @@ export interface TurnSubmissionControllerDeps {
   readonly getLearningMap: () => LearningMapModel;
   readonly getModels: () => readonly WorkspaceModelItem[];
   readonly getSelectedModel: () => string;
+  readonly getReasoningEffort?: () => ReasoningEffort;
+  readonly getAttachmentContext?: () => string | null;
+  readonly onConsumeAttachment?: () => void;
   readonly getSelectedNodeId: () => string;
   readonly setThreads: Dispatch<SetStateAction<readonly ThreadSummary[]>>;
   readonly setActiveThreadId: (next: string | null) => void;
@@ -62,6 +66,8 @@ export interface TurnSubmissionController {
 export interface TurnStreamPayload {
   readonly message: string;
   readonly model: string;
+  readonly reasoningEffort?: Exclude<ReasoningEffort, "default"> | undefined;
+  readonly attachmentContext?: string | undefined;
   readonly contextLength: number;
   readonly activeNodeContext: string;
 }
@@ -79,6 +85,8 @@ export function isAbortLikeError(err: unknown, signal?: AbortSignal): boolean {
 export function buildTurnStreamPayload(params: {
   readonly message: string;
   readonly selectedModel: string;
+  readonly reasoningEffort?: ReasoningEffort | undefined;
+  readonly attachmentContext?: string | null | undefined;
   readonly models: readonly WorkspaceModelItem[];
   readonly selectedNodeId: string;
   readonly learningMap: LearningMapModel;
@@ -86,11 +94,16 @@ export function buildTurnStreamPayload(params: {
 }): TurnStreamPayload {
   const chosenMeta = params.models.find((m) => m.id === params.selectedModel);
   const activeNode = params.learningMap.nodes.find((n) => n.id === params.selectedNodeId);
+  const trimmedAttachment = params.attachmentContext?.trim() ?? "";
   return {
     message: params.message,
     model: params.selectedModel,
+    ...(params.reasoningEffort !== undefined && params.reasoningEffort !== "default"
+      ? { reasoningEffort: params.reasoningEffort }
+      : {}),
+    ...(trimmedAttachment.length > 0 ? { attachmentContext: trimmedAttachment } : {}),
     contextLength: chosenMeta?.contextLength ?? 128000,
-    activeNodeContext: `${activeNode?.kind ?? "start"}: ${activeNode?.label ?? params.activeTopicTitle}`,
+    activeNodeContext: `${activeNode?.kind ?? "start"}: ${activeNode?.fullLabel ?? activeNode?.label ?? params.activeTopicTitle}`,
   };
 }
 
@@ -125,6 +138,7 @@ export function reconcileCompletedTurnMessages(
     role: "assistant",
     text: assistant.contentText,
     createdAtMs: assistant.createdAt,
+    ...(data.finishReason !== undefined ? { finishReason: data.finishReason } : {}),
     ...(decision !== null ? { prismDecision: decision } : {}),
   };
   const updatedUser =

@@ -19,6 +19,10 @@ const AUDIT_AND_SYNCED_FLUSH_INDEXES_SQL = readFileSync(
   resolve(process.cwd(), "migrations/0006_audit_and_synced_flush_indexes.sql"),
   "utf8",
 );
+const USER_OTLP_DESTINATIONS_SQL = readFileSync(
+  resolve(process.cwd(), "migrations/0007_user_otlp_destinations.sql"),
+  "utf8",
+);
 
 export interface SqliteD1Harness {
   readonly sqlite: DatabaseSync;
@@ -189,6 +193,7 @@ export function createSqliteD1Harness(options: SqliteD1Options = {}): SqliteD1Ha
   sqlite.exec(DOC_INTEL_JOBS_SQL);
   sqlite.exec(MESSAGES_UNCOMPACTED_INDEX_SQL);
   sqlite.exec(AUDIT_AND_SYNCED_FLUSH_INDEXES_SQL);
+  sqlite.exec(USER_OTLP_DESTINATIONS_SQL);
   const delayMs = options.statementDelayMs ?? 0;
 
   const db = {

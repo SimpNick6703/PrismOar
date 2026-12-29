@@ -125,6 +125,8 @@ export async function streamWorkspaceTurn(
   payload: Readonly<{
     readonly message: string;
     readonly model: string;
+    readonly reasoningEffort?: string | undefined;
+    readonly attachmentContext?: string | undefined;
     readonly contextLength: number;
     readonly activeNodeContext: string;
   }>,

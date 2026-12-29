@@ -72,9 +72,37 @@ export const DOC_INTEL_LIMITS = {
   maxInlineRamBytes: 28 * 1024 * 1024,
   /** Maximum characters returned from extracted document Markdown. */
   maxExtractedChars: 64_000,
+  /** Maximum characters accepted in turn attachmentContext. */
+  maxAttachmentContextChars: 64_000,
+  /** Maximum pages per Sarvam Document AI Parse API request. */
+  maxPagesSarvam: 20,
   /** Maximum allowed safe job ID length. */
   maxJobIdLength: 128,
 } as const;
+
+const PDF_PAGE_TYPE_RE = /\/Type\s*\/Page(?![sA-Za-z0-9])/g;
+const PDF_ENCRYPT_RE = /\/Encrypt\b/;
+const PDF_OBJ_STM_RE = /\/Type\s*\/ObjStm\b/;
+
+/**
+ * Best-effort page count estimator for uncompressed PDF byte buffers.
+ * Returns `null` when encrypted or using compressed object streams so callers
+ * can fall back to `pdf-lib` or upstream validation without false rejections.
+ */
+export function estimatePdfPageCount(bytes: Uint8Array): number | null {
+  if (detectDocMagicMime(bytes) !== "application/pdf") {
+    return null;
+  }
+  const text = new TextDecoder("latin1").decode(bytes);
+  if (PDF_ENCRYPT_RE.test(text) || PDF_OBJ_STM_RE.test(text)) {
+    return null;
+  }
+  const matches = text.match(PDF_PAGE_TYPE_RE);
+  if (matches === null || matches.length === 0) {
+    return null;
+  }
+  return matches.length;
+}
 
 export const SAFE_DOC_INTEL_JOB_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
 

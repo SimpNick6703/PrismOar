@@ -3,6 +3,7 @@ import { utcDateKey } from "../../../shared/format-time.js";
 import { COMPACTION_PRECHECK_SQL, estimateTokens } from "../../compaction.js";
 import { evaluateCreditPolicy } from "../../credits.js";
 import type { AppContext } from "../../http-utils.js";
+import { buildTurnOtlpDestinationsStatement } from "../../observability/emit-turn-trace.js";
 import { buildActivePromptsStatement } from "../../prompts.js";
 import { buildRecentUncompactedMessagesStatement } from "../../recent-messages.js";
 import { parseCreditPolicyRows } from "../../settings-store.js";
@@ -52,9 +53,11 @@ export async function prepareTurnExecution(
   const {
     thread,
     messageText,
+    attachmentContext,
     activeNodeContext,
     creds,
     selectedModel,
+    reasoningEffort,
     contextLength,
     policyRows,
   } = preflight;
@@ -136,6 +139,8 @@ export async function prepareTurnExecution(
   wave2Stmts.push(db.prepare(COMPACTION_PRECHECK_SQL).bind(threadId));
   const recentBatchIndex = wave2Stmts.length;
   wave2Stmts.push(buildRecentUncompactedMessagesStatement(db, threadId));
+  const otlpBatchIndex = wave2Stmts.length;
+  wave2Stmts.push(buildTurnOtlpDestinationsStatement(db, userId));
 
   let wave2Results: D1Result<unknown>[];
   try {
@@ -199,14 +204,17 @@ export async function prepareTurnExecution(
       estimatedInr,
       thread,
       messageText,
+      attachmentContext,
       activeNodeContext,
       creds,
       selectedModel,
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       contextLength,
       wave2Results,
       promptsBatchIndex,
       precheckBatchIndex,
       recentBatchIndex,
+      otlpBatchIndex,
     },
   };
 }

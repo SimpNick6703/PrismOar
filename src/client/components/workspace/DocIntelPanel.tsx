@@ -11,11 +11,20 @@ import { ScrollableRegion } from "../ScrollableRegion.js";
 import { StatusBanner } from "../StatusBanner.js";
 import type { DocIntelUiState } from "./useDocIntel.js";
 
+export interface DocIntelAttachPayload {
+  readonly markdown: string;
+  readonly language: string;
+  readonly pageCount: number;
+  readonly originalPages?: number | undefined;
+  readonly trimmedPages?: number | undefined;
+  readonly truncatedChars: boolean;
+}
+
 export interface DocIntelPanelProps {
   readonly provider: DocIntelProviderId;
   readonly state: DocIntelUiState;
   readonly onSubmitFile: (file: File, language: string, provider: DocIntelProviderId) => Promise<void>;
-  readonly onInsertIntoChat: (markdown: string, language: string) => void;
+  readonly onInsertIntoChat: (attachment: DocIntelAttachPayload) => void;
   readonly onReset: () => void;
   readonly onDismiss: () => void;
 }
@@ -61,7 +70,11 @@ export function DocIntelPanel({
         : state.kind === "error"
           ? state.message
           : state.kind === "completed"
-            ? `Extracted ${state.pageCount} page(s) · ${state.language}${state.truncated ? " · truncated to 64K chars" : ""}`
+            ? `Extracted ${state.pageCount} page(s) · ${state.language}${
+                state.trimmedPages !== undefined && state.originalPages !== undefined
+                  ? ` · trimmed to first ${state.trimmedPages} of ${state.originalPages} pages (Sarvam 20-page limit)`
+                  : ""
+              }${state.truncated ? " · capped at 64K chars" : ""}`
             : null;
   const statusBannerTone = state.kind === "error" ? "assertive" : "polite";
   const previewLang =
@@ -139,7 +152,7 @@ export function DocIntelPanel({
 
       <p className="starter-meta">
         Transient only (raw file discarded after extraction). 1 file per job · max {maxMb} MB for{" "}
-        {provider === "azure" ? "Azure (28 MB base64 RAM guard)" : "Sarvam"} · 100 MB Worker body cap ·
+        {provider === "azure" ? "Azure (28 MB base64 RAM guard)" : "Sarvam (first 20 pages extracted automatically if PDF is longer)"} · 100 MB Worker body cap ·
         magic-byte verified <code>.pdf</code>, <code>.png</code>, <code>.jpg</code>/<code>.jpeg</code>.
       </p>
 
@@ -151,15 +164,25 @@ export function DocIntelPanel({
         <div className="ws-doc-result">
           <div className="ws-git-panel-head">
             <span className="starter-meta">
-              Ready to insert ({state.pageCount} page(s) · {state.language})
+              Ready to attach ({state.pageCount} page(s) · {state.language} ·{" "}
+              {state.markdown.length.toLocaleString()} chars)
             </span>
             <button
               type="button"
               className="btn btn-sm btn-primary"
               disabled={state.markdown.trim().length === 0}
-              onClick={() => onInsertIntoChat(state.markdown, state.language)}
+              onClick={() =>
+                onInsertIntoChat({
+                  markdown: state.markdown,
+                  language: state.language,
+                  pageCount: state.pageCount,
+                  originalPages: state.originalPages,
+                  trimmedPages: state.trimmedPages,
+                  truncatedChars: state.truncated,
+                })
+              }
             >
-              Insert into Chat
+              Attach to Chat
             </button>
           </div>
           <ScrollableRegion

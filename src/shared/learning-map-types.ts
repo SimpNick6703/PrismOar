@@ -3,6 +3,8 @@ export type LearningNodeKind = "start" | "checkpoint" | "branch" | "detour" | "g
 export interface LearningNode {
   readonly id: string;
   readonly label: string;
+  readonly fullLabel?: string | undefined;
+  readonly summary?: string | undefined;
   readonly kind: LearningNodeKind;
   readonly status: "covered" | "active" | "upcoming";
   readonly depth: number;

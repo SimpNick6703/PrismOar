@@ -22,30 +22,30 @@ import { WorkspaceView } from "../../src/client/components/WorkspaceView.js";
 import { buildStarterLearningMap } from "../../src/shared/learning-map.js";
 
 describe("learning map wrapping and edge-label collision prevention", () => {
-  it("wraps long starter node titles across two lines without truncation", () => {
+  it("wraps long starter node titles across lines without truncation", () => {
     expect(wrapNodeLabel("Elevated 502 Spike")).toEqual({
       lines: ["Elevated 502 Spike"],
       truncated: false,
     });
     expect(wrapNodeLabel("Upstream DNS TTL Drift")).toEqual({
-      lines: ["Upstream DNS TTL", "Drift"],
+      lines: ["Upstream DNS TTL Drift"],
       truncated: false,
     });
     expect(wrapNodeLabel("Connection Pool Exhaustion")).toEqual({
-      lines: ["Connection Pool", "Exhaustion"],
+      lines: ["Connection Pool Exhaustion"],
       truncated: false,
     });
     expect(wrapNodeLabel("Rotate Opaque __Host- Session")).toEqual({
-      lines: ["Rotate Opaque", "__Host- Session"],
+      lines: ["Rotate Opaque __Host-", "Session"],
       truncated: false,
     });
 
     const veryLong = wrapNodeLabel(
-      "This is an extraordinarily long learning map checkpoint title exceeding two lines",
+      "This is an extraordinarily long learning map checkpoint title exceeding four lines and well over one hundred characters total",
     );
-    expect(veryLong.lines).toHaveLength(2);
+    expect(veryLong.lines).toHaveLength(4);
     expect(veryLong.truncated).toBe(true);
-    expect(veryLong.lines[1]?.endsWith("...")).toBe(true);
+    expect(veryLong.lines[3]?.endsWith("...")).toBe(true);
   });
 
   it("spaces LR nodes wide enough for edge labels and renders pill backgrounds", () => {
@@ -124,10 +124,10 @@ describe("learning map wrapping and edge-label collision prevention", () => {
       ),
     );
 
-    // Exits right side of cp (x + 84) and enters left side of d1 (x - 84) at matching y.
-    expect(html).toContain(`M ${cpPos.x + 84} ${cpPos.y} C`);
-    expect(html).toContain(`${d1Pos.x - 84} ${d1Pos.y}`);
-    expect(html).toContain(`${d2Pos.x - 84} ${d2Pos.y}`);
+    // Exits right side of cp (x + 110) and enters left side of d1 (x - 110) at matching y.
+    expect(html).toContain(`M ${cpPos.x + 110} ${cpPos.y} C`);
+    expect(html).toContain(`${d1Pos.x - 110} ${d1Pos.y}`);
+    expect(html).toContain(`${d2Pos.x - 110} ${d2Pos.y}`);
 
     const pillYs = [...html.matchAll(/class="ws-edge-label-pill" x="[^"]+" y="([^"]+)"/g)].map((m) =>
       Number(m[1]),

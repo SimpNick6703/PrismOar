@@ -412,14 +412,19 @@ export function registerWorkspaceDocIntelRoutes(
         }
       }
       recordDocIntelUpstreamDebug(c, "doc_intel_submit", provider, err);
+      const errMsg = err instanceof Error ? err.message : "";
+      const isPageLimitError =
+        /status\s+(?:400|422)\b/i.test(errMsg) && /page/i.test(errMsg);
       return jsonResponse<null>(
         requestId,
         errorEnvelope({
           requestId,
-          statusCode: 502,
-          responseCode: "DOC_INTEL_UPSTREAM_FAILED",
-          message: "Document extraction provider could not accept this upload.",
-          retryable: true,
+          statusCode: isPageLimitError ? 400 : 502,
+          responseCode: isPageLimitError ? "PAGE_LIMIT_EXCEEDED" : "DOC_INTEL_UPSTREAM_FAILED",
+          message: isPageLimitError
+            ? "Sarvam Document AI Parse supports up to 20 pages per request. Trim the PDF to 20 pages or fewer and retry."
+            : "Document extraction provider could not accept this upload.",
+          retryable: !isPageLimitError,
         }),
       );
     }

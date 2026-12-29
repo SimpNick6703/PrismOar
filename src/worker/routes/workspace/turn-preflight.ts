@@ -1,4 +1,9 @@
 import { errorEnvelope, type ApiEnvelope } from "../../../shared/api-envelope.js";
+import { DOC_INTEL_LIMITS } from "../../../shared/doc-intel.js";
+import {
+  normalizeReasoningEffortForModel,
+  type ReasoningEffort,
+} from "../../../shared/reasoning.js";
 import {
   asTrimmedString,
   isNullableString,
@@ -25,6 +30,7 @@ const MAX_ACTIVE_NODE_CONTEXT_CHARS = 500;
 const MAX_MODEL_ID_LENGTH = 128;
 const MODEL_ID_RE = /^[A-Za-z0-9._:/-]+$/;
 const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]+/g;
+const ATTACHMENT_CONTROL_CHARS_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]+/g;
 
 export interface TurnThreadRow {
   readonly id: string;
@@ -39,9 +45,11 @@ export interface TurnPreflightSuccess {
   readonly ok: true;
   readonly thread: TurnThreadRow;
   readonly messageText: string;
+  readonly attachmentContext: string;
   readonly activeNodeContext: string;
   readonly creds: ResolvedAiCreds;
   readonly selectedModel: string;
+  readonly reasoningEffort?: Exclude<ReasoningEffort, "default"> | undefined;
   readonly contextLength: number;
   readonly policyRows: ReadonlyArray<AppSettingRow>;
 }
@@ -172,6 +180,24 @@ export async function runTurnPreflight(params: {
     };
   }
 
+  const rawAttachmentContext =
+    typeof body?.["attachmentContext"] === "string" ? body["attachmentContext"] : "";
+  if (rawAttachmentContext.length > DOC_INTEL_LIMITS.maxAttachmentContextChars) {
+    return {
+      ok: false,
+      envelope: errorEnvelope({
+        requestId,
+        statusCode: 400,
+        responseCode: "INVALID_ATTACHMENT_CONTEXT",
+        message: `Attachment context must be at most ${DOC_INTEL_LIMITS.maxAttachmentContextChars} characters.`,
+        retryable: false,
+      }),
+    };
+  }
+  const attachmentContext = rawAttachmentContext
+    .replace(ATTACHMENT_CONTROL_CHARS_RE, " ")
+    .trim();
+
   const rawActiveNodeContext = asTrimmedString(body?.["activeNodeContext"]);
   if (rawActiveNodeContext.length > MAX_ACTIVE_NODE_CONTEXT_CHARS) {
     return {
@@ -200,8 +226,9 @@ export async function runTurnPreflight(params: {
     c.env.MODERATION_BASE_URL !== undefined &&
     c.env.MODERATION_BASE_URL.length > 0
   ) {
-    const moderationText =
-      activeNodeContext.length > 0 ? `${messageText}\n\n${activeNodeContext}` : messageText;
+    const moderationText = [messageText, activeNodeContext, attachmentContext]
+      .filter((part) => part.length > 0)
+      .join("\n\n");
     const verdict = await moderateInput(
       {
         baseUrl: c.env.MODERATION_BASE_URL,
@@ -281,6 +308,12 @@ export async function runTurnPreflight(params: {
     return { ok: false, envelope: modelError };
   }
 
+  const normalizedEffort = normalizeReasoningEffortForModel(
+    selectedModel,
+    body?.["reasoningEffort"],
+  );
+  const reasoningEffort = normalizedEffort === "default" ? undefined : normalizedEffort;
+
   const contextLengthRaw = Number(body?.["contextLength"] ?? "128000");
   const contextLength =
     Number.isFinite(contextLengthRaw) && contextLengthRaw > 0
@@ -291,9 +324,11 @@ export async function runTurnPreflight(params: {
     ok: true,
     thread,
     messageText,
+    attachmentContext,
     activeNodeContext,
     creds,
     selectedModel,
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
     contextLength,
     policyRows,
   };
